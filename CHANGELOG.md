@@ -8,7 +8,7 @@ Only Android and iOS are release targets.
 Merges [unezQuake](https://github.com/dusty-qw/unezquake) up to `f6c7498b`
 (2026-12-04, unezQuake 2.1.3-dev) into nextQuake. Thanks to Dusty and the
 unezQuake contributors. The Vulkan renderer, touch controls, Android launcher
-and data folder are unchanged.
+and data folder are unchanged. Also includes everything from 0.1.3.
 
 ### Download
 
@@ -54,6 +54,55 @@ and data folder are unchanged.
   particles.
 - unezQuake's desktop CI (Windows/Linux/macOS, SDL2/OpenGL) does not apply to
   this tree; nextQuake keeps its Android CI.
+
+## 0.1.3
+
+Background connection, Samsung DeX fullscreen, crash log and launcher
+robustness release. No touch-control or Vulkan renderer changes.
+
+### Download
+
+- APK: `nextQuake-0.1.3-android-arm64.apk` (signed build pending: produced by
+  `scripts/release.ps1` on the machine that holds the release key)
+- Android application ID: `org.nextquake.android` (versionCode 103)
+
+### Added
+
+- Minimizing the game no longer drops the server connection. The main loop
+  keeps running in the background (rendering stays paused), and a foreground
+  service with a low-priority notification stops Android from freezing the
+  process. A CPU wake lock covers screen-off for up to 30 minutes.
+- Crash log: fatal native signals and uncaught Java exceptions are appended to
+  `Documents/ezQuake/ezquake/crash.txt` (signal, fault address, backtrace with
+  library offsets). Android's own crash report still runs afterwards. Nothing
+  is sent anywhere.
+- The app is declared as a game (`appCategory="game"` plus a Game Mode
+  config), so the system game dashboards (Samsung Game Booster, Xiaomi Game
+  Turbo) recognize it.
+
+### Fixed
+
+- Samsung DeX and split screen: the render buffer is now sized from the game
+  view itself instead of the physical display, and recomputed whenever the
+  window is resized or maximized. Before, a buffer with the wrong size or
+  aspect stayed in place after switching between window and fullscreen.
+- Zero-byte game data files (left by a full disk or an interrupted copy) no
+  longer count as an installed base; the launcher removes them and downloads
+  the file again.
+- Hand-copied installs missing `ezquake/ezquake.pk3` now get only that file
+  downloaded, without adding other archives to the player's own data.
+
+### Infrastructure
+
+- New GitHub Actions workflow `android.yml` builds the Debug APK (arm64,
+  Vulkan) on every push and pull request and publishes it as an artifact.
+- Inherited ezquake-source notes moved from `continue.md` and
+  `SESSION_NOTES.md` into `docs/`.
+
+### Validation
+
+- Android Debug build passed in CI (run 2 on the release branch).
+- Not tested on a device.
 
 ## 0.1.2
 
