@@ -18,24 +18,521 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "quakedef.h"
+#include "ezcsqc.h"
 #include "gl_model.h"
 #include "vx_stuff.h"
 #include "pmove.h"
+#include "cl_tent.h"
 #include "utils.h"
 #include "qmb_particles.h"
 #include "rulesets.h"
 #include "teamplay.h"
-#include "cl_tent.h"
+
+#define CL_PREDICT_SCALE_DEFAULT_THRESHOLD 320.0f
+#define CL_PREDICT_LERP_SNAP_DISTANCE 120.0f
+#define CL_PREDICT_LERP_STOP_EPSILON 0.01f
+#define CL_PREDICT_LERP_VELOCITY_THRESHOLD 150.0f
+#define PLAYER_INTERP_MAX_GAP 0.1
+#define PLAYER_INTERP_MAX_AGE 0.03
+#define PLAYER_INTERP_SNAP_DISTANCE 120.0f
+#define PLAYER_INTERP_COMMAND_REACH 8.0f
+
+/* Separate RD buffers keep legacy frame capacities and demo layouts unchanged. */
+struct cl_rd_state_s {
+	rd_client_entity_t *current, *previous, *candidate; // Atomic publish and interpolation buffers.
+	rd_client_entity_t *baselines;       // RD baselines have different defaults/fields from QW.
+	rd_entity_state_t *statics;          // Raw RD statics, indexed by the existing static list.
+	float time, oldtime;                // Server timestamps for the two published frames.
+	qbool valid;                       // A reset-world marker established the initial state.
+	int slot_limit;                    // Exclusive inspected slot extent; includes failed scratch writes, never shrinks.
+	int player_lerp_sequence[MAX_CLIENTS]; // Animation bases retained across chunks of one MVD frame.
+	int player_lerp_frame;              // Parsecount for the captured player bases.
+	float player_lerp_time;             // RD server timestamp for the captured player bases.
+	qbool player_lerp_valid;            // Distinguish initial storage from frame zero.
+};
+
+void CL_RD_ToLegacy(const rd_entity_state_t *s, entity_state_t *to)
+{
+	memset(to, 0, sizeof(*to));
+	to->number = s->number;
+	VectorCopy(s->origin, to->origin);
+	VectorCopy(s->angles, to->angles);
+	to->modelindex = s->modelindex;
+	to->frame = s->frame;
+	to->skinnum = s->skinnum;
+	to->colormap = s->colormap;
+	to->effects = s->effects;
+#ifdef FTE_PEXT_SCALE
+	to->scale = s->scale;
+#endif
+#ifdef FTE_PEXT_TRANS
+	/* Legacy zero means opaque; approximate RD zero with its minimum alpha. */
+	to->trans = s->trans == 255 ? 0 : max(1, s->trans);
+#endif
+#ifdef FTE_PEXT_COLOURMOD
+	memcpy(to->colourmod, s->colourmod, sizeof(to->colourmod));
+#endif
+}
+
+void CL_RD_ToPlayer(const rd_client_entity_t *entity, player_state_t *to)
+{
+	const rd_entity_state_t *s = &entity->state;
+	int i;
+	memset(to, 0, sizeof(*to));
+	to->flags = s->solidsize ? PF_SOLID : 0;
+	switch (s->pmovetype & RD_MOVETYPE_MASK) {
+	case RD_MOVETYPE_NOCLIP:
+		to->pm_type = cl.z_ext & Z_EXT_PM_TYPE_NEW ? PM_SPECTATOR : PM_OLD_SPECTATOR;
+		break;
+	case RD_MOVETYPE_FLY:
+		to->pm_type = PM_FLY;
+		break;
+	case RD_MOVETYPE_NONE:
+		to->pm_type = PM_NONE;
+		break;
+	case RD_MOVETYPE_LOCK:
+		to->pm_type = PM_LOCK;
+		break;
+	case RD_MOVETYPE_TOSS:
+	case RD_MOVETYPE_BOUNCE:
+		to->pm_type = PM_DEAD;
+		to->flags |= PF_DEAD;
+		break;
+	default:
+		to->pm_type = PM_NORMAL;
+		break;
+	}
+	to->onground = !!(s->pmovetype & RD_MOVETYPE_ONGROUND);
+	to->jump_held = !!(s->pmovetype & RD_MOVETYPE_JUMP_HELD);
+	to->messagenum = cl.parsecount;
+	to->state_time = entity->state_time - s->msec * 0.001;
+	VectorCopy(s->origin, to->origin);
+	/* Playerinfo uses signed angles; retain the cyclic RD representation separately. */
+	for (i = 0; i < 3; ++i) {
+		float angle = entity->viewangles[i];
+		if (angle >= 180.0f) {
+			angle -= 360.0f;
+		}
+		to->viewangles[i] = angle;
+		to->command.angles[i] = angle;
+		to->velocity[i] = s->velocity[i] / 8.0f;
+	}
+	to->command.forwardmove = s->movement[0];
+	to->command.sidemove = s->movement[1];
+	to->command.upmove = s->movement[2];
+	to->command.msec = s->msec;
+	to->modelindex = s->modelindex;
+	to->frame = s->frame;
+	to->skinnum = s->skinnum;
+	to->effects = s->effects;
+	to->weaponframe = s->weaponframe;
+#ifdef FTE_PEXT_SCALE
+	to->scale = s->scale;
+#endif
+#ifdef FTE_PEXT_TRANS
+	to->alpha = s->trans == 255 ? 0 : max(1, s->trans);
+#endif
+	/* Player modelindex2 selects the vwep table; other entities use model precaches. */
+	to->vw_index = (unsigned int)s->modelindex2 < MAX_VWEP_MODELS ? s->modelindex2 : 0;
+}
+
+/* FTE base-RD null defaults, including identity appearance values. */
+static void CL_RD_InitEntity(rd_client_entity_t *entity)
+{
+	memset(entity, 0, sizeof(*entity));
+	MSG_RD_InitState(&entity->state);
+}
+
+/* Allocate only when an RD signon or entity stream actually needs these buffers. */
+static struct cl_rd_state_s *CL_RD_EnsureState(void)
+{
+	if (!cl.rd) {
+		cl.rd = Q_calloc(1, sizeof(*cl.rd));
+		cl.rd->slot_limit = MAX_CLIENTS + 1; // Missing players must still be cleared when publishing.
+
+		cl.rd->current = Q_calloc(CL_MAX_EDICTS, sizeof(*cl.rd->current));
+		cl.rd->previous = Q_calloc(CL_MAX_EDICTS, sizeof(*cl.rd->previous));
+		cl.rd->candidate = Q_calloc(CL_MAX_EDICTS, sizeof(*cl.rd->candidate));
+		cl.rd->baselines = Q_calloc(CL_MAX_EDICTS, sizeof(*cl.rd->baselines));
+	}
+	return cl.rd;
+}
+
+/* Release retained allocations before the owning client state is wiped. */
+void CL_RD_Clear(void)
+{
+	if (!cl.rd) {
+		return;
+	}
+	Q_free(cl.rd->current);
+	Q_free(cl.rd->previous);
+	Q_free(cl.rd->candidate);
+	Q_free(cl.rd->baselines);
+	Q_free(cl.rd->statics);
+	Q_free(cl.rd);
+}
+
+/* Startup writers read the accepted baseline without a legacy projection. */
+const rd_client_entity_t *CL_RD_Baseline(int number)
+{
+	if (!cl.rd || number <= 0 || number >= CL_MAX_EDICTS || !cl.rd->baselines[number].state.number) {
+		return NULL;
+	}
+	return &cl.rd->baselines[number];
+}
+
+/* Raw statics share the renderer static list's indices and map lifetime. */
+const rd_entity_state_t *CL_RD_Static(int index)
+{
+	return cl.rd && cl.rd->statics && index >= 0 && index < MAX_STATIC_ENTITIES
+		? &cl.rd->statics[index] : NULL;
+}
+
+/* Retain only successfully parsed static records for demo startup. */
+void CL_RD_SetStatic(int index, const rd_entity_state_t *state)
+{
+	struct cl_rd_state_s *rd = CL_RD_EnsureState();
+	if (index < 0 || index >= MAX_STATIC_ENTITIES) {
+		Host_Error("Invalid RD static index");
+	}
+	if (!rd->statics) {
+		rd->statics = Q_calloc(MAX_STATIC_ENTITIES, sizeof(*rd->statics));
+	}
+	rd->statics[index] = *state;
+}
+
+// MVD's entity-only float coordinates apply to RD baselines and live states too.
+static float CL_RD_ReadCoord(void)
+{
+	return cls.mvdprotocolextensions1 & MVD_PEXT1_FLOATCOORDS ? MSG_ReadFloat() : MSG_ReadCoord();
+}
+
+/* Decode one base-RD payload transactionally, consuming unsupported visuals too. */
+qbool CL_RD_ReadState(rd_client_entity_t *result, const rd_client_entity_t *old,
+					 const rd_client_entity_t *baseline, int number)
+{
+	rd_client_entity_t next;
+	rd_entity_state_t *s = &next.state;
+	unsigned int bits = (unsigned int)MSG_ReadByte(), pred = 0;
+	int i;
+	if (bits & UF_EXTEND1) {
+		bits |= (unsigned int)MSG_ReadByte() << 8;
+	}
+	if (bits & UF_EXTEND2) {
+		bits |= (unsigned int)MSG_ReadByte() << 16;
+	}
+	if (bits & UF_EXTEND3) {
+		bits |= (unsigned int)MSG_ReadByte() << 24;
+	}
+	if (msg_badread || number < 0 || number >= CL_MAX_EDICTS || (bits & (UF_BONEDATA | UF_UNUSED1 | UF_EXTEND4))) {
+		return false;
+	}
+	if ((bits & UF_RESET) && baseline) {
+		next = *baseline;
+	} else if (!(bits & UF_RESET) && old) {
+		next = *old;
+	} else {
+		CL_RD_InitEntity(&next);
+	}
+	s->number = number;
+	next.reset = !!(bits & UF_RESET);
+	if (bits & UF_FRAME) {
+		s->frame = bits & UF_16BIT_LERPTIME ? (unsigned short)MSG_ReadShort() : MSG_ReadByte();
+	}
+	if (bits & UF_ORIGINXY) {
+		s->origin[0] = CL_RD_ReadCoord();
+		s->origin[1] = CL_RD_ReadCoord();
+	}
+	if (bits & UF_ORIGINZ) {
+		s->origin[2] = CL_RD_ReadCoord();
+	}
+	if (bits & UF_ANGLESXZ) {
+		s->angles[0] = bits & UF_PREDINFO ? MSG_ReadAngle16() : MSG_ReadAngle();
+		s->angles[2] = bits & UF_PREDINFO ? MSG_ReadAngle16() : MSG_ReadAngle();
+	}
+	if (bits & UF_ANGLESY) {
+		s->angles[1] = bits & UF_PREDINFO ? MSG_ReadAngle16() : MSG_ReadAngle();
+	}
+	if ((bits & (UF_EFFECTS | UF_EFFECTS2_OLD)) == (UF_EFFECTS | UF_EFFECTS2_OLD)) {
+		s->effects = MSG_ReadLong();
+	} else if (bits & UF_EFFECTS2_OLD) {
+		s->effects = (unsigned short)MSG_ReadShort();
+	} else if (bits & UF_EFFECTS) {
+		s->effects = MSG_ReadByte();
+	}
+	memset(s->movement, 0, sizeof(s->movement));
+	memset(s->velocity, 0, sizeof(s->velocity));
+	s->msec = 0;
+	if (bits & UF_PREDINFO) {
+		pred = MSG_ReadByte();
+		for (i = 0; i < 3; ++i) {
+			if (pred & (UFP_FORWARD << i)) {
+				s->movement[i] = MSG_ReadShort();
+			}
+		}
+		if (pred & UFP_MOVETYPE) {
+			s->pmovetype = MSG_ReadByte();
+		}
+		if (pred & UFP_VELOCITYXY) {
+			s->velocity[0] = MSG_ReadShort();
+			s->velocity[1] = MSG_ReadShort();
+		}
+		if (pred & UFP_VELOCITYZ) {
+			s->velocity[2] = MSG_ReadShort();
+		}
+		if (pred & UFP_MSEC) {
+			s->msec = MSG_ReadByte();
+		}
+		if (pred & UFP_WEAPONFRAME_OLD) {
+			s->weaponframe = MSG_ReadByte();
+			if (s->weaponframe & 128) {
+				s->weaponframe = (s->weaponframe & 127) | ((unsigned int)MSG_ReadByte() << 7);
+			}
+		}
+	}
+	for (i = 0; i < 3; ++i) {
+		if (bits & (i == 1 ? UF_ANGLESY : UF_ANGLESXZ)) {
+			float a = s->angles[i] * (i == 0 ? (bits & UF_PREDINFO ? -3 : -1) : 1);
+			next.viewangles[i] = ((int)(a * 65536.0f / 360.0f) & 65535) * (360.0f / 65536.0f);
+		}
+	}
+	if (bits & UF_MODEL) {
+		s->modelindex = bits & UF_16BIT_LERPTIME ? (unsigned short)MSG_ReadShort() : MSG_ReadByte();
+	}
+	if (bits & UF_SKIN) {
+		s->skinnum = bits & UF_16BIT_LERPTIME ? MSG_ReadShort() : MSG_ReadByte();
+	}
+	if (bits & UF_COLORMAP) {
+		s->colormap = MSG_ReadByte();
+	}
+	if (bits & UF_SOLID) {
+		s->solidsize = (unsigned short)MSG_ReadShort();
+	}
+	if (bits & UF_FLAGS) {
+		s->dpflags = MSG_ReadByte();
+	}
+	if (bits & UF_ALPHA) {
+		s->trans = MSG_ReadByte();
+	}
+	if (bits & UF_SCALE) {
+		s->scale = MSG_ReadByte();
+	}
+	if (bits & UF_DRAWFLAGS) {
+		s->drawflags = MSG_ReadByte();
+		s->abslight = (s->drawflags & MLS_MASK) >= MLS_ADDLIGHT ? MSG_ReadByte() : 0;
+	}
+	if (bits & UF_TAGINFO) {
+		s->tagentity = MSG_RD_ReadEntityRef();
+		s->tagindex = MSG_ReadByte();
+	}
+	if (bits & UF_LIGHT) {
+		for (i = 0; i < 4; ++i) {
+			s->light[i] = (unsigned short)MSG_ReadShort();
+		}
+		s->lightstyle = MSG_ReadByte();
+		s->lightpflags = MSG_ReadByte();
+	}
+	if (bits & UF_TRAILEFFECT) {
+		unsigned int trail = (unsigned short)MSG_ReadShort();
+		s->traileffect = trail & RD_TRAILEFFECT_MASK;
+		s->emiteffect = trail & RD_TRAILEFFECT_EMIT ? ((unsigned short)MSG_ReadShort() & RD_TRAILEFFECT_MASK) : 0;
+	}
+	if (bits & UF_COLORMOD) {
+		for (i = 0; i < 3; ++i) {
+			s->colourmod[i] = MSG_ReadByte();
+		}
+	}
+	if (bits & UF_GLOW) {
+		s->glowsize = MSG_ReadByte();
+		s->glowcolour = MSG_ReadByte();
+		for (i = 0; i < 3; ++i) {
+			s->glowmod[i] = MSG_ReadByte();
+		}
+	}
+	if (bits & UF_FATNESS) {
+		s->fatness = MSG_ReadChar();
+	}
+	if (bits & UF_MODELINDEX2) {
+		s->modelindex2 = bits & UF_16BIT_LERPTIME ? (unsigned short)MSG_ReadShort() : MSG_ReadByte();
+	}
+	if (bits & UF_GRAVITYDIR) {
+		s->gravitydir[0] = MSG_ReadByte();
+		s->gravitydir[1] = MSG_ReadByte();
+	}
+	if (msg_badread || (unsigned int)s->modelindex >= MAX_MODELS || (unsigned int)s->modelindex2 >= MAX_MODELS || s->tagentity >= CL_MAX_EDICTS) {
+		return false;
+	}
+	for (i = 0; i < 3; ++i) {
+		if (!isfinite(s->origin[i]) || !isfinite(s->angles[i])) {
+			return false;
+		}
+	}
+	*result = next;
+	return true;
+}
+
+/* RD statics omit the entity reference; numbered baselines retain full RD data. */
+qbool CL_RD_ReadBaseline(rd_client_entity_t *result, qbool numbered)
+{
+	unsigned int number = numbered ? MSG_RD_ReadEntityRef() : 0;
+	rd_client_entity_t next;
+	if (number >= CL_MAX_EDICTS || !CL_RD_ReadState(&next, NULL, NULL, number)) {
+		return false;
+	}
+	if (numbered) {
+		CL_RD_EnsureState()->baselines[number] = next;
+	}
+	*result = next;
+	return true;
+}
+
+/* Decode a complete frame before replacing the last valid persistent state. */
+qbool CL_RD_ParseEntities(void)
+{
+	struct cl_rd_state_s *rd = CL_RD_EnsureState();
+	rd_client_entity_t *swap;
+	float time = MSG_ReadFloat();
+	qbool valid = rd->valid;
+	int last = 0, i;
+	if (msg_badread || !isfinite(time)) {
+		return false;
+	}
+	/* All three active buffers remain allocation-zero beyond slot_limit. Keep
+	 * the extent after a failed decode so the next copy also clears dirty scratch. */
+	memcpy(rd->candidate, rd->current, rd->slot_limit * sizeof(*rd->current));
+	for (i = 0; i < rd->slot_limit; ++i) {
+		rd->candidate[i].reset = false;
+	}
+	for (;;) {
+		unsigned int word = (unsigned short)MSG_ReadShort(), number;
+		qbool remove = !!(word & RD_ENTITYINDEX_REMOVE);
+		if (msg_badread) {
+			return false;
+		}
+		if (!word) {
+			break;
+		}
+		number = word & RD_ENTITYINDEX_MASK;
+		if (word & RD_ENTITYINDEX_EXTEND) {
+			number |= (unsigned int)MSG_ReadByte() << 14;
+		}
+		if (msg_badread || number >= CL_MAX_EDICTS) {
+			return false;
+		}
+		rd->slot_limit = max(rd->slot_limit, number + 1);
+		if (!number && remove && !last) {
+			memset(rd->candidate, 0, rd->slot_limit * sizeof(*rd->candidate));
+			valid = true;
+			continue;
+		}
+		if (!number || number <= (unsigned int)last) {
+			return false;
+		}
+		last = number;
+		if (remove) {
+			memset(&rd->candidate[number], 0, sizeof(rd->candidate[number]));
+		} else {
+			const rd_client_entity_t *old = rd->candidate[number].state.number ? &rd->candidate[number] : NULL;
+			const rd_client_entity_t *base = rd->baselines[number].state.number ? &rd->baselines[number] : NULL;
+			if (!CL_RD_ReadState(&rd->candidate[number], old, base, number)) {
+				return false;
+			}
+			rd->candidate[number].state_time = cl.parsecounttime;
+		}
+	}
+	if (!valid) {
+		return true; /* Await reset-world recovery without publishing unknown state. */
+	}
+	swap = rd->previous;
+	rd->previous = rd->current;
+	rd->current = rd->candidate;
+	rd->candidate = swap;
+	rd->oldtime = rd->time;
+	rd->time = time;
+	rd->valid = true;
+	return true;
+}
+
+/* Access only published state, and suppress interpolation through explicit resets. */
+const rd_client_entity_t *CL_RD_Entity(int number, qbool previous)
+{
+	const rd_client_entity_t *entity;
+	if (!cl.rd || !cl.rd->valid || number <= 0 || number >= cl.rd->slot_limit) {
+		return NULL;
+	}
+	if (previous && cl.rd->current[number].reset) {
+		return NULL;
+	}
+	entity = previous ? &cl.rd->previous[number] : &cl.rd->current[number];
+	return entity->state.number ? entity : NULL;
+}
+
+/* Report whether the initial world reset was received. */
+qbool CL_RD_Valid(void)
+{
+	return cl.rd && cl.rd->valid;
+}
+
+/* Bound consumer scans by the retained extent, including previous high slots. */
+int CL_RD_SlotLimit(void)
+{
+	return CL_RD_Valid() ? cl.rd->slot_limit : 0;
+}
+
+/* RD timestamps are independent of the legacy frame ring. */
+float CL_RD_Time(qbool previous)
+{
+	return cl.rd ? (previous ? cl.rd->oldtime : cl.rd->time) : 0;
+}
 
 static int MVD_TranslateFlags(int src);
 void TP_ParsePlayerInfo(player_state_t *, player_state_t *, player_info_t *info);	
 
+#ifdef FTE_PEXT_TRANS
+// FTE switches playerinfo to the extended flags layout (PF_EXTRA_PFS byte,
+// PF_ONGROUND/PF_SOLID moved to bits 22/23) when any of HULLSIZE, TRANS,
+// SCALE or FATNESS is negotiated. These are the ones ezQuake supports.
+#ifdef FTE_PEXT_SCALE
+#define PF_EXTRA_PFS_EXTENSIONS (FTE_PEXT_TRANS | FTE_PEXT_SCALE)
+#else
+#define PF_EXTRA_PFS_EXTENSIONS (FTE_PEXT_TRANS)
+#endif
+#endif
+
 extern cvar_t cl_predict_players, cl_solid_players, cl_rocket2grenade;
-extern cvar_t cl_predict_half;
+extern cvar_t cl_predict_half, cl_predict_scale, cl_predict_lerp;
+extern cvar_t cl_predict_lerp_time;
+extern cvar_t cl_predict_interp;
+extern cvar_t cl_nopred;
+extern cvar_t cl_debug_remote_prediction_errors;
 extern cvar_t cl_model_bobbing;		
+extern cvar_t cl_model_height;
 extern cvar_t cl_nolerp, cl_lerp_monsters, cl_newlerp;
 extern cvar_t r_drawvweps;		
 extern  unsigned int     cl_dlight_active[MAX_DLIGHTS/32];       
+
+static void CL_SetSolidPlayersEx(int playernum, qbool include_self);
+
+static float CL_PredictScaleThreshold(void)
+{
+	return cl.maxspeed > 0.0f ? cl.maxspeed : CL_PREDICT_SCALE_DEFAULT_THRESHOLD;
+}
+
+typedef struct {
+	qbool valid;
+	qbool low_ping;
+	int messagenum, pm_type, modelindex, dead;
+	double packet_time, start, length, last_time, interval;
+	vec3_t from, to, pos, received_origin, velocity;
+	qbool ground_move, stepped;
+	int stops;
+} cl_playerinterp_t;
+
+typedef struct {
+	double time, frametime, packet_time, server_frame;
+	int ping;
+	qbool enabled, no_pred;
+} cl_playerinterp_params_t;
 
 static struct predicted_player {
 	int flags;
@@ -52,6 +549,14 @@ static struct predicted_player {
 	vec3_t drawn_origin;
 	int msec;
 	float paused_sec;
+	
+	// Compare server updates at the same prediction time, independently of rendering.
+	player_state_t prediction_state;
+	qbool prediction_valid;
+	vec3_t lerp_offset;
+	double lerp_start_time;
+	qbool lerping;
+	cl_playerinterp_t interp;
 } predicted_players[MAX_CLIENTS];
 
 char *cl_modelnames[cl_num_modelindices];
@@ -181,47 +686,61 @@ void CL_ClearScene(void) {
 void CL_AddEntityToList(visentlist_t* list, visentlist_entrytype_t vistype, entity_t* ent, modtype_t type, qbool shell)
 {
 	extern cvar_t gl_outline;
+	entity_t saved;
 
-	if (list->count < sizeof(list->list) / sizeof(list->list[0])) {
-		list->list[cl_visents.count].ent = *ent;
-
-		ent = &list->list[cl_visents.count].ent;
-		list->list[cl_visents.count].type = type;
-		if (vistype == visent_alpha) {
-			// Sort transparent entities based on closest point for stable back-to-front rendering.
-			vec3_t distance;
-			int i;
-			for (i = 0; i < 3; i++) {
-				distance[i] = r_refdef.vieworg[i] - ent->origin[i];
-				distance[i] -= bound(ent->model->mins[i], distance[i], ent->model->maxs[i]);
-			}
-			list->list[cl_visents.count].distance = DotProduct(distance, distance);
-		} else {
-			list->list[cl_visents.count].distance = VectorDistanceQuick(cl.simorg, ent->origin);
+	if (list->count == list->capacity) {
+		int capacity;
+		if (list->capacity > INT_MAX / 2 / sizeof(list->list[0])) {
+			Host_Error("Visible entity list is too large");
 		}
-		list->list[cl_visents.count].draw[vistype] = true;
-
-		ent->outlineScale = 0.5f * (r_refdef2.outlineBase + DotProduct(ent->origin, r_refdef2.outline_vpn));
-		ent->outlineScale = bound(ent->outlineScale, 0, 2);
-
-		++list->typecount[vistype];
-		if (shell) {
-			list->list[cl_visents.count].draw[visent_shells] = true;
-			++list->typecount[visent_shells];
-		}
-		// Check for outline on models.
-		// We don't support outline for transparent models,
-		// and we also check for ruleset, since we don't want outline on eyes.
-		if (((gl_outline.integer & 1) && !RuleSets_DisallowModelOutline(ent->model))) {
-			list->list[cl_visents.count].draw[visent_outlines] = true;
-			++list->typecount[visent_outlines];
-		}
-
-		++list->count;
+		capacity = list->capacity ? list->capacity * 2 : MAX_STANDARD_ENTITIES;
+		// The input may itself be an entry in the allocation being moved.
+		saved = *ent;
+		list->list = Q_realloc(list->list, capacity * sizeof(list->list[0]));
+		memset(list->list + list->capacity, 0, (capacity - list->capacity) * sizeof(list->list[0]));
+		list->capacity = capacity;
+		ent = &saved;
 	}
+	list->list[list->count].ent = *ent;
+
+	ent = &list->list[list->count].ent;
+	list->list[list->count].type = type;
+	if (vistype == visent_alpha) {
+		// Sort transparent entities based on closest point for stable back-to-front rendering.
+		vec3_t distance;
+		float scale = R_EntityScale(ent);
+		int i;
+		for (i = 0; i < 3; i++) {
+			distance[i] = r_refdef.vieworg[i] - ent->origin[i];
+			distance[i] -= bound(scale * ent->model->mins[i], distance[i], scale * ent->model->maxs[i]);
+		}
+		list->list[list->count].distance = DotProduct(distance, distance);
+	} else {
+		list->list[list->count].distance = VectorDistanceQuick(cl.simorg, ent->origin);
+	}
+	list->list[list->count].draw[vistype] = true;
+
+	ent->outlineScale = 0.5f * (r_refdef2.outlineBase + DotProduct(ent->origin, r_refdef2.outline_vpn));
+	ent->outlineScale = bound(ent->outlineScale, 0, 2);
+
+	++list->typecount[vistype];
+	if (shell) {
+		list->list[list->count].draw[visent_shells] = true;
+		++list->typecount[visent_shells];
+	}
+	// Check for outline on models.
+	// We don't support outline for transparent models,
+	// and we also check for ruleset, since we don't want outline on eyes.
+	if (((gl_outline.integer & 1) && !RuleSets_DisallowModelOutline(ent->model))) {
+		list->list[list->count].draw[visent_outlines] = true;
+		++list->typecount[visent_outlines];
+	}
+
+	++list->count;
 }
 
-void CL_AddEntity(entity_t *ent)
+// Adds the entity whether or not an r_effect replaces its model.
+static void CL_AddEntityModel(entity_t *ent)
 {
 	extern qbool R_CanDrawSimpleItem(entity_t* ent);
 	visentlist_entrytype_t vistype;
@@ -258,6 +777,17 @@ void CL_AddEntity(entity_t *ent)
 	}
 
 	CL_AddEntityToList(&cl_visents, vistype, ent, type, shell);
+}
+
+// An r_effect that replaces its model hides the model on every entity that
+// CL_ScriptedEmitter allows it for. That includes explosion sprites, which
+// run no emitter: the scripted explosion stands in for them.
+void CL_AddEntity(entity_t *ent)
+{
+	if (CL_ScriptedEmitter(ent) && (ent->model->emitflags & PSCRIPT_EMIT_REPLACE)) {
+		return;
+	}
+	CL_AddEntityModel(ent);
 }
 
 // NUM_DLIGHTTYPES - this constant not used here, but help u find dynamic light related code if u change something
@@ -309,7 +839,7 @@ dlight_t *CL_AllocDlight(int key)
 			if (dl->key == key) {
 				memset (dl, 0, sizeof(*dl));
 				dl->key = key;
-				cl_dlight_active[i/32] |= (1<<(i%32));
+				cl_dlight_active[i/32] |= (1u<<(i%32));
 				return dl;
 			}
 		}
@@ -319,11 +849,11 @@ dlight_t *CL_AllocDlight(int key)
 	for (i = 0; i < MAX_DLIGHTS/32; i++) {
 		if (cl_dlight_active[i] != 0xffffffff) {
 			for (j = 0; j < 32; j++) {
-				if (!(cl_dlight_active[i] & (1<<j)) && i*32+j < MAX_DLIGHTS) {
+				if (!(cl_dlight_active[i] & (1u<<j)) && i*32+j < MAX_DLIGHTS) {
 					dl = cl_dlights + i * 32 + j;
 					memset(dl, 0, sizeof(*dl));
 					dl->key = key;
-					cl_dlight_active[i] |= 1<<j;
+					cl_dlight_active[i] |= 1u<<j;
 					return dl;
 				}
 			}
@@ -373,19 +903,22 @@ void CL_DecayLights(void)
 	unsigned int j;
 	dlight_t *dl;
 	extern cvar_t r_lightdecayrate;
+	float colorfadetime;
 
 	if (cls.state < ca_active) {
 		return;
 	}
 
+	colorfadetime = ISPAUSED ? 0 : cls.frametime;
+
 	for (i = 0; i < MAX_DLIGHTS/32; i++) {
 		if (cl_dlight_active[i]) {
 			for (j = 0; j < 32; j++) {
-				if ((cl_dlight_active[i]&(1<<j)) && i*32+j < MAX_DLIGHTS) {
+				if ((cl_dlight_active[i]&(1u<<j)) && i*32+j < MAX_DLIGHTS) {
 					dl = cl_dlights + i*32 + j;
 
 					if (dl->die < cl.time) {
-						cl_dlight_active[i] &= ~(1 << j);
+						cl_dlight_active[i] &= ~(1u << j);
 						dl->radius = 0;
 						continue;
 					}
@@ -393,9 +926,23 @@ void CL_DecayLights(void)
 					dl->radius -= max(r_lightdecayrate.value, 1) * cls.frametime * dl->decay;
 
 					if (dl->radius <= 0) {
-						cl_dlight_active[i] &= ~(1 << j);
+						cl_dlight_active[i] &= ~(1u << j);
 						dl->radius = 0;
 						continue;
+					}
+
+					// Fades follow game time, not r_lightdecayrate. The color
+					// stays within the byte range when a channel brightens.
+					if (dl->colorfade) {
+						int k;
+
+						for (k = 0; k < 3; k++) {
+							float c = dl->fadecolor[k] - colorfadetime * dl->channelfade[k];
+
+							c = c > 0 ? min(c, 255) : 0;
+							dl->fadecolor[k] = c;
+							dl->color[k] = (byte)c;
+						}
 					}
 				}
 			}
@@ -428,6 +975,10 @@ void CL_SetupPacketEntity (int number, entity_state_t *state, qbool changed) {
 			cent->trails[t].lasttime = 0;
 			VectorCopy(state->origin, cent->trails[t].stop);
 		}
+		PScript_DelinkTrailstate(&cent->pscript_trail);
+		PScript_DelinkTrailstate(&cent->pscript_emit);
+		PScript_DelinkTrailstate(&cent->pscript_msgtrail);
+		cent->pscript_trailframe = 0;
 	}
 	else {
 		cent->oldsequence = cent->sequence;
@@ -513,9 +1064,25 @@ void CL_ParseDelta (entity_state_t *from, entity_state_t *to, int bits) {
 	} else {
 		morebits = 0;
 	}
+#ifdef FTE_PEXT_ENTITYDBL
+	if (morebits & U_FTE_ENTITYDBL) {
+		to->number += 512;
+	}
+#endif
+#ifdef FTE_PEXT_ENTITYDBL2
+	if (morebits & U_FTE_ENTITYDBL2) {
+		to->number += 1024;
+	}
+#endif
 #endif
 
 	to->flags = bits;
+	// Removals have no update fields. Older servers leave high entity-number
+	// bits in the leading word, where they overlap the origin flags.
+	if (bits & U_REMOVE) {
+		return;
+	}
+
 	if (bits & U_MODEL) {
 		to->modelindex = MSG_ReadByte();
 #ifdef FTE_PEXT_MODELDBL
@@ -526,6 +1093,8 @@ void CL_ParseDelta (entity_state_t *from, entity_state_t *to, int bits) {
 		to->modelindex = MSG_ReadShort();
 #endif
 	}
+	if ((unsigned)to->modelindex >= MAX_MODELS)
+		Host_Error ("CL_ParseDelta: invalid modelindex %d", to->modelindex);
 
 	if (bits & U_FRAME)
 		to->frame = MSG_ReadByte ();
@@ -580,6 +1149,12 @@ void CL_ParseDelta (entity_state_t *from, entity_state_t *to, int bits) {
 	}
 
 #ifdef PROTOCOL_VERSION_FTE
+#ifdef FTE_PEXT_SCALE
+	if ((morebits & U_FTE_SCALE) && (cls.fteprotocolextensions & FTE_PEXT_SCALE)) {
+		to->scale = MSG_ReadByte();
+	}
+#endif
+
 #ifdef FTE_PEXT_TRANS
 	if (morebits & U_FTE_TRANS && cls.fteprotocolextensions & FTE_PEXT_TRANS) {
 		to->trans = MSG_ReadByte();
@@ -595,16 +1170,6 @@ void CL_ParseDelta (entity_state_t *from, entity_state_t *to, int bits) {
 	}
 #endif
 
-#ifdef FTE_PEXT_ENTITYDBL
-	if (morebits & U_FTE_ENTITYDBL) {
-		to->number += 512;
-	}
-#endif
-#ifdef FTE_PEXT_ENTITYDBL2
-	if (morebits & U_FTE_ENTITYDBL2) {
-		to->number += 1024;
-	}
-#endif
 #endif
 }
 
@@ -856,209 +1421,54 @@ void CL_ParsePacketEntities (qbool delta)
 	}
 }
 
+
+
+
+
 #ifdef MVD_PEXT1_SIMPLEPROJECTILE
-
-static cs_sprojectile_t cs_sprojectiles[CL_MAX_EDICTS];
-
-// Called from CL_ClearTEnts so no projectile state survives a map change
-// or reconnect.
-void CL_ClearSimpleProjectiles(void)
-{
-	memset(cs_sprojectiles, 0, sizeof(cs_sprojectiles));
-}
-
-// Find the fake projectile a server-sent simple projectile corresponds to:
-// either the one it was matched to before, or (with weapon prediction) a
-// locally predicted projectile from the same owner close to its position.
-static int CL_SimpleProjectile_MatchFakeProj(cs_sprojectile_t *sproj, int entnum)
-{
-	fproj_t *prj;
-	int i;
-
-	for (i = 0, prj = cl_fakeprojectiles; i < MAX_FAKEPROJ; i++, prj++)
-	{
-		if (prj->endtime == 0)
-			continue;
-
-		if (prj->owner != sproj->owner)
-			continue;
-
-		if (cl.time > prj->endtime + 0.1)
-			continue;
-
-		if (prj->entnum == sproj->fproj_number)
-		{
-			return i;
-		}
-#ifdef MVD_PEXT1_WEAPONPREDICTION
-		else if (cls.mvdprotocolextensions1 & MVD_PEXT1_WEAPONPREDICTION && prj->entnum == 0)
-		{
-			if (VectorDistance(sproj->origin, prj->org) > 24)
-				continue;
-
-			prj->entnum = entnum;
-			prj->endtime = prj->starttime + 5;
-			return i;
-		}
-#endif
-	}
-
-	return -1;
-}
-
-// An svc_packetsprojectiles message has just been parsed, deal with the rest
-// of the data stream: a frame number followed by (entnum, sendflags, fields)
-// triples, terminated by entnum 0. Entnum bit 0x8000 means removal.
+// Obsolete simple-projectile payloads may still appear in old demos/servers; consume and ignore them.
 void CL_ParsePacketSimpleProjectiles(void)
 {
 	int word, sendflags;
 
-	MSG_ReadLong(); // frame number, used only by the disabled clc_ackframe path
+	MSG_ReadLong();
 
-	while (true)
-	{
+	while (true) {
 		word = (unsigned short)MSG_ReadShort();
-
-		if (msg_badread) // something didn't parse right...
-			Host_Error("msg_badread in packetsprojectiles");
-
-		if (word == 0)
+		if (word == 0) {
 			break;
+		}
 
-		if (word & 0x8000)
-		{
-			fproj_t *mis;
-
-			word &= ~0x8000;
-			word = bound(0, word, CL_MAX_EDICTS - 1);
-
-			mis = &cl_fakeprojectiles[cs_sprojectiles[word].fproj_number];
-			if (mis->entnum == word)
-			{
-				memset(mis, 0, sizeof(fproj_t));
-				mis->endtime = -1;
-				mis->index = 0;
-			}
-			memset(&cs_sprojectiles[word], 0, sizeof(cs_sprojectile_t));
-
+		if (word & 0x8000) {
 			continue;
 		}
 
-		word = bound(0, word, CL_MAX_EDICTS - 1);
-
-		fproj_t *mis;
-		int mis_new = 0;
-		if (cs_sprojectiles[word].active == false)
-			mis_new = 1;
-
-		cs_sprojectiles[word].active = true;
-		cs_sprojectile_t *cs_sproj = &cs_sprojectiles[word];
-		cs_sproj->fproj_number = bound(0, cs_sproj->fproj_number, MAX_FAKEPROJ - 1);
-		mis = &cl_fakeprojectiles[cs_sproj->fproj_number];
-
 		sendflags = (unsigned short)MSG_ReadShort();
-
-		if (sendflags & U_ORIGIN1)
-		{
-			cs_sproj->origin[0] = MSG_ReadFloat();
-			cs_sproj->origin[1] = MSG_ReadFloat();
-			cs_sproj->origin[2] = MSG_ReadFloat();
-
-			cs_sproj->velocity[0] = MSG_ReadFloat();
-			cs_sproj->velocity[1] = MSG_ReadFloat();
-			cs_sproj->velocity[2] = MSG_ReadFloat();
+		if (sendflags & U_ORIGIN1) {
+			MSG_ReadFloat();
+			MSG_ReadFloat();
+			MSG_ReadFloat();
+			MSG_ReadFloat();
+			MSG_ReadFloat();
+			MSG_ReadFloat();
 		}
-
-		if (sendflags & U_ANGLE1)
-		{
-			cs_sproj->angles[0] = MSG_ReadAngle();
-			cs_sproj->angles[1] = MSG_ReadAngle();
-			cs_sproj->angles[2] = MSG_ReadAngle();
+		if (sendflags & U_ANGLE1) {
+			MSG_ReadAngle();
+			MSG_ReadAngle();
+			MSG_ReadAngle();
 		}
-
-		if (sendflags & U_MODEL)
-		{
-			cs_sproj->modelindex = MSG_ReadShort();
-			cs_sproj->owner = MSG_ReadShort();
+		if (sendflags & U_MODEL) {
+			MSG_ReadShort();
+			MSG_ReadShort();
 		}
-
-		if (sendflags & U_ORIGIN3)
-		{
-			cs_sproj->time_offset = -(float)MSG_ReadByte() / 255;
-		}
-
-		if (mis_new)
-		{
-			cs_sproj->fproj_number = -1;
-			cs_sproj->fproj_number = CL_SimpleProjectile_MatchFakeProj(cs_sproj, word);
-			if (cs_sproj->fproj_number < 0)
-			{
-				mis_new = 2;
-				mis = CL_AllocFakeProjectile();
-				cs_sproj->fproj_number = mis->index;
-			}
-
-			mis = &cl_fakeprojectiles[cs_sproj->fproj_number];
-
-			mis->starttime = cl.time;
-			VectorCopy(cs_sproj->origin, mis->start);
-		}
-
-		if (sendflags & U_ORIGIN1)
-		{
-			VectorCopy(cs_sproj->origin, mis->org);
-			VectorCopy(cs_sproj->velocity, mis->vel);
-
-			mis->starttime = cl.time;
-			VectorCopy(mis->org, mis->start);
-		}
-
-		if (sendflags & U_ANGLE1)
-		{
-			VectorCopy(cs_sproj->angles, mis->angs);
-		}
-
-		if (sendflags & U_MODEL)
-		{
-			mis->modelindex = cs_sproj->modelindex;
-			mis->owner = cs_sproj->owner;
-
-			if (mis->modelindex != 0 && cl.model_precache[mis->modelindex])
-			{
-				// apply the model's effect flags
-				mis->effects = cl.model_precache[mis->modelindex]->flags;
-
-				// a yucky hack to add nail trails
-				if (mis->modelindex == cl_modelindices[mi_spike] || mis->modelindex == cl_modelindices[mi_s_spike])
-				{
-					mis->effects |= 256;
-				}
-			}
-		}
-
-		mis->endtime = cl.time + 20;
-		if (mis_new)
-		{
-			mis->entnum = word;
-			if (mis_new == 2)
-			{
-				memset(&cl_entities[mis->entnum], 0, sizeof(centity_t));
-
-				VectorCopy(mis->org, mis->partorg);
-				if (cs_sproj->time_offset)
-				{
-					VectorMA(mis->partorg, cs_sproj->time_offset, cs_sproj->velocity, mis->partorg);
-				}
-			}
-			else
-			{
-				cl_entities[mis->entnum] = mis->cent;
-			}
+		if (sendflags & U_ORIGIN3) {
+			MSG_ReadByte();
 		}
 	}
 }
+#endif
 
-#endif // MVD_PEXT1_SIMPLEPROJECTILE
+
 
 static qbool CL_SetAlphaByDistance(entity_t* ent)
 {
@@ -1090,6 +1500,7 @@ void CL_LinkPacketEntities(void)
 	int i, pnum, flicker;
 	customlight_t cst_lt = {0};
 	extern qbool cl_nolerp_on_entity_flag;
+	qbool emitter;
 
 	pack = &cl.frames[cl.validsequence & UPDATE_MASK].packet_entities;
 
@@ -1097,9 +1508,20 @@ void CL_LinkPacketEntities(void)
 
 	memset(&ent, 0, sizeof(ent));
 
-	for (pnum = 0; pnum < pack->num_entities; pnum++) 
+	for (pnum = 0; pnum < (CL_RD_Valid() ? cl.rd->slot_limit : pack->num_entities); pnum++)
 	{
-		state = &pack->entities[pnum];
+		entity_state_t projected;
+		if (CL_RD_Valid()) {
+			const rd_client_entity_t *entity = CL_RD_Entity(pnum, false);
+			if (pnum <= MAX_CLIENTS || !entity) {
+				continue;
+			}
+			CL_RD_ToLegacy(&entity->state, &projected);
+			state = &projected;
+		}
+		else {
+			state = &pack->entities[pnum];
+		}
 		cent = &cl_entities[state->number];
 
 		// Control powerup glow for bots.
@@ -1217,18 +1639,12 @@ void CL_LinkPacketEntities(void)
 
 		ent.model = model;
 
-		if (state->modelindex == cl_modelindices[mi_rocket])
+		if (state->modelindex == cl_modelindices[mi_rocket]) 
 		{
 			if (cl_rocket2grenade.value && cl_modelindices[mi_grenade] != -1)
 				ent.model = cl.model_precache[cl_modelindices[mi_grenade]];
-#ifdef EZQ_FAKEPROJ
-			CL_MatchFakeProjectile(cent);
 		}
-		else if (state->modelindex == cl_modelindices[mi_grenade])
-		{
-			CL_MatchFakeProjectile(cent);
-#endif
-		}
+
 
 		ent.skinnum = state->skinnum;
 
@@ -1287,6 +1703,10 @@ void CL_LinkPacketEntities(void)
 				VectorInterpolate(cent->old_origin, lerp, cent->current.origin, ent.origin);
 			}
 		}
+#if defined(FTE_PEXT_SCALE)
+		// 1/16 units, 0 (unset) stays 0 which the renderer treats as unscaled.
+		ent.scale = state->scale / 16.0f;
+#endif
 #if defined(FTE_PEXT_TRANS)
 		// set trans, 0 and 255 are both opaque, represented by alpha 0.
 		ent.alpha = state->trans == 255 ? 0.0f : (float)state->trans / 254.0f;
@@ -1313,6 +1733,12 @@ void CL_LinkPacketEntities(void)
 			ent.angles[1] = autorotate;
 			if (cl_model_bobbing.value)
 				ent.origin[2] += sin(autorotate / 90 * M_PI) * 5 + 5;
+			else {
+				// Use cl_model_height when bobbing is disabled
+				// Restrict possible model heights to bobbing range
+				float height = bound(0, cl_model_height.value, 10);
+				ent.origin[2] += height;
+			}
 		} 
 		else 
 		{
@@ -1326,7 +1752,10 @@ void CL_LinkPacketEntities(void)
 			}
 		}
 
-		if (qmb_initialized) 
+		// A scripted emitter stands in for the QMB flames and bubbles below.
+		emitter = CL_RunModelEmitter(&ent, &cent->pscript_emit, &cent->pscript_emitframe, &cent->pscript_emittype);
+
+		if (qmb_initialized && !emitter)
 		{
 			if (state->modelindex == cl_modelindices[mi_explod1] || state->modelindex == cl_modelindices[mi_explod2]) 
 			{
@@ -1352,7 +1781,7 @@ void CL_LinkPacketEntities(void)
 
 		// Add trails
 		VectorCopy(ent.origin, cent->lerp_origin);
-		if ((model->flags & ~EF_ROTATE) || model->modhint) {
+		if ((model->flags & ~EF_ROTATE) || model->modhint || (model->traileffect != P_INVALID && PScript_DynamicActive())) {
 			CL_AddParticleTrail(&ent, cent, &cst_lt, state);
 		}
 
@@ -1470,20 +1899,24 @@ void CL_LinkProjectiles (void)
 		ent.model = cl.model_precache[pr->modelindex];
 		VectorCopy(pr->origin, ent.origin);
 		VectorCopy(pr->angles, ent.angles);
-		CL_AddEntity(&ent);
+		// Nails have no state to run an emitter with, so one that replaces
+		// their model would leave them invisible.
+		CL_AddEntityModel(&ent);
 	}
 }
 
-void SetupPlayerEntity(int num, player_state_t *state) 
+/* Return the interpolation base, or zero when this update breaks continuity. */
+static int CL_SetupPlayerEntity(int num, player_state_t *state, int previous_sequence)
 {
 	centity_t *cent;
 
 	cent = &cl_entities[num];
 
-	if (!cl.oldparsecount || cl.oldparsecount != cent->sequence ||
+	if (!cl.oldparsecount || cl.oldparsecount != previous_sequence ||
 		state->modelindex != cent->current.modelindex ||
 		!VectorL2Compare(state->origin, cent->current.origin, 200)) 
 	{
+		previous_sequence = 0;
 		cent->startlerp = cl.time;
 		cent->deltalerp = -1;
 		cent->frametime = -1;
@@ -1523,6 +1956,12 @@ void SetupPlayerEntity(int num, player_state_t *state)
 	cent->sequence = state->messagenum;	
 	cent->current.modelindex = state->modelindex;
 	cent->old_vw_index = state->vw_index;
+	return previous_sequence;
+}
+
+void SetupPlayerEntity(int num, player_state_t *state)
+{
+	CL_SetupPlayerEntity(num, state, cl_entities[num].sequence);
 }
 
 player_state_t oldplayerstates[MAX_CLIENTS];	
@@ -1550,9 +1989,7 @@ void CL_ParsePlayerinfo (void)
 
 	player_state_t *prevstate, dummy;
 	int num, i;
-#ifdef MVD_PEXT1_WEAPONPREDICTION
 	int wep_predict = 0;
-#endif
 
 	extern void TP_ParsePlayerInfo(player_state_t *, player_state_t *, player_info_t *info);
 
@@ -1588,6 +2025,7 @@ void CL_ParsePlayerinfo (void)
 		}
 
 		flags = MSG_ReadShort ();
+
 		state->flags = MVD_TranslateFlags(flags);
 
 		state->messagenum = cl.parsecount;
@@ -1626,7 +2064,10 @@ void CL_ParsePlayerinfo (void)
 					state->skinnum &= ~(1 << 7);
 					state->modelindex += 256;
 				}
-				else if (cl.model_precache[state->modelindex] != NULL && cl.model_precache[state->modelindex]->type == mod_brush && state->modelindex + 256 == cl_modelindices[mi_player]) {
+				else if ((unsigned)state->modelindex < MAX_MODELS
+						&& cl.model_precache[state->modelindex] != NULL
+						&& cl.model_precache[state->modelindex]->type == mod_brush
+						&& state->modelindex + 256 == cl_modelindices[mi_player]) {
 					// Temporary hack to detect demos where the modelindex needs to be +256, but not encoded in the skin field
 					state->modelindex = cl_modelindices[mi_player];
 				}
@@ -1651,14 +2092,14 @@ void CL_ParsePlayerinfo (void)
 	{
 #ifdef FTE_PEXT_TRANS
 		flags = (unsigned short) MSG_ReadShort ();
-		if (cls.fteprotocolextensions & FTE_PEXT_TRANS)
+		if (cls.fteprotocolextensions & PF_EXTRA_PFS_EXTENSIONS)
 		{
 			if (flags & PF_EXTRA_PFS)
 				flags |= MSG_ReadByte() << 16;
 		}
 		else
 		{
-			// Without PEXT_TRANS there's no PF_EXTRA_PFS, move
+			// Without the extended layout there's no PF_EXTRA_PFS, move
 			// PF_ONGROUND and PF_SOLID to their expected offsets.
 			flags = (flags & 0x3fff) | (flags & 0xc000) << 8;
 		}
@@ -1740,15 +2181,15 @@ void CL_ParsePlayerinfo (void)
 
 		if (flags & PF_WEAPONFRAME)
 		{
-			state->weaponframe = MSG_ReadByte ();
+			state->weaponframe = MSG_ReadByte();
 
-#ifdef MVD_PEXT1_WEAPONPREDICTION
 			if (cls.mvdprotocolextensions1 & MVD_PEXT1_WEAPONPREDICTION)
 			{
 				wep_predict = MSG_ReadByte();
 				if (wep_predict)
 				{
-					state->impulse = MSG_ReadByte();
+					int data_impulse = MSG_ReadByte();
+					state->impulse = data_impulse;
 
 					state->weapon = MSG_ReadShort();
 					state->items = cl.stats[STAT_ITEMS];
@@ -1771,12 +2212,18 @@ void CL_ParsePlayerinfo (void)
 				state->weapon = cl.stats[STAT_ACTIVEWEAPON];
 				state->items = cl.stats[STAT_ITEMS];
 			}
-#endif
 		}
 		else
 			state->weaponframe = 0;
 
 
+#ifdef FTE_PEXT_SCALE
+		// Only sent while the scale differs from 1, and the slot still holds
+		// the state from UPDATE_BACKUP frames ago, so reset it first.
+		state->scale = 0;
+		if ((flags & PF_SCALE) && (cls.fteprotocolextensions & FTE_PEXT_SCALE))
+			state->scale = MSG_ReadByte();
+#endif
 #ifdef FTE_PEXT_TRANS
 		if (flags & PF_TRANS_Z && cls.fteprotocolextensions & FTE_PEXT_TRANS)
 			state->alpha = MSG_ReadByte();
@@ -1847,7 +2294,7 @@ guess_pm_type:
 			//   in protocol 27 - we always write out in new format
 			MSG_WriteByte(&cls.demomessage, num);
 #if defined(FTE_PEXT_TRANS)
-			if (cls.fteprotocolextensions & FTE_PEXT_TRANS)
+			if (cls.fteprotocolextensions & PF_EXTRA_PFS_EXTENSIONS)
 			{
 				if (flags & 0xff0000)
 				{
@@ -1861,9 +2308,9 @@ guess_pm_type:
 			}
 			else
 			{
-				// Without PEXT_TRANS there's no PF_EXTRA_PFS, move
+				// Without the extended layout there's no PF_EXTRA_PFS, move
 				// PF_ONGROUND and PF_SOLID to their expected offsets.
-				MSG_WriteShort (&cls.demomessage, flags & 0x3fff | (flags & 0xc00000) >> 8);
+				MSG_WriteShort (&cls.demomessage, (flags & 0x3fff) | ((flags & 0xc00000) >> 8));
 			}
 #else
 			MSG_WriteShort(&cls.demomessage, flags);
@@ -1897,7 +2344,6 @@ guess_pm_type:
 			{
 				MSG_WriteByte(&cls.demomessage, state->weaponframe);
 
-#ifdef MVD_PEXT1_WEAPONPREDICTION
 				if (cls.mvdprotocolextensions1 & MVD_PEXT1_WEAPONPREDICTION)
 				{
 					MSG_WriteByte(&cls.demomessage, wep_predict);
@@ -1919,14 +2365,20 @@ guess_pm_type:
 						MSG_WriteByte(&cls.demomessage, state->ammo_cells);
 					}
 				}
-#endif
 			}
+#ifdef FTE_PEXT_SCALE
+			if ((flags & PF_SCALE) && (cls.fteprotocolextensions & FTE_PEXT_SCALE))
+				MSG_WriteByte(&cls.demomessage, state->scale);
+#endif
 #ifdef FTE_PEXT_TRANS
 			if (flags & PF_TRANS_Z && cls.fteprotocolextensions & FTE_PEXT_TRANS)
 				MSG_WriteByte(&cls.demomessage, state->alpha);		
 #endif
 		}
 	}
+
+	if ((unsigned)state->modelindex >= MAX_MODELS)
+		Host_Error ("CL_ParsePlayerinfo: invalid modelindex %d", state->modelindex);
 
 	if (cl.z_ext & Z_EXT_PF_ONGROUND)
 		state->onground = (flags & PF_ONGROUND) != 0;
@@ -1949,11 +2401,74 @@ guess_pm_type:
 	SetupPlayerEntity(num + 1, state);
 }
 
+void CL_RD_PublishFrame(void)
+{
+	int number;
+	frame_t *frame = &cl.frames[cl.parsecountmod];
+	if (!CL_RD_Valid()) {
+		return;
+	}
+	cl.oldvalidsequence = cl.validsequence;
+	cl.validsequence = cls.netchan.incoming_sequence;
+	cl.delta_sequence = cl.validsequence;
+	cl.frames[cl.validsequence & UPDATE_MASK].invalid = false;
+	frame->invalid = false;
+	cl.servertime = CL_RD_Time(false);
+	cl.servertime_works = true;
+	if (cls.mvdplayback && (!cl.rd->player_lerp_valid
+		|| cl.rd->player_lerp_frame != cl.parsecount
+		|| cl.rd->player_lerp_time != cl.servertime)) {
+		/* Repeated chunks use the preceding frame, including its loss/reset status. */
+		for (number = 1; number <= MAX_CLIENTS; ++number) {
+			cl.rd->player_lerp_sequence[number - 1] = cl_entities[number].sequence;
+		}
+		cl.rd->player_lerp_frame = cl.parsecount;
+		cl.rd->player_lerp_time = cl.servertime;
+		cl.rd->player_lerp_valid = true;
+	}
+	for (number = 1; number < cl.rd->slot_limit; ++number) {
+		const rd_client_entity_t *entity = CL_RD_Entity(number, false);
+		const rd_client_entity_t *previous = CL_RD_Entity(number, true);
+		if (number <= MAX_CLIENTS) {
+			player_state_t *player = &frame->playerstate[number - 1];
+			if (!entity) {
+				player->messagenum = -1;
+				continue;
+			}
+			CL_RD_ToPlayer(entity, player);
+			TP_ParsePlayerInfo(&oldplayerstates[number - 1], player, &cl.players[number - 1]);
+			oldplayerstates[number - 1] = *player;
+			if (!previous) {
+				cl_entities[number].sequence = 0;
+				cl.rd->player_lerp_sequence[number - 1] = 0;
+			}
+			if (cls.mvdplayback) {
+				cl.rd->player_lerp_sequence[number - 1] = CL_SetupPlayerEntity(number, player,
+					cl.rd->player_lerp_sequence[number - 1]);
+			}
+			else {
+				SetupPlayerEntity(number, player);
+			}
+		}
+		else if (entity) {
+			entity_state_t state;
+			CL_RD_ToLegacy(&entity->state, &state);
+			if (!previous) {
+				cl_entities[number].sequence = 0;
+			}
+			CL_SetupPacketEntity(number, &state, !previous || memcmp(&entity->state, &previous->state, sizeof(entity->state)) != 0);
+		}
+	}
+	if (cls.state == ca_onserver) {
+		CL_MakeActive();
+	}
+}
+
 // Called when the CTF flags are set
 void CL_AddFlagModels (entity_t *ent, int team) 
 {
 	int i;
-	float f;
+	float f, scale;
 	vec3_t v_forward, v_right;
 	entity_t newent;
 
@@ -1988,12 +2503,15 @@ void CL_AddFlagModels (entity_t *ent, int team)
 	newent.model = cl.model_precache[cl_modelindices[mi_flag]];
 	newent.skinnum = team;
 	newent.colormap = vid.colormap;
+	newent.scale = ent->scale;
 
+	// keep the flag on the back of a scaled player
+	scale = R_EntityScale(ent);
 	AngleVectors (ent->angles, v_forward, v_right, NULL);
 	v_forward[2] = -v_forward[2]; // reverse z component
 	for (i = 0; i < 3; i++)
-		newent.origin[i] = ent->origin[i] - f * v_forward[i] + 22 * v_right[i];
-	newent.origin[2] -= 16;
+		newent.origin[i] = ent->origin[i] - scale * f * v_forward[i] + scale * 22 * v_right[i];
+	newent.origin[2] -= 16 * scale;
 
 	VectorCopy (ent->angles, newent.angles);
 	newent.angles[2] -= 45;
@@ -2035,6 +2553,7 @@ static qbool CL_AddVWepModel (entity_t *ent, int vw_index, int old_vw_frame)
 		newent.renderfx |= RF_BEHINDWALL;
 	newent.effects = ent->effects; // Electro - added for shells
 	newent.scoreboard = ent->scoreboard; // for team color in gl_outline
+	newent.scale = ent->scale; // shares the player transform
 
 	if ((!cls.mvdplayback || Cam_TrackNum() >= 0) && cl.racing && !CL_SetAlphaByDistance(&newent)) {
 		return false;
@@ -2063,15 +2582,530 @@ void CL_StorePausePredictionLocations(void)
 	}
 }
 
+// CL_PredictUsercmd halves long commands recursively, truncating odd milliseconds.
+static int CL_RemotePredictionMsec(int msec)
+{
+	int steps = 1;
+
+	while (msec > 50) {
+		msec /= 2;
+		steps *= 2;
+	}
+	return msec * steps;
+}
+
+// Predict exactly msec ahead, running the milliseconds CL_PredictUsercmd drops as a
+// second step. Splitting differently would itself shift the result under friction.
+static void CL_PredictExactMsec(const player_state_t *from, player_state_t *to, usercmd_t command, int msec)
+{
+	player_state_t step;
+	prediction_event_sound_t *events = p_event_sound;
+
+	*to = *from;
+	while (msec > 0) {
+		// usercmd msec is a byte: 256 would run as 0.
+		int chunk = bound(1, msec, 255);
+
+		step = *to;
+		command.msec = chunk;
+		CL_PredictUsercmd(&step, to, &command, false);
+		msec -= CL_RemotePredictionMsec(chunk);
+	}
+	// This visual probe must not enqueue jump, landing or water sounds.
+	while (p_event_sound != events) {
+		prediction_event_sound_t *event = p_event_sound;
+		p_event_sound = event->next;
+		free(event);
+	}
+}
+
+// Moves the box from pos by move the way player movement does: whatever it runs into,
+// the rest of the move slides along that surface instead of being lost.
+// If first_hit is given, it gets the first trace.
+static void CL_InterpSlide(vec3_t pos, const vec3_t move, trace_t *first_hit)
+{
+	vec3_t end, left;
+	trace_t tr;
+	int i;
+
+	VectorCopy(move, left);
+	for (i = 0; i < 3; i++) {
+		VectorAdd(pos, left, end);
+		tr = PM_PlayerTrace(pos, end);
+		if (i == 0 && first_hit) {
+			*first_hit = tr;
+		}
+		if (tr.startsolid || tr.allsolid) {
+			return;
+		}
+		VectorCopy(tr.endpos, pos);
+		if (tr.fraction == 1) {
+			return;
+		}
+		VectorScale(left, 1 - tr.fraction, left);
+		VectorMA(left, -DotProduct(left, tr.plane.normal), tr.plane.normal, left);
+		if (DotProduct(left, move) <= 0) {
+			return;
+		}
+	}
+}
+
+static float CL_InterpFlatDistance2(const vec3_t a, const vec3_t b)
+{
+	return (b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]);
+}
+
+// True if the player, braking toward the riser as hard as since the last update,
+// stops before reaching it: then he turns at the foot of the step, not on top of it.
+static qbool CL_InterpStopsBeforeStep(const cl_playerinterp_t *p, const player_state_t *state,
+	const trace_t *riser, float t, double dt)
+{
+	float speed, previous_speed, deceleration;
+
+	if (!p->valid || !p->ground_move || dt <= 0 || dt > 4 * p->interval ||
+		riser->fraction >= 1 || riser->startsolid || riser->allsolid || riser->e.entnum != 0 ||
+		fabs(riser->plane.normal[2]) >= 0.1f) {
+		return false;
+	}
+	// only the speed into the riser: turning along the wall takes that away
+	// without much change in his overall speed
+	speed = -DotProduct(state->velocity, riser->plane.normal);
+	previous_speed = -DotProduct(p->velocity, riser->plane.normal);
+	deceleration = (previous_speed - speed) / dt;
+	if (speed <= 0 || deceleration <= 0) {
+		return false;
+	}
+	// stopping distance v^2 / 2a against the distance to the riser, plus one coordinate step
+	return speed * speed < 2 * deceleration * (speed * t * riser->fraction + 0.125f);
+}
+
+// Once the target is on a step, require two braking updates before lowering it.
+static qbool CL_InterpStepAllowed(cl_playerinterp_t *p, const player_state_t *state,
+	const trace_t *riser, float t, double dt)
+{
+	if (p->valid && VectorCompare(state->velocity, p->velocity)) {
+		return p->stops < (p->stepped ? 2 : 1);
+	}
+	if (CL_InterpStopsBeforeStep(p, state, riser, t, dt)) {
+		p->stops++;
+		return p->stops < (p->stepped ? 2 : 1);
+	}
+	p->stops = 0;
+	return true;
+}
+
+// On an unobstructed ground move, carry the last change of velocity into the
+// glide target. Limit its reach because the next command can change direction.
+// Braking into a strafe turn, ground acceleration and friction together reach
+// about 4500 u/s^2; a larger change is a push or a hit, not his own move.
+static void CL_InterpGroundAcceleration(const cl_playerinterp_t *p,
+	const player_state_t *state, float t, double dt, vec3_t target)
+{
+	const float max_acceleration = 5000.0f, max_correction = 3.0f;
+	float speed_change, scale;
+	vec3_t delta, end, start;
+	trace_t tr;
+
+	VectorCopy(state->origin, start);
+
+	if (!p->valid || !p->ground_move || dt <= 0 || dt > 4 * p->interval ||
+		VectorDistance(target, p->pos) > PLAYER_INTERP_SNAP_DISTANCE) {
+		return;
+	}
+	VectorSubtract(state->velocity, p->velocity, delta);
+	speed_change = VectorLength(delta);
+	if (speed_change == 0 || speed_change >= max_acceleration * dt) {
+		return;
+	}
+
+	// s = v*t + a*t*t/2. Only the second term is missing from target.
+	scale = min(0.5f * t * t / dt, max_correction / speed_change);
+	VectorMA(target, scale, delta, end);
+	tr = PM_PlayerTrace(start, end);
+	if (!tr.startsolid && !tr.allsolid && tr.fraction == 1) {
+		VectorCopy(end, target);
+	}
+}
+
+// Returns true when an upward step was considered and its braking history should be kept.
+static qbool CL_InterpVelocityTarget(cl_playerinterp_t *p, const player_state_t *state, float t, double dt,
+	vec3_t target, qbool *free_ground_move)
+{
+	vec3_t move, up, end, start;
+	trace_t tr, riser;
+
+	VectorCopy(state->origin, start);
+
+	*free_ground_move = false;
+	VectorCopy(state->origin, target);
+	if (state->pm_type != PM_NORMAL) {
+		return false;
+	}
+	tr = PM_PlayerTrace(start, start);
+	if (tr.startsolid || tr.allsolid) {
+		return false;
+	}
+
+	// Keep horizontal travel when the vertical part lands before the lead ends.
+	VectorScale(state->velocity, t, move);
+	move[2] = 0;
+	CL_InterpSlide(target, move, &riser);
+	VectorCopy(target, end);
+	end[2] += state->velocity[2] * t;
+	tr = PM_PlayerTrace(target, end);
+	if (!tr.startsolid && !tr.allsolid) {
+		VectorCopy(tr.endpos, target);
+	}
+	if (!state->onground || state->velocity[2] != 0) {
+		return false;
+	}
+	if (CL_InterpFlatDistance2(state->origin, target) > 0.99f * DotProduct(move, move)) {
+		*free_ground_move = riser.fraction == 1;
+		return false;
+	}
+
+	// Compare the slide with the same move started one stair height higher.
+	VectorCopy(state->origin, end);
+	end[2] += 18;
+	tr = PM_PlayerTrace(start, end);
+	if (tr.startsolid || tr.allsolid) {
+		return false;
+	}
+	VectorCopy(tr.endpos, up);
+	CL_InterpSlide(up, move, NULL);
+	VectorCopy(up, end);
+	end[2] = state->origin[2];
+	tr = PM_PlayerTrace(up, end);
+	if (tr.startsolid || tr.allsolid || tr.fraction >= 1 || tr.plane.normal[2] < 0.7f ||
+		CL_InterpFlatDistance2(state->origin, tr.endpos) <= CL_InterpFlatDistance2(state->origin, target)) {
+		return false;
+	}
+	if (tr.endpos[2] > state->origin[2]) {
+		if (CL_InterpStepAllowed(p, state, &riser, t, dt)) {
+			VectorCopy(tr.endpos, target);
+		}
+		return true;
+	}
+	VectorCopy(tr.endpos, target);
+	return false;
+}
+
+// Approximate the local collision box at the opponent's update time using the
+// same packet, rather than blocking his command against our current prediction.
+static qbool CL_InterpAddOwnBox(const player_state_t *state)
+{
+	const player_state_t *self = &cl.frames[state->messagenum & UPDATE_MASK].playerstate[cl.playernum];
+	physent_t *pent = pmove.physents + pmove.numphysent;
+	extern vec3_t player_mins, player_maxs;
+
+	if (!cl_solid_players.value || cl.spectator || pmove.numphysent == MAX_PHYSENTS ||
+		self->messagenum != state->messagenum || !(self->flags & PF_SOLID)) {
+		return false;
+	}
+	memset(pent, 0, sizeof(*pent));
+	VectorCopy(self->origin, pent->origin);
+	VectorCopy(player_mins, pent->mins);
+	VectorCopy(player_maxs, pent->maxs);
+	pmove.numphysent++;
+	return true;
+}
+
+static void CL_PlayerInterpTarget(cl_playerinterp_t *p, const player_state_t *state,
+	float t, double dt, vec3_t target)
+{
+	qbool free_ground_move;
+	vec3_t candidate, start;
+	int physents = pmove.numphysent;
+	qbool own_box;
+	player_state_t moved;
+	trace_t tr;
+
+	VectorCopy(state->origin, start);
+
+	if (!CL_InterpVelocityTarget(p, state, t, dt, target, &free_ground_move)) {
+		p->stops = 0;
+	}
+
+	VectorCopy(target, candidate);
+	if (free_ground_move) {
+		CL_InterpGroundAcceleration(p, state, t, dt, candidate);
+	}
+	if (state->pm_type != PM_NORMAL) {
+		VectorCopy(candidate, target);
+		return;
+	}
+	// If he starts inside our box, it is not where the server had it: leave it out.
+	own_box = CL_InterpAddOwnBox(state);
+	tr = PM_PlayerTrace(start, start);
+	if (own_box && tr.startsolid) {
+		pmove.numphysent = physents;
+		tr = PM_PlayerTrace(start, start);
+	}
+	if (!tr.startsolid && !tr.allsolid) {
+		CL_PredictExactMsec(state, &moved, state->command, (int)(t * 1000 + 0.5f));
+		if (VectorDistance(moved.origin, candidate) < PLAYER_INTERP_COMMAND_REACH) {
+			VectorCopy(moved.origin, candidate);
+		}
+	}
+	// A new command can change the predicted endpoint abruptly. Apply half the
+	// correction over the usual glide, provided the player hull can reach it.
+	if (!VectorCompare(target, candidate)) {
+		VectorInterpolate(target, 0.5f, candidate, candidate);
+		tr = PM_PlayerTrace(start, candidate);
+		if (!tr.startsolid && !tr.allsolid && tr.fraction == 1) {
+			VectorCopy(candidate, target);
+		}
+	}
+	pmove.numphysent = physents;
+}
+
+// Collision solids must already be installed. A zeroed state starts a new glide.
+static void CL_InterpolatePlayer(cl_playerinterp_t *p, const player_state_t *state,
+	const cl_playerinterp_params_t *params, vec3_t origin)
+{
+	qbool reset = !p->valid || params->time < p->last_time ||
+		p->pm_type != state->pm_type ||
+		p->modelindex != state->modelindex || p->dead != !!(state->flags & PF_DEAD);
+	qbool newmsg = reset || state->messagenum != p->messagenum;
+	vec3_t delta, target;
+	double interval, packet_delta, fraction;
+	float shift;
+	trace_t trace;
+	int i;
+
+	if (newmsg) {
+		packet_delta = params->packet_time - p->packet_time;
+		VectorSubtract(state->origin, p->received_origin, delta);
+		reset |= state->messagenum < p->messagenum ||
+			packet_delta <= 0 || packet_delta > PLAYER_INTERP_MAX_GAP ||
+			params->time - p->last_time > PLAYER_INTERP_MAX_GAP ||
+			DotProduct(delta, delta) >= PLAYER_INTERP_SNAP_DISTANCE * PLAYER_INTERP_SNAP_DISTANCE;
+		// Packet stamps use acknowledged command send times, not the opponent's
+		// irregular PF_MSEC clock or jitter in local packet arrival times.
+		interval = reset ? params->server_frame : packet_delta;
+		p->interval = reset ? interval : p->interval + 0.2 * (interval - p->interval);
+		p->interval = bound(0.001, p->interval, 0.05);
+		// Scoreboard ping is averaged. Keep the selected allowance stable
+		// near MVDSV's 20 ms threshold, resetting the estimate with the glide.
+		if (reset) {
+			p->low_ping = params->ping < 20;
+		}
+		else if (params->ping < 18) {
+			p->low_ping = true;
+		}
+		else if (params->ping > 22) {
+			p->low_ping = false;
+		}
+		// MVDSV's allowance plus the glide's estimated mean delay. This is
+		// still an estimate, not an exact hitbox clock.
+		shift = params->no_pred ? 0 : (p->low_ping ? params->server_frame : 0.02);
+		shift += 0.5 * p->interval;
+		// The received origin is from the opponent's last move, not this
+		// server frame. Add that age to the automatic base lead;
+		// otherwise missing moves become a stop followed by a double step.
+		if (state->messagenum == cl.parsecount) {
+			shift += bound(0, params->packet_time - state->state_time, PLAYER_INTERP_MAX_AGE);
+		}
+		shift = bound(0, shift, 0.1);
+		if (reset) {
+			p->valid = false;
+			p->stops = 0;
+			p->stepped = false;
+		}
+		// Velocity history uses packet time too, avoiding render-frame jitter.
+		CL_PlayerInterpTarget(p, state, shift, packet_delta, target);
+		p->ground_move = state->pm_type == PM_NORMAL && state->onground && state->velocity[2] == 0;
+		p->stepped = p->ground_move && target[2] > state->origin[2] + 1;
+		VectorCopy(state->velocity, p->velocity);
+		VectorSubtract(target, p->pos, delta);
+		reset |= DotProduct(delta, delta) >= PLAYER_INTERP_SNAP_DISTANCE * PLAYER_INTERP_SNAP_DISTANCE;
+		if (reset) {
+			VectorCopy(target, p->pos);
+		}
+		VectorCopy(p->pos, p->from);
+		VectorCopy(target, p->to);
+		p->length = reset ? 0 : interval;
+		// Start in the render interval that received the update, avoiding a
+		// stationary render frame at every packet boundary.
+		p->start = params->time - bound(0, params->frametime, p->length);
+		p->valid = true;
+		p->messagenum = state->messagenum;
+		p->packet_time = params->packet_time;
+		p->pm_type = state->pm_type;
+		p->modelindex = state->modelindex;
+		p->dead = !!(state->flags & PF_DEAD);
+		VectorCopy(state->origin, p->received_origin);
+	}
+
+	fraction = p->length > 0 ? (params->time - p->start) / p->length : 1;
+	fraction = bound(0, fraction, 1);
+	for (i = 0; i < 3; ++i) {
+		p->pos[i] = p->from[i] + fraction * (p->to[i] - p->from[i]);
+	}
+	// Both endpoints may be clear while their connecting segment cuts a
+	// corner. Clip the visual correction back from the current target too.
+	VectorCopy(p->to, target);
+	trace = PM_PlayerTrace(target, p->pos);
+	if (trace.startsolid || trace.allsolid) {
+		VectorCopy(target, p->pos);
+	}
+	else {
+		VectorCopy(trace.endpos, p->pos);
+	}
+	VectorCopy(p->pos, origin);
+	p->last_time = params->time;
+}
+
+// Called with this player's collision solids installed. Keep the ordinary prediction
+// separate from its visual correction so movement never feeds back into smoothing.
+static void CL_PredictRemotePlayer(int playernum, player_state_t *state, int msec, vec3_t origin)
+{
+	struct predicted_player *player = &predicted_players[playernum];
+	player_state_t previous, next, exact;
+	vec3_t offset = {0}, error;
+	float lerp_time = cl_predict_lerp_time.value / 1000.0f;
+	qbool smoothing = cl_predict_lerp.value != 0 && lerp_time > 0 && playernum != cl.playernum;
+	qbool exponential = cl_predict_lerp.integer == 2;
+	qbool check_error = smoothing || cl_debug_remote_prediction_errors.value > 0;
+	qbool compare = false;
+
+	if (!smoothing || cl.time < player->lerp_start_time) {
+		player->lerping = false;
+	}
+	if (player->lerping) {
+		double elapsed = cl.time - player->lerp_start_time;
+		float decay = exponential ? exp(-elapsed / lerp_time) : max(0.0f, 1.0f - elapsed / lerp_time);
+
+		VectorScale(player->lerp_offset, decay, offset);
+		// Exponential decay has no finite endpoint; discard a negligible tail.
+		if (decay <= 0 || (exponential && VectorLength(offset) < CL_PREDICT_LERP_STOP_EPSILON)) {
+			VectorClear(offset);
+			player->lerping = false;
+		}
+	}
+
+	if (check_error && !ISPAUSED && player->prediction_valid && state->messagenum != player->prediction_state.messagenum) {
+		double target_time = state->state_time + CL_RemotePredictionMsec(msec) * 0.001;
+		double elapsed = (target_time - player->prediction_state.state_time) * 1000;
+
+		// Do not replay across time resets, stale states, respawns or model changes.
+		if (state->state_time >= player->prediction_state.state_time && elapsed >= 0 && elapsed <= 255 &&
+			state->pm_type == player->prediction_state.pm_type && state->modelindex == player->prediction_state.modelindex) {
+			int remaining = (int)(elapsed + 0.5);
+			usercmd_t command = player->prediction_state.command;
+			prediction_event_sound_t *events = p_event_sound;
+
+			previous = player->prediction_state;
+			// Use the normal predictor's recursive split: different step sizes
+			// manufacture errors under friction, gravity and collisions.
+			if (remaining > 0) {
+				command.msec = remaining;
+				next = previous;
+				CL_PredictUsercmd(&previous, &next, &command, false);
+				previous = next;
+				remaining -= CL_RemotePredictionMsec(command.msec);
+			}
+			// Finish only the milliseconds truncated by that split, so the
+			// compared positions still represent the same time.
+			if (remaining > 0) {
+				command.msec = remaining;
+				next = previous;
+				CL_PredictUsercmd(&previous, &next, &command, false);
+				previous = next;
+			}
+			// This replay only measures an error; keep its sounds out of the event queue.
+			while (p_event_sound != events) {
+				prediction_event_sound_t *event = p_event_sound;
+				p_event_sound = event->next;
+				free(event);
+			}
+			compare = true;
+		}
+		else {
+			player->lerping = false;
+			VectorClear(offset);
+		}
+	}
+
+	exact = *state;
+	if (msec > 0) {
+		state->command.msec = msec;
+		CL_PredictUsercmd(state, &exact, &state->command, false);
+	}
+	VectorCopy(exact.origin, origin);
+
+	if (compare) {
+		float distance;
+
+		VectorSubtract(previous.origin, exact.origin, error);
+		distance = VectorLength(error);
+		if (cl_debug_remote_prediction_errors.value > 0 && distance >= cl_debug_remote_prediction_errors.value) {
+			Com_Printf("Remote prediction error: player=%s distance=%.2f\n", cl.players[playernum].name, distance);
+		}
+		if (smoothing) {
+			// Large discrepancies should snap instead of leaving a displaced model.
+			if (distance >= CL_PREDICT_LERP_SNAP_DISTANCE) {
+				player->lerping = false;
+				VectorClear(offset);
+			}
+			else if (distance > 0) {
+				vec3_t velocity_change;
+
+				// Decay the old correction before adding the new discrepancy to
+				// preserve continuity when another packet changes the prediction.
+				VectorAdd(offset, error, offset);
+				distance = VectorLength(offset);
+				// Compare velocities at the same prediction time. Only snap when
+				// removing the offset has no backward horizontal component.
+				VectorSubtract(exact.velocity, previous.velocity, velocity_change);
+				if (distance >= CL_PREDICT_LERP_SNAP_DISTANCE ||
+					(DotProduct(velocity_change, velocity_change) > CL_PREDICT_LERP_VELOCITY_THRESHOLD * CL_PREDICT_LERP_VELOCITY_THRESHOLD &&
+					 offset[0] * state->velocity[0] + offset[1] * state->velocity[1] <= 0)) {
+					player->lerping = false;
+					VectorClear(offset);
+				}
+				else {
+					VectorCopy(offset, player->lerp_offset);
+					player->lerp_start_time = cl.time;
+					player->lerping = true;
+				}
+			}
+		}
+	}
+	VectorAdd(origin, offset, origin);
+	if (player->lerping) {
+		trace_t trace = PM_PlayerTrace(exact.origin, origin);
+
+		if (trace.startsolid || trace.allsolid) {
+			// The raw position is authoritative when a mover encloses the hull.
+			VectorCopy(exact.origin, origin);
+			VectorClear(player->lerp_offset);
+			player->lerping = false;
+		}
+		else if (trace.fraction < 1) {
+			VectorCopy(trace.endpos, origin);
+			// Trim the saved correction too, without restarting its decay.
+			// Otherwise the blocked part would return when the obstacle moves.
+			VectorScale(player->lerp_offset, trace.fraction, player->lerp_offset);
+			if (trace.fraction == 0) {
+				player->lerping = false;
+			}
+		}
+	}
+	player->prediction_state = *state;
+	player->prediction_valid = check_error;
+}
+
 // Create visible entities in the correct position for all current players
 static void CL_LinkPlayers(void)
 {
+	cl_playerinterp_params_t interp_params;
 	int j, msec, i, flicker, oldphysent;
 	float *org, distance;
 	vec3_t tmp, end, diff;
 	double playertime = CL_PlayerTime();
 	player_info_t *info;
-	player_state_t *state, exact;
+	player_state_t *state;
 	entity_t ent;
 	centity_t *cent;
 	frame_t *frame;
@@ -2082,17 +3116,47 @@ static void CL_LinkPlayers(void)
 
 	frame = &cl.frames[cl.parsecount & UPDATE_MASK];
 	memset (&ent, 0, sizeof(entity_t));
+	interp_params.time = cl.time;
+	interp_params.frametime = cls.frametime;
+	interp_params.packet_time = cl.parsecounttime;
+	interp_params.server_frame = 1.0 / (cl.maxfps >= 20 && cl.maxfps <= 1000 ? cl.maxfps : 77.0);
+	interp_params.enabled = cl_predict_interp.integer != 0;
+	interp_params.ping = cl.players[cl.playernum].ping;
+	interp_params.no_pred = Q_atoi(Info_ValueForKey(cl.serverinfo, "sv_antilag_no_pred")) != 0;
 
 	for (j = 0; j < MAX_CLIENTS; j++, info++, state++) 
 	{
+		qbool was_drawn = predicted_players[j].drawn;
+
 		info = &cl.players[j];
 		state = &frame->playerstate[j];
 		cent = &cl_entities[j + 1];
 
+		// Preserve last frame's validity for lerping while resetting this frame's visibility.
 		predicted_players[j].drawn = false;
+		if (!was_drawn) {
+			predicted_players[j].lerping = false;
+			predicted_players[j].prediction_valid = false;
+			predicted_players[j].interp.valid = false;
+		}
 
 		if (state->messagenum != cl.parsecount)
 			continue;	// not present this frame
+		
+		// Hide player model if camera is inside it (demo playback only)
+		if (cls.demoplayback) {
+			vec3_t cam_dist;
+			float dist;
+			
+			VectorSubtract(state->origin, r_refdef.vieworg, cam_dist);
+			dist = VectorLength(cam_dist);
+			
+			// Skip rendering if camera is very close to player origin
+			// Player hull is roughly 32x32x56, so check if we're within ~20 units
+			if (dist < 25.0f) {
+				continue;
+			}
+		}
 
 		// spawn light flashes, even ones coming from invisible objects
 		if (r_powerupglow.value && !(r_powerupglow.value == 2 && j == cl.viewplayernum)) 
@@ -2153,6 +3217,10 @@ static void CL_LinkPlayers(void)
 
 		// VULT MOTION TRAILS
 		ent.alpha = 0;
+#ifdef FTE_PEXT_SCALE
+		// Scale uses 1/16 units in RD and 1/50 in legacy; zero is unscaled.
+		ent.scale = state->scale / ((cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) ? 16.0f : 50.0f);
+#endif
 		// The player object never gets added.
 		if (j == cl.playernum) {
 			// VULT CAMERAS
@@ -2214,6 +3282,7 @@ static void CL_LinkPlayers(void)
 		ent.scoreboard = (state->modelindex == cl_modelindices[mi_player]) ? info : NULL;
 		ent.frame = state->frame;
 		ent.effects = state->effects; // Electro - added for shells
+		ent.alpha = (float)state->alpha / 255;
 
 		if (cent->frametime >= 0 && cent->frametime <= cl.time) 
 		{
@@ -2234,23 +3303,56 @@ static void CL_LinkPlayers(void)
 
 		// only predict half the move to minimize overruns
 		msec = (cl_predict_half.value ? 500 : 1000) * (cl.paused ? predicted_players[j].paused_sec : (playertime - state->state_time));
-		if (msec <= 0 || !cl_predict_players.value || cls.mvdplayback) {
+		
+		// Scale prediction based on velocity to reduce jitter at low speeds
+		if (cl_predict_scale.value) {
+			float speed = 0;
+			float scale_threshold = CL_PredictScaleThreshold();
+			float scale;
+			int k;
+			for (k = 0; k < 3; k++)
+				speed += fabs(state->velocity[k]);
+			
+			// Normal scaling (linear)
+			if (speed < scale_threshold) {
+				scale = speed / scale_threshold;
+				msec = (int)(msec * scale);
+			}
+		}
+		if (interp_params.enabled && cl_predict_players.value &&
+			!cls.mvdplayback && !ISPAUSED && j != cl.playernum) {
+			oldphysent = pmove.numphysent;
+			// Exclude our current box. The command probe temporarily adds
+			// our position from the same packet as the opponent instead.
+			CL_SetSolidPlayersEx(j, false);
+			CL_InterpolatePlayer(&predicted_players[j].interp, state, &interp_params, ent.origin);
+			pmove.numphysent = oldphysent;
+			VectorCopy(ent.origin, predicted_players[j].drawn_origin);
+			predicted_players[j].msec = 0;
+			predicted_players[j].drawn = true;
+			predicted_players[j].lerping = false;
+			predicted_players[j].prediction_valid = false;
+		}
+		else if (!cl_predict_players.value || cls.mvdplayback) {
 			VectorCopy (state->origin, ent.origin);
 			VectorCopy(ent.origin, predicted_players[j].drawn_origin);
 			predicted_players[j].msec = 0;
 			predicted_players[j].drawn = true;
+			predicted_players[j].lerping = false;
+			predicted_players[j].prediction_valid = false;
+			predicted_players[j].interp.valid = false;
 		}
 		else {
-			// predict players movement
-			msec = min(msec, 255);
-			state->command.msec = msec;
-
+			// A stationary player still needs correction smoothing, even when
+			// velocity scaling leaves no movement to extrapolate.
+			msec = bound(0, msec, 255);
+			predicted_players[j].interp.valid = false;
 			oldphysent = pmove.numphysent;
 			CL_SetSolidPlayers(j);
-			CL_PredictUsercmd(state, &exact, &state->command, false);
+			CL_PredictRemotePlayer(j, state, msec, ent.origin);
 			pmove.numphysent = oldphysent;
-			VectorCopy(exact.origin, ent.origin);
-			VectorCopy(exact.origin, predicted_players[j].drawn_origin);
+
+			VectorCopy(ent.origin, predicted_players[j].drawn_origin);
 			predicted_players[j].msec = msec;
 			predicted_players[j].drawn = true;
 		}
@@ -2344,7 +3446,7 @@ static void CL_LinkPlayers(void)
 		{
 			VectorCopy(cent->lerp_origin, end);
 			end[2] += 12;
-			trace = PM_TraceLine(r_refdef.vieworg, end);
+			trace = PM_TraceLineForVisibility(r_refdef.vieworg, end);
 
 			if (trace.fraction != 1) {
 				VectorSubtract(cent->lerp_origin, r_refdef.vieworg, diff);
@@ -2389,6 +3491,17 @@ static void CL_LinkPlayers(void)
 	}
 }
 
+/* Diagnose the bounded movement reserve once per map, rather than per object. */
+static void CL_PhysentOverflow(void)
+{
+	static int warned_servercount = -1;
+
+	if (warned_servercount != cl.servercount) {
+		Con_DPrintf("Client movement candidate limit reached\n");
+		warned_servercount = cl.servercount;
+	}
+}
+
 // Builds all the pmove physents for the current frame
 void CL_SetSolidEntities (void)
 {
@@ -2405,17 +3518,46 @@ void CL_SetSolidEntities (void)
 	frame = &cl.frames[cl.parsecountmod];
 	pak = &frame->packet_entities;
 
-	for (i = 0; i < pak->num_entities; i++) 
+	for (i = 0; i < (CL_RD_Valid() ? cl.rd->slot_limit : pak->num_entities); i++)
 	{
-		state = &pak->entities[i];
+		entity_state_t projected;
+		const rd_client_entity_t *rd = NULL;
+		if (CL_RD_Valid()) {
+			rd = CL_RD_Entity(i, false);
+			if (i <= MAX_CLIENTS || !rd || !rd->state.solidsize) {
+				continue;
+			}
+			CL_RD_ToLegacy(&rd->state, &projected);
+			state = &projected;
+		}
+		else {
+			state = &pak->entities[i];
+		}
+
+		if (rd && rd->state.solidsize != ES_SOLID_BSP) {
+			physent_t *phys;
+			unsigned int solid = rd->state.solidsize;
+			if (pmove.numphysent == MAX_PHYSENTS) {
+				CL_PhysentOverflow();
+				break;
+			}
+			phys = &pmove.physents[pmove.numphysent++];
+			memset(phys, 0, sizeof(*phys));
+			VectorCopy(state->origin, phys->origin);
+			VectorSet(phys->mins, -(int)(solid & 31)*8, -(int)(solid & 31)*8, -(int)((solid >> 5)&31)*8);
+			VectorSet(phys->maxs, (solid & 31)*8, (solid & 31)*8, ((solid >> 10)&63)*8-32);
+			continue;
+		}
 
 		if (!state->modelindex)
 			continue;
 
 		if (cl.clipmodels[state->modelindex])
 		{
-			if (pmove.numphysent == MAX_PHYSENTS)
+			if (pmove.numphysent == MAX_PHYSENTS) {
+				CL_PhysentOverflow();
 				break;
+			}
 
 			pmove.physents[pmove.numphysent].model = cl.clipmodels[state->modelindex];
 #if defined(FTE_PEXT_TRANS)
@@ -2423,6 +3565,7 @@ void CL_SetSolidEntities (void)
 				state->trans > 0 && state->trans < 255 ? true : false;
 #endif
 			VectorCopy (state->origin, pmove.physents[pmove.numphysent].origin);
+			pmove.physents[pmove.numphysent].info = state->number;
 			pmove.numphysent++;
 		}
 	}
@@ -2467,14 +3610,27 @@ void CL_SetUpPlayerPrediction(qbool dopred)
 #ifdef EXPERIMENTAL_SHOW_ACCELERATION
 		flag_player_pmove = (j == cl.playernum);
 #endif
-		// note that the local player is special, since he moves locally we use his last predicted postition
-		if (j == cl.playernum) 
-		{
-			VectorCopy(cl.frames[cls.netchan.outgoing_sequence & UPDATE_MASK].playerstate[cl.playernum].origin, pplayer->origin);
-		} 
-		else 
+		// the local player moves locally, CL_SetSolidPlayers takes his box from cl.simorg
+		if (j != cl.playernum) 
 		{
 			msec = (cl_predict_half.value ? 500 : 1000) * (playertime - state->state_time);
+			
+			// Scale prediction based on velocity to reduce jitter at low speeds
+			if (cl_predict_scale.value) {
+				float speed = 0;
+				float scale_threshold = CL_PredictScaleThreshold();
+				float scale;
+				int k;
+				for (k = 0; k < 3; k++)
+					speed += fabs(state->velocity[k]);
+				
+				// Normal scaling (linear)
+				if (speed < scale_threshold) {
+					scale = speed / scale_threshold;
+					msec = (int)(msec * scale);
+				}
+			}
+			
 			if (msec <= 0 || !cl_predict_players.value || !dopred || cls.mvdplayback) 
 			{ 
 				VectorCopy (state->origin, pplayer->origin);
@@ -2496,7 +3652,7 @@ void CL_SetUpPlayerPrediction(qbool dopred)
 // Builds all the pmove physents for the current frame.
 // Note that CL_SetUpPlayerPrediction() must be called first!
 // pmove must be setup with world and solid entity hulls before calling (via CL_PredictMove)
-void CL_SetSolidPlayers (int playernum)
+static void CL_SetSolidPlayersEx(int playernum, qbool include_self)
 {
 	int j;
 	struct predicted_player *pplayer;
@@ -2512,26 +3668,35 @@ void CL_SetSolidPlayers (int playernum)
 	{
 		pplayer = &predicted_players[j];
 	
-		if (pmove.numphysent == MAX_PHYSENTS)
+		if (pmove.numphysent == MAX_PHYSENTS) {
+			CL_PhysentOverflow();
 			break;
+		}
 
 		if (!pplayer->active)
 			continue;	// not present this frame
 
 		// the player object never gets added
-		if (j == playernum)
+		if (j == playernum || (!include_self && j == cl.playernum))
 			continue;
 
 		if (!(pplayer->flags & PF_SOLID))
 			continue;
 
 		pent->model = 0;
-		VectorCopy(pplayer->origin, pent->origin);
+		// cl.simorg can move between physics frames (cl_independentPhysics), so take
+		// the local player's box from where he is drawn now
+		VectorCopy(j == cl.playernum ? cl.simorg : pplayer->origin, pent->origin);
 		VectorCopy(player_mins, pent->mins);
 		VectorCopy(player_maxs, pent->maxs);
 		pmove.numphysent++;
 		pent++;
 	}
+}
+
+void CL_SetSolidPlayers(int playernum)
+{
+	CL_SetSolidPlayersEx(playernum, true);
 }
 
 // Builds the visedicts array for cl.time
@@ -2561,7 +3726,7 @@ void CL_EmitEntities (void)
 	CL_UpdateTEnts();
 }
 
-int	mvd_fixangle;
+unsigned int	mvd_fixangle;
 
 static int MVD_TranslateFlags(int src) 
 {
@@ -2627,7 +3792,7 @@ static void MVD_InitInterpolation(void) {
 		pplayer->predict = false;
 
 		tracknum = Cam_TrackNum();
-		if (mvd_fixangle & (1 << i)) {
+		if (mvd_fixangle & (1u << i)) {
 			if (i == tracknum) {
 				VectorCopy(cl.viewangles, state->command.angles);
 				VectorCopy(cl.viewangles, state->viewangles);
@@ -2636,7 +3801,7 @@ static void MVD_InitInterpolation(void) {
 			// no angle interpolation
 			VectorCopy(state->command.angles, oldstate->command.angles);
 
-			mvd_fixangle &= ~(1 << i);
+			mvd_fixangle &= ~(1u << i);
 		}
 
 		// we dont interpolate ourself if we are spectating
@@ -2786,12 +3951,14 @@ void MVD_Interpolate(void)
 void CL_ClearPredict(void) {
 	memset(predicted_players, 0, sizeof(predicted_players));
 	mvd_fixangle = 0;
-#ifdef MVD_PEXT1_WEAPONPREDICTION
 	pmove.effect_frame = 0;
 	pmove.t_width = 0;
 	pmove.impulse = 0;
-	pmove.client_predflags = 0; // don't carry PRDFL_* over to the next server
-#endif
+	cl_last_predicted_movement_sound_frame = -1;
+	cl_last_predicted_movement_sound_chan = -1;
+	cl_last_predicted_movement_sound_sample = NULL;
+	cl_predicted_movement_sound_frame = 0;
+	cl_last_self_movement_impact_sound_time = -999.0;
 }
 
 void CL_CalcPlayerFPS(player_info_t *info, int msec)

@@ -71,6 +71,41 @@ static cvar_t crosshairscalemethod         = {"crosshairscalemethod", "0"};
 static cvar_t crosshairscale               = {"crosshairscale", "0"};
 static int    current_crosshair_pixel_size = 0;
 
+// --- Custom (drawn) crosshair ----------------------------------------------
+// A crosshair defined entirely by floating-point parameters and rasterized with
+// sub-pixel anti-aliasing at the on-screen size, instead of an 8x8 bitmap or a
+// PNG. Resolution-independent and crisp at any scale. Gated behind crosshairvec
+// so the existing crosshair/crosshairimage/crosshair.txt paths are untouched.
+// The four lines are independent, so any subset works (just left, left+right, a T, ...).
+// Lengths/radii are fractions of the crosshair's half-extent (so they're scale-free).
+static void OnChange_crosshairvec(cvar_t *var, char *value, qbool *cancel);
+
+static cvar_t crosshairvec           = {"crosshairvec", "0"}; // 1 = use the custom (drawn) crosshair
+// Shape of the custom crosshair: lengths/radii as fractions of the crosshair half-extent,
+// 0 = that element off. Each re-rasterizes the texture on change via OnChange_crosshairvec;
+// see help_variables.json (or /describe crosshairvec_*) for what each one does.
+static cvar_t crosshairvec_up        = {"crosshairvec_up",        "0.25",   0, OnChange_crosshairvec};
+static cvar_t crosshairvec_down      = {"crosshairvec_down",      "0.25",   0, OnChange_crosshairvec};
+static cvar_t crosshairvec_left      = {"crosshairvec_left",      "0.25",   0, OnChange_crosshairvec};
+static cvar_t crosshairvec_right     = {"crosshairvec_right",     "0.25",   0, OnChange_crosshairvec};
+static cvar_t crosshairvec_gap       = {"crosshairvec_gap",       "0.5",    0, OnChange_crosshairvec};
+static cvar_t crosshairvec_thickness = {"crosshairvec_thickness", "0.125",  0, OnChange_crosshairvec};
+static cvar_t crosshairvec_dot       = {"crosshairvec_dot",       "0",      0, OnChange_crosshairvec};
+static cvar_t crosshairvec_ring      = {"crosshairvec_ring",      "0.75",   0, OnChange_crosshairvec};
+static cvar_t crosshairvec_innerring = {"crosshairvec_innerring", "0",      0, OnChange_crosshairvec};
+static cvar_t crosshairvec_rotate        = {"crosshairvec_rotate",        "0",   0, OnChange_crosshairvec}; // degrees clockwise; rotates the lines (+ -> x)
+static cvar_t crosshairvec_segments      = {"crosshairvec_segments",      "0",   0, OnChange_crosshairvec}; // cut both rings into N arc segments (0 = full rings)
+static cvar_t crosshairvec_segmentgap    = {"crosshairvec_segmentgap",    "0.4", 0, OnChange_crosshairvec}; // empty fraction of each segment's slot
+static cvar_t crosshairvec_segmentrotate = {"crosshairvec_segmentrotate", "0",   0, OnChange_crosshairvec}; // degrees clockwise; rotates the brackets
+static cvar_t crosshairvec_outline   = {"crosshairvec_outline",   "0.0625", 0, OnChange_crosshairvec};
+static cvar_t crosshairvec_outline_color = {"crosshairvec_outline_color", "0 0 0 255", CVAR_COLOR}; // RGBA, applied at draw (no rebuild)
+
+#define PARAMETRIC_CROSSHAIR_MAXSIZE 1024
+static texture_ref crosshair_parametric_fill;            // white shape mask, tinted by crosshaircolor at draw
+static texture_ref crosshair_parametric_outline;         // white dilated mask, tinted by crosshairvec_outline_color
+static qbool       crosshair_parametric_valid     = false;
+static int         crosshair_parametric_last_size = -1;
+
 mpic_t			*draw_disc;
 static mpic_t	*draw_backtile;
 
@@ -155,6 +190,268 @@ static void CreateBuiltinCrosshair(byte* data, int size, int format)
 	}
 }
 
+// Analytic coverage of the 1x1 pixel box at (px,py) by an axis-aligned rect.
+// Returns 0..1; partial overlap along an edge yields a fractional value, which
+// is exactly what gives the parametric crosshair anti-aliased (non-jaggy) edges.
+static float ParametricRectCoverage(float px, float py, float rx0, float ry0, float rx1, float ry1)
+{
+	float ox = min(px + 1.0f, rx1) - max(px, rx0);
+	float oy = min(py + 1.0f, ry1) - max(py, ry0);
+
+	if (ox <= 0.0f || oy <= 0.0f) {
+		return 0.0f;
+	}
+	return (ox > 1.0f ? 1.0f : ox) * (oy > 1.0f ? 1.0f : oy);
+}
+
+// The crosshair's one anti-aliasing primitive: turn a signed distance in texels (negative inside the
+// shape) into 0..1 coverage with a 1px ramp centred on the edge. Every primitive below -- rings, the
+// rotated lines, the dot and the arc-segment caps -- runs its edge through this, so the edge softness
+// is identical everywhere and lives in exactly one place.
+static float ParametricEdge(float sd)
+{
+	return bound(0.0f, 0.5f - sd, 1.0f);
+}
+
+// Coverage of a stroked circle (annulus) for a pixel whose centre is `dist` texels
+// from the crosshair centre. `radius` is the circle radius, `halfwidth` half the stroke width.
+static float ParametricRingCoverage(float dist, float radius, float halfwidth)
+{
+	if (radius <= 0.0f) {
+		return 0.0f;
+	}
+	return ParametricEdge(fabsf(dist - radius) - halfwidth); // sd < 0 inside the stroke band
+}
+
+// Geometry of the custom crosshair, in texels (filled once, sampled per pixel).
+typedef struct {
+	float cx, cy;                 // centre
+	float hw;                     // stroke half-thickness
+	float inner;                  // gap radius (where the lines start)
+	float up, down, left, right;  // per-line tip radius (== inner means that line is off)
+	float ring1, ring2;           // ring radii (0 = off)
+	float dotr;                   // centre dot radius (0 = off)
+	float ct, st;                 // cos/sin of the line rotation (1, 0 when unrotated)
+	qbool line_sdf;               // lines are rotated -> use the SDF box path instead of analytic rects
+	int   segs;                   // arc segments per ring (0 = full rings)
+	float seg_period;             // angular period of one segment slot, 2*pi/segs (radians)
+	float seg_half;               // lit half-span of each segment (radians)
+	float seg_phase;              // bracket rotation (radians), applied as a phase offset on the angle
+} parametric_geom_t;
+
+// Coverage of an axis-aligned box, evaluated in the crosshair's (already rotated) local frame, with
+// the same 1px ramp as the rings. Used for the lines when crosshairvec_rotate is in effect: a rigid
+// rotation preserves distance, so the box signed distance at the rotated sample point is the exact
+// world signed distance and the anti-aliasing stays one pixel wide at any angle (the analytic
+// ParametricRectCoverage above is only correct for axis-aligned lines). (bx,by) is the box centre and
+// (hx,hy) its half-extents, both relative to the crosshair centre.
+static float ParametricBoxCoverage(float lx, float ly, float bx, float by, float hx, float hy)
+{
+	float qx = fabsf(lx - bx) - hx;
+	float qy = fabsf(ly - by) - hy;
+	float ox = max(qx, 0.0f);
+	float oy = max(qy, 0.0f);
+	float sd = sqrtf(ox * ox + oy * oy) + min(max(qx, qy), 0.0f); // < 0 inside the box
+	return ParametricEdge(sd);
+}
+
+// Coverage of one crosshair line. The line is described once, as the axis-aligned rectangle
+// (rx0,ry0)-(rx1,ry1): an unrotated crosshair samples it with the exact analytic box-area coverage
+// (byte-identical to the original), and a rotated one re-derives the same rectangle as an SDF box in
+// the rotated local frame (lx,ly). Describing the rectangle in a single place keeps the rotated and
+// unrotated line geometry from drifting apart.
+static float ParametricLineCoverage(const parametric_geom_t* gm, float fx, float fy, float lx, float ly,
+                                    float rx0, float ry0, float rx1, float ry1)
+{
+	if (!gm->line_sdf) {
+		return ParametricRectCoverage(fx, fy, rx0, ry0, rx1, ry1);
+	}
+	return ParametricBoxCoverage(lx, ly,
+		0.5f * (rx0 + rx1) - gm->cx, 0.5f * (ry0 + ry1) - gm->cy,  // box centre, relative to the crosshair centre
+		0.5f * (rx1 - rx0), 0.5f * (ry1 - ry0));                   // half-extents
+}
+
+// Angular mask that turns a full ring into `gm->segs` evenly spaced arc segments (brackets). The
+// anti-aliasing is done in arc-length (texel) space so the segment ends stay one pixel wide at any
+// radius; the lit span is widened by `grow` texels per side so the outline pass caps the bracket ends.
+// Returns 1 (a solid ring) when segments are off, the ring is sub-pixel, or a segment is too short to
+// resolve two clean edges -- so a full ring stays byte-identical to before. `phi` is the pixel angle
+// atan2f(dy,dx); the bracket rotation is applied here as a phase offset, independent of the line rotation.
+static float ParametricArcMask(const parametric_geom_t* gm, float phi, float radius, float grow)
+{
+	float a, seghalf;
+
+	if (gm->segs <= 0 || radius < 0.5f) {
+		return 1.0f;
+	}
+	if (2.0f * gm->seg_half * radius < 2.0f) {                          // too small to resolve two clean edges -> solid ring
+		return 1.0f;                                                    // test the un-grown span so fill and outline agree
+	}
+	seghalf = gm->seg_half + grow / radius;                            // outline pass extends the caps by `grow` texels
+	phi    -= gm->seg_phase;                                            // bracket rotation = phase offset on the angle
+	a       = phi - gm->seg_period * floorf(phi / gm->seg_period + 0.5f); // signed angular distance to the nearest segment centre
+	return ParametricEdge((fabsf(a) - seghalf) * radius);              // 1px ramp; sd = arc-length distance outside the lit span
+}
+
+// Union coverage of every primitive at one pixel, each grown outward by `grow` texels.
+// grow=0 yields the shape; grow=outline yields the dilated shape used for the outline.
+static float ParametricCoverage(const parametric_geom_t* gm, float fx, float fy, float dx, float dy, float dist, float grow)
+{
+	float h   = gm->hw + grow;
+	float in  = gm->inner - grow;
+	float cov = 0.0f;
+
+	float lx  = 0.0f, ly = 0.0f;
+	float phi = 0.0f;
+
+	if (gm->line_sdf) {           // sample point in the line-rotated local frame (only when rotation is on)
+		lx =  dx * gm->ct + dy * gm->st;
+		ly = -dx * gm->st + dy * gm->ct;
+	}
+	// Each line is drawn only if it has length. ParametricLineCoverage picks the exact analytic rect
+	// (unrotated, byte-identical to before) or the SDF box (rotated) from the one rectangle given here.
+	if (gm->up > gm->inner) {
+		cov = max(cov, ParametricLineCoverage(gm, fx, fy, lx, ly, gm->cx - h, gm->cy - (gm->up + grow), gm->cx + h, gm->cy - in));
+	}
+	if (gm->down > gm->inner) {
+		cov = max(cov, ParametricLineCoverage(gm, fx, fy, lx, ly, gm->cx - h, gm->cy + in, gm->cx + h, gm->cy + (gm->down + grow)));
+	}
+	if (gm->left > gm->inner) {
+		cov = max(cov, ParametricLineCoverage(gm, fx, fy, lx, ly, gm->cx - (gm->left + grow), gm->cy - h, gm->cx - in, gm->cy + h));
+	}
+	if (gm->right > gm->inner) {
+		cov = max(cov, ParametricLineCoverage(gm, fx, fy, lx, ly, gm->cx + in, gm->cy - h, gm->cx + (gm->right + grow), gm->cy + h));
+	}
+
+	// Rings, optionally cut into arc segments. ParametricArcMask returns exactly 1 when segments are off,
+	// so these two lines are the full-ring case too (x * 1 is exact, so the default stays byte-identical).
+	if (gm->segs > 0) {
+		phi = atan2f(dy, dx);     // pixel angle, computed once and shared by both rings (same dx,dy)
+	}
+	cov = max(cov, ParametricRingCoverage(dist, gm->ring1, h) * ParametricArcMask(gm, phi, gm->ring1, grow));
+	cov = max(cov, ParametricRingCoverage(dist, gm->ring2, h) * ParametricArcMask(gm, phi, gm->ring2, grow));
+
+	if (gm->dotr > 0.0f) {
+		cov = max(cov, ParametricEdge(dist - (gm->dotr + grow)));  // centre dot
+	}
+	return cov;
+}
+
+// Rasterize the parametric crosshair into two white premultiplied coverage masks (the shape,
+// and the dilated shape for the outline) and upload them. The colours are applied at draw time
+// (a free GPU modulate), so changing a colour never rebuilds the texture.
+static void BuildParametricCrosshair(int size)
+{
+	const float R    = size * 0.5f;   // half-extent, in texels
+	byte* fillbuf = (byte*)Q_malloc(size * size * 4);
+	byte* outbuf  = NULL;                       // built only when the outline is enabled
+	parametric_geom_t gm;
+	float ow;
+	int x, y;
+
+	// all geometry is floating point -> the shape is exact, not quantised to a grid
+	float t  = bound(0.01f, crosshairvec_thickness.value, 1.0f);
+	float g  = bound(0.0f,  crosshairvec_gap.value,       0.95f);
+	float lu = bound(0.0f,  crosshairvec_up.value,        1.0f);
+	float ld = bound(0.0f,  crosshairvec_down.value,      1.0f);
+	float ll = bound(0.0f,  crosshairvec_left.value,      1.0f);
+	float lr = bound(0.0f,  crosshairvec_right.value,     1.0f);
+	float d  = bound(0.0f,  crosshairvec_dot.value,       1.0f);
+	float r1 = bound(0.0f,  crosshairvec_ring.value,      1.0f);
+	float r2 = bound(0.0f,  crosshairvec_innerring.value, 1.0f);
+
+	gm.cx    = gm.cy = R;                          // centre
+	gm.hw    = 0.5f * t * R;                       // stroke half-thickness (texels)
+	gm.inner = g * R;                              // gap radius
+	gm.up    = min(gm.inner + lu * R, R - 1.0f);   // per-line tip radius (== inner => line off)
+	gm.down  = min(gm.inner + ld * R, R - 1.0f);
+	gm.left  = min(gm.inner + ll * R, R - 1.0f);
+	gm.right = min(gm.inner + lr * R, R - 1.0f);
+	gm.dotr  = 0.5f * d * R;                        // dot radius (0 when dot off)
+	gm.ring1 = min(r1 * R, R - gm.hw - 1.0f);       // outer ring radius (clamped so stroke fits)
+	gm.ring2 = min(r2 * R, R - gm.hw - 1.0f);       // inner ring radius
+	ow       = bound(0.0f, crosshairvec_outline.value, 0.5f) * R; // outline width (texels)
+
+	{
+		// Rotation and ring segmentation. Both are baked into the texture (shape params, rebuilt on
+		// change), so they cost nothing per frame. theta rotates the lines; the bracket rotation is a
+		// separate phase. At the defaults (rotate 0, segments 0) line_sdf is false and segs is 0, so the
+		// analytic line path and full-ring path run unchanged and the mask is byte-identical to before.
+		float theta = DEG2RAD(fmodf(crosshairvec_rotate.value, 360.0f));
+		int   nseg  = (int)bound(0.0f, crosshairvec_segments.value, 64.0f);
+		float sgap  = bound(0.0f, crosshairvec_segmentgap.value, 0.95f);
+
+		gm.ct         = cosf(theta);
+		gm.st         = sinf(theta);
+		// Any rotation switches the lines to the SDF path; rotate 0 keeps the exact analytic coverage, so
+		// the default is unchanged and only a rotated crosshair pays the sub-pixel SDF-vs-analytic
+		// difference at the line ends (the rings and dot are circular, so they are unaffected either way).
+		gm.line_sdf   = (theta != 0.0f);                                            // y-down: +theta is clockwise
+		gm.segs       = nseg;
+		gm.seg_period = nseg ? (2.0f * (float)M_PI / (float)nseg) : 0.0f;
+		gm.seg_half   = nseg ? (0.5f * gm.seg_period * (1.0f - sgap)) : 0.0f;
+		gm.seg_phase  = DEG2RAD(fmodf(crosshairvec_segmentrotate.value, 360.0f));   // rotates the brackets, independent of the lines
+	}
+
+	if (ow > 0.0f) {                              // no outline mask when there's no outline to draw
+		outbuf = (byte*)Q_malloc(size * size * 4);
+	}
+
+	for (y = 0; y < size; y++) {
+		for (x = 0; x < size; x++) {
+			float fx = (float)x, fy = (float)y;
+			float dx = (fx + 0.5f) - gm.cx, dy = (fy + 0.5f) - gm.cy;
+			float dist = sqrtf(dx * dx + dy * dy);
+			float fill = ParametricCoverage(&gm, fx, fy, dx, dy, dist, 0.0f);
+			int   o    = (y * size + x) * 4;
+
+			// white premultiplied fill mask (rgb == alpha == coverage); tinted by crosshaircolor at draw.
+			fillbuf[o + 0] = fillbuf[o + 1] = fillbuf[o + 2] = fillbuf[o + 3] = (byte)(bound(0.0f, fill, 1.0f) * 255.0f + 0.5f);
+
+			if (outbuf) {
+				// outline = the dilated shape minus the fill (the rim only), so it never shows
+				// through a translucent fill. Tinted by crosshairvec_outline_color at draw.
+				float line   = ParametricCoverage(&gm, fx, fy, dx, dy, dist, ow);
+				float border = line * (1.0f - fill);
+				outbuf[o + 0] = outbuf[o + 1] = outbuf[o + 2] = outbuf[o + 3] = (byte)(bound(0.0f, border, 1.0f) * 255.0f + 0.5f);
+			}
+		}
+	}
+
+	// TEX_ALPHA keeps the alpha channel and TEX_LUMA skips gamma (it would touch rgb but not
+	// alpha and break the premultiplied invariant). ezquake's 2D blend is premultiplied.
+	crosshair_parametric_fill = R_LoadTexturePixels(fillbuf, "cross:vec_fill", size, size, TEX_ALPHA | TEX_NOSCALE | TEX_LUMA);
+	renderer.TextureWrapModeClamp(crosshair_parametric_fill);
+	if (outbuf) {
+		crosshair_parametric_outline = R_LoadTexturePixels(outbuf, "cross:vec_outline", size, size, TEX_ALPHA | TEX_NOSCALE | TEX_LUMA);
+		renderer.TextureWrapModeClamp(crosshair_parametric_outline);
+		Q_free(outbuf);
+	}
+
+	Q_free(fillbuf);
+}
+
+// A shape cvar changed -> drop the cached texture; the next draw rebuilds it. Same
+// OnChange-invalidation idiom as OnChange_crosshairimage above.
+static void OnChange_crosshairvec(cvar_t *var, char *value, qbool *cancel)
+{
+	crosshair_parametric_valid = false;
+}
+
+// Rebuild the masks only when invalidated (a shape cvar changed, or a renderer reload) or when
+// the on-screen size changed. Colours are applied at draw, so they never trigger a rebuild.
+static void EnsureParametricCrosshair(int size)
+{
+	if (crosshair_parametric_valid && crosshair_parametric_last_size == size) {
+		return;
+	}
+
+	BuildParametricCrosshair(size);
+
+	crosshair_parametric_last_size = size;
+	crosshair_parametric_valid = true;
+}
+
 /*
 * Draw_CopyMPICKeepSize
 * Copy data from src to dst but keep unchanged dst->width and dst->height
@@ -223,7 +520,7 @@ void customCrosshair_Init(void)
 	customcrosshair_loaded = CROSSHAIR_NONE;
 	R_TextureReferenceInvalidate(crosshairtexture_txt.texnum);
 
-	if (!(f = FS_OpenVFS("crosshairs/crosshair.txt", "rb", FS_ANY))) {
+	if (!(f = FS_OpenVFS("crosshairs/crosshair.txt", "rb", FS_GAME))) {
 		return;
 	}
 
@@ -290,6 +587,7 @@ void Draw_InitCrosshairs(void)
 {
 	char str[256] = {0};
 
+	crosshair_parametric_valid = false; // texture handle is stale after a renderer reload; force rebuild
 	BuildBuiltinCrosshairs();
 	customCrosshair_Init(); // safe re-init
 
@@ -343,6 +641,10 @@ wadpic_t wad_pictures[WADPIC_PIC_COUNT];
 
 mpic_t *Draw_CacheWadPic(char *name, int code)
 {
+	static mpic_t optional_faces[3];
+	qbool optional_face = code == WADPIC_FACE_QUADINVU ||
+		code == WADPIC_FACE_QUADINVI || code == WADPIC_FACE_QUADINVUI;
+	qbool missing_optional_lump = true;
 	qpic_t *p;
 	mpic_t *pic, *pic_24bit;
 	wadpic_t* wadpic = NULL;
@@ -351,7 +653,13 @@ mpic_t *Draw_CacheWadPic(char *name, int code)
 		wadpic = &wad_pictures[code];
 	}
 
-	p = W_GetLumpName (name);
+	if (optional_face) {
+		p = W_LumpExists(name) ? W_GetLumpName(name) : NULL;
+	} else {
+		p = W_GetLumpName(name);
+	}
+	missing_optional_lump = optional_face && !p;
+
 	pic = (mpic_t *)p;
 	if (wadpic) {
 		strlcpy(wadpic->name, name, sizeof(wadpic->name));
@@ -361,6 +669,13 @@ mpic_t *Draw_CacheWadPic(char *name, int code)
 	if ((pic_24bit = R_LoadPicImage(va("textures/wad/%s", name), name, 0, 0, TEX_ALPHA)) ||
 		(pic_24bit = R_LoadPicImage(va("gfx/%s", name), name, 0, 0, TEX_ALPHA)))
 	{
+		if (missing_optional_lump) {
+			pic = &optional_faces[code - WADPIC_FACE_QUADINVU];
+			memset(pic, 0, sizeof(*pic));
+			pic->width = 24;
+			pic->height = 24;
+			wadpic->pic = pic;
+		}
 		// Only keep the size info from the lump. The other stuff is copied from the 24 bit image.
 		pic->sh		= pic_24bit->sh;
 		pic->sl		= pic_24bit->sl;
@@ -373,6 +688,10 @@ mpic_t *Draw_CacheWadPic(char *name, int code)
 		}
 
 		return pic;
+	}
+
+	if (missing_optional_lump) {
+		return NULL;
 	}
 
 	R_LoadPicTexture(name, pic, p->data);
@@ -397,9 +716,8 @@ mpic_t *Draw_CachePicSafe(const char *path, qbool crash, qbool only24bit)
 	char lmp_path[MAX_PATH];
 	mpic_t *fpic;
 	mpic_t *pic_24bit;
-	qbool lmp_found = false;
-	qpic_t *dat = NULL;
-	vfsfile_t *v = NULL;
+	qpic_t *dat;
+	int lmp_len = 0;
 
 	// Check if the picture was already cached, if so inc refcount.
 	if ((fpic = CachePic_Find(path, true))) {
@@ -426,26 +744,23 @@ mpic_t *Draw_CachePicSafe(const char *path, qbool crash, qbool only24bit)
 	}
 
 	// Load the ".lmp" file.
-	if ((v = FS_OpenVFS(lmp_path, "rb", FS_ANY))) {
-		VFS_CLOSE(v);
-
-		if (!(dat = (qpic_t *)FS_LoadTempFile(lmp_path, NULL))) {
-			if(crash) {
-				Sys_Error ("Draw_CachePicSafe: failed to load %s", lmp_path);
-			}
-			return NULL;
-		}
-		lmp_found = true;
-
-		// Make sure the width and height are correct.
+	dat = (qpic_t *)FS_LoadGameTempFile(lmp_path, &lmp_len);
+	if (dat && lmp_len < 8) {
+		dat = NULL;
+	}
+	if (dat) {
 		SwapPic (dat);
+		// Ignore a lmp whose header claims more pixels than the file holds.
+		if (dat->width <= 0 || dat->height <= 0 || (long long)dat->width * dat->height > lmp_len - 8) {
+			dat = NULL;
+		}
 	}
 
 	// Try loading the 24-bit picture.
 	// If that fails load the data for the lmp instead.
 	if ((pic_24bit = R_LoadPicImage(path, NULL, 0, 0, TEX_ALPHA))) {
 		// Only use the lmp-data if there was one.
-		if (lmp_found) {
+		if (dat) {
 			pic_24bit->width = dat->width;
 			pic_24bit->height = dat->height;
 		}
@@ -540,8 +855,6 @@ static void Draw_Precache(void)
 	}
 }
 
-void Draw_InitConback (void);
-
 void Draw_Shutdown(void)
 {
 	W_FreeWadFile();
@@ -573,6 +886,23 @@ void Draw_Init (void)
 		Cvar_Register(&crosshairscale);
 		Cvar_Register(&crosshairscalemethod);
 		Cvar_Register(&r_smoothcrosshair);
+
+		Cvar_Register(&crosshairvec);
+		Cvar_Register(&crosshairvec_up);
+		Cvar_Register(&crosshairvec_down);
+		Cvar_Register(&crosshairvec_left);
+		Cvar_Register(&crosshairvec_right);
+		Cvar_Register(&crosshairvec_gap);
+		Cvar_Register(&crosshairvec_thickness);
+		Cvar_Register(&crosshairvec_dot);
+		Cvar_Register(&crosshairvec_ring);
+		Cvar_Register(&crosshairvec_innerring);
+		Cvar_Register(&crosshairvec_rotate);
+		Cvar_Register(&crosshairvec_segments);
+		Cvar_Register(&crosshairvec_segmentgap);
+		Cvar_Register(&crosshairvec_segmentrotate);
+		Cvar_Register(&crosshairvec_outline);
+		Cvar_Register(&crosshairvec_outline_color);
 
 		Cvar_ResetCurrentGroup();
 	}
@@ -618,7 +948,8 @@ void Draw_Crosshair (void)
 		BuildBuiltinCrosshairs();
 	}
 
-	if ((crosshair.value >= 2 && crosshair.value <= NUMCROSSHAIRS + 1) ||
+	if (crosshairvec.integer ||
+		(crosshair.value >= 2 && crosshair.value <= NUMCROSSHAIRS + 1) ||
 		((customcrosshair_loaded & CROSSHAIR_TXT) && crosshair.value == 1) ||
 		(customcrosshair_loaded & CROSSHAIR_IMAGE)) {
 		texture_ref texnum;
@@ -643,7 +974,20 @@ void Draw_Crosshair (void)
 		col[2] = crosshaircolor.color[2];
 		col[3] = bound(0, crosshairalpha.value, 1) * 255;
 
-		if (customcrosshair_loaded & CROSSHAIR_IMAGE) {
+		if (crosshairvec.integer) {
+			// Rasterize at the on-screen pixel size (~1:1) so the anti-aliasing stays crisp at
+			// any scale instead of bilinear-minifying a fixed-size texture. One size per frame:
+			// a multiview inset draws this same texture scaled (via the half_size block below).
+			float r = (crosshair_pixel_size * 0.5f) * crosshair_scale * bound(0, crosshairsize.value, 20);
+			int target = (int)(2.0f * r * (float)glwidth / width2d + 0.5f);
+
+			EnsureParametricCrosshair(bound(32, target, PARAMETRIC_CROSSHAIR_MAXSIZE));
+			texnum = crosshair_parametric_fill;  // tinted by crosshaircolor via the shared col[] (like every other type)
+			ofs1 = ofs2 = r;       // symmetric: the parametric texture is centred exactly
+			sl = tl = 0.0f;
+			sh = th = 1.0f;
+		}
+		else if (customcrosshair_loaded & CROSSHAIR_IMAGE) {
 			texnum = crosshairpic.texnum;
 			ofs1 = (crosshairpic.width * 0.5f - 0.5f) * bound(0, crosshairsize.value, 20);
 			ofs2 = (crosshairpic.height * 0.5f + 0.5f) * bound(0, crosshairsize.value, 20);
@@ -669,6 +1013,17 @@ void Draw_Crosshair (void)
 		if (half_size) {
 			ofs1 *= 0.5f;
 			ofs2 *= 0.5f;
+		}
+
+		// crosshairvec draws its outline as a separate pass behind the fill, so each keeps its
+		// own colour as a free draw-time modulate (no texture rebuild when a colour changes).
+		if (crosshairvec.integer && crosshairvec_outline.value > 0) {
+			byte ocol[4];
+			ocol[0] = crosshairvec_outline_color.color[0];
+			ocol[1] = crosshairvec_outline_color.color[1];
+			ocol[2] = crosshairvec_outline_color.color[2];
+			ocol[3] = crosshairvec_outline_color.color[3] * bound(0, crosshairalpha.value, 1);
+			R_DrawImage(x - ofs1, y - ofs1, ofs1 + ofs2, ofs1 + ofs2, 0, 0, 1, 1, ocol, false, crosshair_parametric_outline, false, true);
 		}
 
 		R_DrawImage(x - ofs1, y - ofs1, ofs1 + ofs2, ofs1 + ofs2, sl, tl, sh - sl, th - tl, col, false, texnum, false, true);
@@ -885,6 +1240,192 @@ void Draw_AlphaCircleFill(float x, float y, float radius, byte color, float alph
 	Draw_AlphaCircle(x, y, radius, 1.0, true, color, alpha);
 }
 
+void Draw_AlphaRoundedRectangleRGB(float x, float y, float w, float h, float radius_tl, float radius_tr, float radius_br, float radius_bl, float thickness, qbool fill, color_t color)
+{
+	// If all radii are 0, just draw a regular rectangle
+	if (radius_tl <= 0 && radius_tr <= 0 && radius_br <= 0 && radius_bl <= 0) {
+		Draw_AlphaRectangleRGB(x, y, w, h, thickness, fill, color);
+		return;
+	}
+
+	// Clamp radii to half the smaller dimension
+	float max_radius = min(w, h) * 0.5f;
+	radius_tl = min(radius_tl, max_radius);
+	radius_tr = min(radius_tr, max_radius);
+	radius_br = min(radius_br, max_radius);
+	radius_bl = min(radius_bl, max_radius);
+
+	// Also ensure that adjacent corners don't overlap
+	if (radius_tl + radius_tr > w) {
+		float scale = w / (radius_tl + radius_tr);
+		radius_tl *= scale;
+		radius_tr *= scale;
+	}
+	if (radius_bl + radius_br > w) {
+		float scale = w / (radius_bl + radius_br);
+		radius_bl *= scale;
+		radius_br *= scale;
+	}
+	if (radius_tl + radius_bl > h) {
+		float scale = h / (radius_tl + radius_bl);
+		radius_tl *= scale;
+		radius_bl *= scale;
+	}
+	if (radius_tr + radius_br > h) {
+		float scale = h / (radius_tr + radius_br);
+		radius_tr *= scale;
+		radius_br *= scale;
+	}
+
+	if (fill) {
+		float left_band = max(radius_tl, radius_bl);
+		float right_band = max(radius_tr, radius_br);
+		float top_band = max(radius_tl, radius_tr);
+		float bottom_band = max(radius_bl, radius_br);
+		float center_w = w - left_band - right_band;
+		float center_h = h - top_band - bottom_band;
+		float band_start, band_end_gap, band_height;
+
+		// Center rectangle
+		if (center_w > 0 && center_h > 0) {
+			Draw_AlphaFillRGB(x + left_band, y + top_band, center_w, center_h, color);
+		}
+
+		// Top rectangle
+		if (top_band > 0) {
+			float top_width = w - radius_tl - radius_tr;
+			if (top_width > 0) {
+				Draw_AlphaFillRGB(x + radius_tl, y, top_width, top_band, color);
+			}
+		}
+
+		// Bottom rectangle
+		if (bottom_band > 0) {
+			float bottom_width = w - radius_bl - radius_br;
+			if (bottom_width > 0) {
+				Draw_AlphaFillRGB(x + radius_bl, y + h - bottom_band, bottom_width, bottom_band, color);
+			}
+		}
+
+		// Left rectangle - skip areas already filled by top/bottom strips when corner radius is zero.
+		if (left_band > 0) {
+			band_start = (radius_tl > 0) ? radius_tl : top_band;
+			band_end_gap = (radius_bl > 0) ? radius_bl : bottom_band;
+			band_height = h - band_start - band_end_gap;
+			if (band_height > 0) {
+				Draw_AlphaFillRGB(x, y + band_start, left_band, band_height, color);
+			}
+		}
+
+		// Right rectangle - same treatment to avoid overdrawing non-rounded corners.
+		if (right_band > 0) {
+			band_start = (radius_tr > 0) ? radius_tr : top_band;
+			band_end_gap = (radius_br > 0) ? radius_br : bottom_band;
+			band_height = h - band_start - band_end_gap;
+			if (band_height > 0) {
+				Draw_AlphaFillRGB(x + w - right_band, y + band_start, right_band, band_height, color);
+			}
+		}
+
+		// Fill the corners with pie slices; convert to premultiplied color so their shading matches the rectangles.
+		color_t corner_color = color;
+		if (radius_tl > 0 || radius_tr > 0 || radius_br > 0 || radius_bl > 0) {
+			byte corner_bytes[4];
+			COLOR_TO_RGBA(color, corner_bytes);
+			corner_color = RGBAVECT_TO_COLOR_PREMULT(corner_bytes);
+		}
+		
+		if (radius_tl > 0)
+			Draw_AlphaPieSliceRGB(x + radius_tl, y + radius_tl, radius_tl, 0.5 * M_PI, M_PI, 1, true, corner_color);
+		if (radius_tr > 0)
+			Draw_AlphaPieSliceRGB(x + w - radius_tr, y + radius_tr, radius_tr, 0, 0.5 * M_PI, 1, true, corner_color);
+		if (radius_br > 0)
+			Draw_AlphaPieSliceRGB(x + w - radius_br, y + h - radius_br, radius_br, 1.5 * M_PI, 2 * M_PI, 1, true, corner_color);
+		if (radius_bl > 0)
+			Draw_AlphaPieSliceRGB(x + radius_bl, y + h - radius_bl, radius_bl, M_PI, 1.5 * M_PI, 1, true, corner_color);
+	} else {
+		// For outline/border, we need to draw just the curved parts
+		// Since Draw_AlphaPieSliceRGB draws full pie slices with lines to center,
+		// we'll use Draw_AlphaCircleRGB with appropriate angles for each corner
+		
+		// Draw straight lines for the edges
+		Draw_AlphaLineRGB(x + radius_tl, y, x + w - radius_tr, y, thickness, color);
+		Draw_AlphaLineRGB(x + radius_bl, y + h, x + w - radius_br, y + h, thickness, color);
+		Draw_AlphaLineRGB(x, y + radius_tl, x, y + h - radius_bl, thickness, color);
+		Draw_AlphaLineRGB(x + w, y + radius_tr, x + w, y + h - radius_br, thickness, color);
+		
+		// For corners, we'll draw small arc segments
+		// We need to draw many small lines to approximate the curves
+		int segments = 16; // Number of segments per quarter circle
+		int i;
+		
+		// Top-left corner - arc from top to left
+		if (radius_tl > 0) {
+			float x1 = 0, y1 = 0;
+			for (i = 0; i <= segments; i++) {
+				float angle = M_PI * 0.5 + (i * 0.5 * M_PI) / segments;
+				float px = x + radius_tl + radius_tl * cos(angle);
+				float py = y + radius_tl - radius_tl * sin(angle);
+				if (i > 0) {
+					Draw_AlphaLineRGB(x1, y1, px, py, thickness, color);
+				}
+				x1 = px;
+				y1 = py;
+			}
+		}
+		
+		// Top-right corner - arc from right to top
+		if (radius_tr > 0) {
+			float x1 = 0, y1 = 0;
+			for (i = 0; i <= segments; i++) {
+				float angle = (i * 0.5 * M_PI) / segments;
+				float px = x + w - radius_tr + radius_tr * cos(angle);
+				float py = y + radius_tr - radius_tr * sin(angle);
+				if (i > 0) {
+					Draw_AlphaLineRGB(x1, y1, px, py, thickness, color);
+				}
+				x1 = px;
+				y1 = py;
+			}
+		}
+		
+		// Bottom-right corner - arc from bottom to right
+		if (radius_br > 0) {
+			float x1 = 0, y1 = 0;
+			for (i = 0; i <= segments; i++) {
+				float angle = 1.5 * M_PI + (i * 0.5 * M_PI) / segments;
+				float px = x + w - radius_br + radius_br * cos(angle);
+				float py = y + h - radius_br - radius_br * sin(angle);
+				if (i > 0) {
+					Draw_AlphaLineRGB(x1, y1, px, py, thickness, color);
+				}
+				x1 = px;
+				y1 = py;
+			}
+		}
+		
+		// Bottom-left corner - arc from left to bottom  
+		if (radius_bl > 0) {
+			float x1 = 0, y1 = 0;
+			for (i = 0; i <= segments; i++) {
+				float angle = M_PI + (i * 0.5 * M_PI) / segments;
+				float px = x + radius_bl + radius_bl * cos(angle);
+				float py = y + h - radius_bl - radius_bl * sin(angle);
+				if (i > 0) {
+					Draw_AlphaLineRGB(x1, y1, px, py, thickness, color);
+				}
+				x1 = px;
+				y1 = py;
+			}
+		}
+	}
+}
+
+void Draw_AlphaRoundedFillRGB(float x, float y, float w, float h, float radius_tl, float radius_tr, float radius_br, float radius_bl, color_t color)
+{
+	Draw_AlphaRoundedRectangleRGB(x, y, w, h, radius_tl, radius_tr, radius_br, radius_bl, 1, true, color);
+}
+
 //
 // SCALE versions of some functions
 //
@@ -1032,7 +1573,7 @@ void Draw_InitConback(void)
 		return;
 	}
 
-	if (!(cb = (qpic_t *)FS_LoadHeapFile("gfx/conback.lmp", NULL))) {
+	if (!(cb = (qpic_t *)FS_LoadGameHeapFile("gfx/conback.lmp", NULL))) {
 		Sys_Error("Couldn't load gfx/conback.lmp");
 		return;
 	}
@@ -1055,6 +1596,45 @@ void Draw_InitConback(void)
 
 	// Free loaded console.
 	Q_free(cb);
+}
+
+void Draw_MapVote(float x, float y, int width, int height, float alpha_override)
+{
+	mpic_t *lvlshot = NULL;
+    float alpha = alpha_override >= 0 ? alpha_override :
+                  ((SCR_NEED_CONSOLE_BACKGROUND ? 1 : bound(0, scr_conalpha.value, 1)) * overall_alpha);
+
+    if (map_vote_map[0])
+    {
+        // Load per-level conback once
+        if (strncmp(map_vote_map, last_mapname, sizeof(last_mapname)))
+        {
+            char name[MAX_QPATH];
+            mpic_t* old_levelshot = last_lvlshot;
+
+            snprintf(name, sizeof(name), "textures/levelshots/%s.xxx", map_vote_map);
+            if ((last_lvlshot = Draw_CachePicSafe(name, false, true)))
+            {
+                last_lvlshot->width  = conback.width;
+                last_lvlshot->height = conback.height;
+            }
+
+            if (last_lvlshot != old_levelshot)
+                Draw_DeleteOldLevelshot(old_levelshot);
+
+            strlcpy(last_mapname, map_vote_map, sizeof(last_mapname));
+        }
+
+        lvlshot = last_lvlshot;
+    }
+
+    if (!alpha)
+        return;
+
+    if (lvlshot)
+        Draw_FitPicAlphaCenter(x, y, width, height, lvlshot, alpha);
+    else
+        Draw_FitPicAlphaCenter(x, y, width, height, &conback, alpha);
 }
 
 void Draw_ConsoleBackground(int lines)

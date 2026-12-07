@@ -31,6 +31,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <stdlib.h>
 #include <ctype.h>
 #include <assert.h>
+#include <limits.h>
 
 #define wchar unsigned short	// 16-bit Unicode char
 
@@ -78,6 +79,24 @@ typedef unsigned char byte;
 #define bound(a,b,c) ((a) >= (c) ? (a) : \
 					(b) < (a) ? (a) : (b) > (c) ? (c) : (b))
 
+// bound() for floats that also handles NaN, which bound() returns unchanged. NaN is
+// treated as 0. Use it before converting an untrusted float to an integer type:
+// that conversion is undefined for NaN and for values the type cannot hold.
+static inline float boundf(float low, float value, float high)
+{
+	if (value != value) {
+		value = 0;
+	}
+	return bound(low, value, high);
+}
+
+// A float as an int: NaN gives 0 and a value outside the range of int its nearest end.
+// 2147483520 is the largest float below 2^31.
+static inline int Q_ftoi(float value)
+{
+	return (int)boundf(-2147483648.0f, value, 2147483520.0f);
+}
+
 #define isspace2(c) ((c) == 0x09 || (c) == 0x0D || (c) == 0x0A || (c) == 0x20)
 
 //============================================================================
@@ -91,30 +110,9 @@ typedef unsigned char byte;
 
 //============================================================================
 
-struct sizebuf_s;
-
-typedef void (*sizebuf_overflow_handler_func_t)(struct sizebuf_s*, int);
-
-typedef struct sizebuf_s {
-	qbool	allowoverflow;	// if false, do a Sys_Error
-	qbool	overflowed;		// set to true if the buffer size failed
-	byte	*data;
-	int		maxsize;
-	int		cursize;
-	sizebuf_overflow_handler_func_t overflow_handler;
-} sizebuf_t;
-
-#define MSG_HasOverflowHandler(m) ((m)->overflow_handler != NULL)
+#include "sizebuf.h"
 
 extern char *com_args_original;
-
-void SZ_Init(sizebuf_t *buf, byte *data, int length);
-void SZ_InitEx(sizebuf_t *buf, byte *data, int length, qbool allowoverflow);
-void SZ_InitEx2(sizebuf_t* buf, byte* data, int length, qbool allowoverflow, sizebuf_overflow_handler_func_t overflow_handler);
-void SZ_Clear(sizebuf_t *buf);
-void *SZ_GetSpace(sizebuf_t *buf, int length);
-void SZ_Write(sizebuf_t *buf, const void *data, int length);
-void SZ_Print(sizebuf_t *buf, char *data);	// strcats onto the sizebuf
 
 //============================================================================
 
@@ -293,9 +291,11 @@ unsigned int Com_HashKey (const char *name);
 //============================================================================
 
 // memory management
+// Q_tryrealloc preserves the original block on failure; zero size returns NULL unchanged.
 #ifdef DEBUG_MEMORY_ALLOCATIONS
 void *Q_malloc_debug(size_t size, const char* file, int line, const char* label);
 void *Q_calloc_debug(size_t n, size_t size, const char* file, int line, const char* label);
+void *Q_tryrealloc_debug(void *p, size_t newsize, const char* file, int line, const char* label);
 void *Q_realloc_debug(void *p, size_t newsize, const char* file, int line, const char* label);
 char *Q_strdup_debug(const char *src, const char* file, int line, const char* label);
 void Q_free_debug(void* ptr, const char* file, int line);
@@ -304,6 +304,7 @@ char *Q_wcs2str_malloc_debug(const wchar *ws, const char* file, int line); // yo
 #define Q_malloc(size) (Q_malloc_debug((size), __FILE__, __LINE__, NULL))
 #define Q_calloc(n, size) (Q_calloc_debug((n), (size), __FILE__, __LINE__, NULL))
 #define Q_calloc_named(n, size, name) (Q_calloc_debug((n), (size), __FILE__, __LINE__, name))
+#define Q_tryrealloc(p, newsize) (Q_tryrealloc_debug((p), (newsize), __FILE__, __LINE__, NULL))
 #define Q_realloc(p, newsize) (Q_realloc_debug((p), (newsize), __FILE__, __LINE__, NULL))
 #define Q_realloc_named(p, newsize, name) (Q_realloc_debug((p), (newsize), __FILE__, __LINE__, name))
 #define Q_strdup(src) (Q_strdup_debug((src), __FILE__, __LINE__, NULL))
@@ -317,11 +318,13 @@ char *Q_wcs2str_malloc_debug(const wchar *ws, const char* file, int line); // yo
 #define Q_strdup_named(size, name) (Q_strdup(size))
 void *Q_malloc(size_t size);
 void *Q_calloc(size_t n, size_t size);
+void *Q_tryrealloc(void *p, size_t newsize);
 void *Q_realloc(void *p, size_t newsize);
 #define Q_free(ptr) if(ptr) { free(ptr); ptr = NULL; }
 char *Q_strdup(const char *src);
 char *Q_wcs2str_malloc(const wchar *ws); // you must freed returned string after it no longer need!!!
 #endif
+char *Q_strdup_printf(const char *format, ...); // release with Q_free
 #define Q_calloc_untracked(n, size) (calloc(n, size))
 #define Q_free_untracked(ptr) if(ptr) { free(ptr); ptr = NULL; }
 

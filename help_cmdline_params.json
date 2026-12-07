@@ -45,7 +45,7 @@
     "description": "set vid_conwidth during startup"
   },
   "-data": {
-    "description": "Adds `<datadir>` as an additional game data directory on top of the standard search path (`-data <path>`); may be specified multiple times."
+    "description": "Adds a resource directory relative to the base directory to the client search path. May be specified multiple times."
   },
   "-democache": {
     "arguments": "<size-in-kb>",
@@ -92,7 +92,10 @@
     "description": "Sets the vertical resolution in pixels (`-height <pixels>`). Applies to `vid_height` (fullscreen) or `vid_win_height` (windowed, when `-window` is present). Should be paired with `-width`."
   },
   "-ip": {
-    "description": "Binds all network sockets to the specified local IP address rather than all interfaces (`-ip <address>`). Affects both UDP and TCP listen sockets (client and server). Default is `INADDR_ANY`."
+    "description": "Binds IPv4 sockets to the given interface (`-ip <address>`). For game UDP, specifying this option also disables the wildcard IPv6 listener unless `-ip6` is set."
+  },
+  "-ip6": {
+    "description": "Binds the IPv6 game UDP socket to the given address (`-ip6 <address>`). Use `-ip6 ::` to listen on all local IPv6 addresses, including when `-ip` is set. An explicit `-ip6` requires a working IPv6 socket. With neither bind flag, game UDP falls back to IPv4 if the IPv6 socket cannot be opened."
   },
   "-maxtmu2": {
     "description": "Caps the number of active texture units to 2 even if the hardware reports more. Use on older hardware where multitexturing with more than 2 TMUs causes rendering problems."
@@ -124,9 +127,6 @@
   "-nohome": {
     "description": "Disables the per-user home directory (`Documents\\ezQuake` on Windows, `~/.ezquake` on Linux/macOS), forcing all file I/O to use the base game directory only."
   },
-  "-nohwgamma": {
-    "description": "Disables hardware gamma ramp support. Has no effect under the `mtfl` ruleset, which blocks this override."
-  },
   "-nohwtimer": {
     "description": "Disables the Windows high-resolution hardware timer (`QueryPerformanceCounter`) and falls back to the multimedia timer at 1 ms resolution. Windows only. Use when `QueryPerformanceCounter` produces unreliable results on certain hardware or VM configurations."
   },
@@ -149,10 +149,10 @@
     "description": "Skips SDL audio initialization entirely, leaving all sound subsystems inactive for the session. Distinct from the `s_nosound` cvar, which allows initialization but suppresses playback at runtime."
   },
   "-nostdout": {
-    "description": "Suppresses stdout output on POSIX by setting `sys_nostdout=1` before `Host_Init`. POSIX/Linux only."
+    "description": "Starts with sys_nostdout set to 1. Suppresses terminal output on standalone servers and POSIX debug clients. Set sys_nostdout to 0 to resume output."
   },
   "-oldgamma": {
-    "description": "Switches gamma correction to the legacy palette-baking method, applying `vid_gamma_table` to texture data at load time instead of using the hardware gamma ramp. Distinct from `-nohwgamma`, which disables hardware gamma without activating palette baking."
+    "description": "Switches gamma correction to the legacy palette-baking method, baking the `-gamma` value into `vid_gamma_table` and texture data at load time. Post-processing then applies only the rest of `gl_gamma` and `gl_contrast`."
   },
   "-particles": {
     "description": "Sets the maximum number of simultaneously active particles to `<count>` (`-particles <count>`), overriding the `r_particles_count` cvar at startup. Default is 2048; the active particle subsystem clamps to its own range (classic: 512-8192, QMB: 256-32768)."

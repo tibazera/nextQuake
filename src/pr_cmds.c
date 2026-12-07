@@ -556,39 +556,23 @@ PF_ambientsound
 */
 void PF_ambientsound (void)
 {
-	char		**check;
 	char		*samp;
 	float		*pos;
 	float 		vol, attenuation;
-	int			i, soundnum;
+	int			soundnum;
 
 	pos = G_VECTOR (OFS_PARM0);
 	samp = G_STRING(OFS_PARM1);
 	vol = G_FLOAT(OFS_PARM2);
 	attenuation = G_FLOAT(OFS_PARM3);
 
-	// check to see if samp was properly precached
-	for (soundnum=0, check = sv.sound_precache ; *check ; check++, soundnum++)
-		if (!strcmp(*check,samp))
-			break;
-
-	if (!*check)
+	soundnum = SV_AmbientSoundIndex(samp);
+	if (soundnum < 0)
 	{
 		Con_Printf ("no precache: %s\n", samp);
 		return;
 	}
-
-	// add an svc_spawnambient command to the level signon packet
-
-	MSG_WriteByte (&sv.signon,svc_spawnstaticsound);
-	for (i=0 ; i<3 ; i++)
-		MSG_WriteCoord(&sv.signon, pos[i]);
-
-	MSG_WriteByte (&sv.signon, soundnum);
-
-	MSG_WriteByte (&sv.signon, vol*255);
-	MSG_WriteByte (&sv.signon, attenuation*64);
-
+	SV_WriteStaticSound(&sv.signon, pos, soundnum, vol * 255, attenuation * 64);
 }
 
 /*
@@ -694,10 +678,6 @@ void PF_checkpos (void)
 
 //============================================================================
 
-// Unlike Quake's Mod_LeafPVS, CM_LeafPVS returns a pointer to static data
-// uncompressed at load time, so it's safe to store for future use
-static byte	*checkpvs;
-
 int PF_newcheckclient (int check)
 {
 	int		i;
@@ -739,7 +719,7 @@ int PF_newcheckclient (int check)
 
 // get the PVS for the entity
 	VectorAdd (ent->v->origin, ent->v->view_ofs, org);
-	checkpvs = CM_LeafPVS (CM_PointInLeaf(org));
+	memcpy(sv.checkpvs, CM_LeafPVS(CM_PointInLeaf(org)), CM_PVSRowBytes());
 
 	return i;
 }
@@ -786,7 +766,7 @@ static void PF_checkclient (void)
 	self = PROG_TO_EDICT(pr_global_struct->self);
 	VectorAdd (self->v->origin, self->v->view_ofs, vieworg);
 	l = CM_Leafnum(CM_PointInLeaf(vieworg)) - 1;
-	if ( (l<0) || !(checkpvs[l>>3] & (1<<(l&7)) ) )
+	if ( (l<0) || !(sv.checkpvs[l>>3] & (1<<(l&7)) ) )
 	{
 		RETURN_EDICT(sv.edicts);
 		return;
@@ -1147,6 +1127,7 @@ float cvar (string)
 void PF_cvar (void)
 {
 	char	*str;
+	cvar_t	*var;
 
 	str = G_STRING(OFS_PARM0);
 
@@ -1161,6 +1142,12 @@ void PF_cvar (void)
 	)
 	{
 		// workaround for NQ progs bug: timelimit and samelevel are checked in SP/coop
+		G_FLOAT(OFS_RETURN) = 0.0;
+		return;
+	}
+
+	var = Cvar_Find(str);
+	if (var && (var->flags & CVAR_NOUNSAFEEXPAND)) {
 		G_FLOAT(OFS_RETURN) = 0.0;
 		return;
 	}
@@ -1190,6 +1177,9 @@ void PF_cvar_set (void)
 		return;
 	}
 
+	if (var->flags & CVAR_NOTFROMSERVER)
+		return;
+
 	Cvar_Set (var, val);
 }
 
@@ -1205,7 +1195,9 @@ findradius (origin, radius)
 static void PF_findradius (void)
 {
 	int			i, j, numtouch;
-	edict_t		*touchlist[MAX_EDICTS], *ent, *chain;
+	/* This query executes no game callbacks and may reuse its scratch list. */
+	static edict_t *touchlist[MAX_EDICTS];
+	edict_t		*ent, *chain;
 	float		rad, rad_2, *org;
 	vec3_t		mins, maxs, eorg;
 
@@ -1251,7 +1243,7 @@ PF_dprint
 */
 void PF_dprint (void)
 {
-	Con_Printf ("%s",PF_VarString(0));
+	Con_DPrintf ("%s",PF_VarString(0));
 }
 
 void PF_ftos (void)
@@ -1882,12 +1874,18 @@ static void NQP_Process (void)
 			nqp_expect = (p - nqp_buf_data) + 1;
 		}
 		else if (cmd == svc_intermission) {
+			byte data[1 + 3 * sizeof(float) + 3 * sizeof(short)];
+			sizebuf_t msg;
 			int i;
-			NQP_Flush (1);
+
+			SZ_Init(&msg, data, sizeof(data));
+			MSG_WriteByte(&msg, svc_intermission);
 			for (i = 0; i < 3; i++)
-				MSG_WriteCoord (&sv.reliable_datagram, svs.clients[0].edict->v->origin[i]);
+				MSG_WriteCoord(&msg, svs.clients[0].edict->v->origin[i]);
 			for (i = 0; i < 3; i++)
-				MSG_WriteAngle (&sv.reliable_datagram, svs.clients[0].edict->v->angles[i]);
+				MSG_WriteAngle(&msg, svs.clients[0].edict->v->angles[i]);
+			SV_MulticastNQMessage(data, msg.cursize);
+			NQP_Skip(1);
 		}
 		else if (cmd == nq_svc_cutscene) {
 			byte *p = (byte *)memchr (nqp_buf_data + 1, 0, nqp_buf.cursize - 1);
@@ -1898,6 +1896,8 @@ static void NQP_Process (void)
 			NQP_Skip (p - nqp_buf_data + 1);
 		}
 		else if (nqp_buf_data[0] == svc_temp_entity) {
+			int length;
+
 			if (nqp_buf.cursize < 2)
 				break;
 
@@ -1910,44 +1910,54 @@ switch (nqp_buf_data[1]) {
   case TE_KNIGHTSPIKE:
   case TE_LAVASPLASH:
   case TE_TELEPORT:
-		nqp_expect = 8;
+		length = 2 + 3 * msg_coordsize;
 		break;
   case TE_GUNSHOT:
-		if (nqp_buf.cursize < 8)
+  {
+		byte data[3 + 3 * sizeof(float)];
+
+		length = 2 + 3 * msg_coordsize;
+		if (nqp_buf.cursize < length)
 			goto waitformore;
-		NQP_Flush (2);
-		MSG_WriteByte (&sv.reliable_datagram, 1);
-		NQP_Flush (6);
-		break;
+		data[0] = svc_temp_entity;
+		data[1] = TE_GUNSHOT;
+		data[2] = 1; // QW requires a count before the coordinates.
+		memcpy(data + 3, nqp_buf_data + 2, length - 2);
+		SV_MulticastNQMessage(data, length + 1);
+		NQP_Skip(length);
+		continue;
+  }
 
   case TE_LIGHTNING1:
   case TE_LIGHTNING2:
   case TE_LIGHTNING3:
-		nqp_expect = 16;
+		length = 4 + 6 * msg_coordsize;
 	  break;
   case NQ_TE_BEAM:
   {		int entnum;
-		if (nqp_buf.cursize < 16)
+		if (nqp_buf.cursize < 4 + 6 * msg_coordsize)
 			goto waitformore;
-		MSG_WriteByte (&sv.reliable_datagram, svc_temp_entity);
-		MSG_WriteByte (&sv.reliable_datagram, TE_LIGHTNING1);
 		entnum = nqp_buf_data[2] + nqp_buf_data[3]*256;
-		if ((unsigned int)entnum > 1023)
-			entnum = 0;
-		MSG_WriteShort (&sv.reliable_datagram, (short)(entnum - 1288));
-		NQP_Skip (4);
-		nqp_expect = 12;
-		break;
+		SV_SendNQBeam(entnum, nqp_buf_data + 4);
+		NQP_Skip(4 + 6 * msg_coordsize);
+		continue;
   }
 
   case NQ_TE_EXPLOSION2:
-		nqp_expect = 10;
-		break;
+		if (nqp_buf.cursize < 4 + 3 * msg_coordsize)
+			goto waitformore;
+		SV_SendNQExplosion2(nqp_buf_data + 2);
+		NQP_Skip(4 + 3 * msg_coordsize);
+		continue;
   default:
 		Con_Printf ("WARNING: progs.dat sent an unsupported svc_temp_entity: %i\n", nqp_buf_data[1]);
 	    goto ignore;
 }
 
+			if (nqp_buf.cursize < length)
+				goto waitformore;
+			SV_MulticastNQMessage(nqp_buf_data, length);
+			NQP_Skip(length);
 		}
 		else {
 			Con_Printf ("WARNING: progs.dat sent an unsupported svc: %i\n", cmd);
@@ -2211,6 +2221,12 @@ void PF_makestatic (void)
 
 	ent = G_EDICT(OFS_PARM0);
 	if (sv.static_entity_count >= sizeof(sv.static_entities) / sizeof(sv.static_entities[0])) {
+		static int warned_spawncount = -1;
+
+		if (warned_spawncount != svs.spawncount) {
+			Con_Printf("makestatic: more than %d static entities, dropping the rest\n", MAX_STATIC_ENTITIES);
+			warned_spawncount = svs.spawncount;
+		}
 		ED_Free (ent);
 		return;
 	}
@@ -2229,7 +2245,7 @@ void PF_makestatic (void)
 	VectorCopy(ent->v->origin, s->origin);
 	VectorCopy(ent->v->angles, s->angles);
 #ifdef FTE_PEXT_TRANS
-	s->trans = ent->xv.alpha >= 1.0f ? 0 : bound(0, (byte)(ent->xv.alpha * 254.0), 254);
+	s->trans = SV_EdictTrans(ent);
 #endif
 #ifdef FTE_PEXT_COLOURMOD
 	if (ent->xv.colourmod[0] != 1.0f && ent->xv.colourmod[1] != 1.0f && ent->xv.colourmod[2] != 1.0f)
@@ -2584,7 +2600,7 @@ static void PF_cvar_string (void)
 
 	str = G_STRING(OFS_PARM0);
 	var = Cvar_Find(str);
-	if (!var) {
+	if (!var || (var->flags & CVAR_NOUNSAFEEXPAND)) {
 		G_INT(OFS_RETURN) = 0;
 		return;
 	}

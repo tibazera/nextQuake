@@ -33,6 +33,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "quakedef.h"
+#include "sbar.h"
 #include "settings.h"
 #include "settings_page.h"
 #include "Ctrl_EditBox.h"
@@ -199,6 +200,8 @@ void GFXPresetToggle(qbool back) {
 
 const char* amf_tracker_frags_enum[] = {"off", "related", "all" };
 
+// keep in sync with menu_fonts[] in menu_imgui.cpp
+const char* menu_font_enum[] = { "Default", "Oxanium", "Orbitron", "Rajdhani", "Chakra Petch", "Exo 2", "Saira", "Titillium Web", "Russo One", "Share Tech Mono" };
 const char* mvdautohud_enum[] = { "off", "simple", "customizable" };
 const char* mvdautotrack_enum[] = { "off", "auto", "custom", "multitrack", "simple" };
 const char* funcharsmode_enum[] = { "ctrl+key", "ctrl+y" };
@@ -217,15 +220,16 @@ const char* scr_sshot_format_enum[] = {
 	"JPG", "jpg", "PNG", "png", "TGA", "tga" };
 
 extern cvar_t mvd_autotrack, mvd_moreinfo, mvd_status, cl_weaponpreselect, cl_weaponhide, con_funchars_mode, con_notifytime, scr_consize, ignore_opponents, _con_notifylines,
-	ignore_qizmo_spec, ignore_spec, msg_filter, crosshair, crosshairsize, cl_smartjump, scr_coloredText,
+	ignore_qizmo_spec, ignore_spec, msg_filter, crosshair, crosshairsize, cl_smartjump, cl_smartspawn, scr_coloredText,
 	cl_rollangle, cl_rollspeed, v_gunkick, v_kickpitch, v_kickroll, v_kicktime, v_viewheight, match_auto_sshot, match_auto_record, match_auto_logconsole,
 	r_fastturb, r_grenadetrail, cl_drawgun, r_viewmodelsize, r_viewmodeloffset, gl_outline, scr_clock, scr_gameclock, show_fps, rate, cl_c2sImpulseBackup,
 	name, team, skin, topcolor, bottomcolor, cl_teamtopcolor, cl_teambottomcolor, cl_teamquadskin, cl_teampentskin, cl_teambothskin, /*cl_enemytopcolor, cl_enemybottomcolor, */
 	cl_enemyquadskin, cl_enemypentskin, cl_enemybothskin, demo_dir, qizmo_dir, qwdtools_dir, cl_fakename, cl_fakename_suffix,
 	cl_chatsound, con_sound_mm1_volume, con_sound_mm2_volume, con_sound_spec_volume, con_sound_other_volume, s_khz, s_desiredsamples,
-	ruleset, scr_sshot_dir, log_dir, cl_nolerp, cl_confirmquit, log_readable, ignore_flood, ignore_flood_duration, con_timestamps, scr_consize, scr_conspeed, cl_chatmode, cl_chasecam,
+	scr_sshot_dir, log_dir, cl_nolerp, cl_confirmquit, log_readable, ignore_flood, ignore_flood_duration, con_timestamps, scr_consize, scr_conspeed, cl_chatmode, cl_chasecam,
 	enemyforceskins, teamforceskins, vid_vsync_lag_fix, cl_sayfilter_coloredtext, cl_sayfilter_sendboth,
-	mvd_autotrack_lockteam, qtv_adjustbuffer, cl_earlypackets, cl_useimagesinfraglog, con_completion_format, menu_ingame, sys_inactivesound
+	mvd_autotrack_lockteam, qtv_adjustbuffer, cl_earlypackets, cl_useimagesinfraglog, con_completion_format, menu_ingame, sys_inactivesound,
+	menu_classic, cl_sessions, menu_news, menu_logo, menu_font
 ;
 
 #ifdef _WIN32
@@ -277,7 +281,6 @@ const char* s_desired_samples_enum[] = {
 };
 
 const char* cl_nolerp_enum[] = {"on", "off"};
-const char* ruleset_enum[] = { "ezQuake default", "default", "Smackdown", "smackdown", "Thunderdome", "thunderdome", "Moscow TF League", "mtfl", "QuakeCon", "qcon", "Smackdrive", "smackdrive" };
 const char *mediaroot_enum[] = { "relative to exe", "relative to home", "full path" };
 const char *teamforceskins_enum[] = { "off", "use player's name", "use player's userid", "set t1, t2, t3, ..." };
 const char *enemyforceskins_enum[] = { "off", "use player's name", "use player's userid", "set e1, e2, e3, ..." };
@@ -458,7 +461,7 @@ const char* gl_texturemode_enum[] = {
 };
 
 const char* vid_software_palette_enum[] = {
-	"hardware", "0",
+	"off", "0",
 	"shader", "1"
 };
 
@@ -531,13 +534,12 @@ static void ApplyVideoSettings(const menu_system_settings_t *s)
 	const SDL_DisplayMode *current;
 
 	current = VID_GetDisplayMode(s->res);
-	if (current == NULL) {
-		return;
+	if (current != NULL) {
+		Cvar_SetValue(&vid_width, current->w);
+		Cvar_SetValue(&vid_height, current->h);
+		Cvar_SetValue(&r_displayRefresh, current->refresh_rate);
 	}
 
-	Cvar_SetValue(&vid_width, current->w);
-	Cvar_SetValue(&vid_height, current->h);
-	Cvar_SetValue(&r_displayRefresh,current->refresh_rate);
 	Cvar_SetValue(&r_colorbits, s->bpp);
 	Cvar_SetValue(&r_fullscreen, s->fullscreen);
 	Cbuf_AddText("vid_restart\n");
@@ -586,10 +588,19 @@ const char* ResolutionRead(void)
 {
 	static char buf[64];
 	const SDL_DisplayMode *mode;
+	int refresh_rate;
 
 	mode = VID_GetDisplayMode(mss_selected.res);
 	if (mode == NULL) {
-		return "";
+		// Desktop and custom window sizes may not appear in the display-mode list.
+		refresh_rate = VID_GetCurrentRefreshRate();
+		if (refresh_rate > 0) {
+			snprintf(buf, sizeof(buf), "%dx%d@%dHz", glConfig.vidWidth, glConfig.vidHeight, refresh_rate);
+		}
+		else {
+			snprintf(buf, sizeof(buf), "%dx%d", glConfig.vidWidth, glConfig.vidHeight);
+		}
+		return buf;
 	}
 
 	snprintf(buf, sizeof(buf), "%dx%d@%dHz", mode->w, mode->h, (int)mode->refresh_rate);
@@ -605,6 +616,13 @@ const char* FullScreenRead(void)
 void ResolutionToggle(qbool back)
 {
 	int count = VID_GetModeIndexCount();
+	if (count <= 0) {
+		return;
+	}
+	if (mss_selected.res < 0 || mss_selected.res >= count) {
+		mss_selected.res = back ? count - 1 : 0;
+		return;
+	}
 	if (back) {
 		mss_selected.res--;
 	} else {
@@ -669,9 +687,14 @@ int CT_Opt_System_Key (int key, wchar unichar, CTab_t *tab, CTabPage_t *page)
 	}
 }
 
-void OnShow_SettSystem(void)
+void Menu_Options_RefreshVideoSettings(void)
 {
 	StoreCurrentVideoSettings(&mss_selected);
+}
+
+void OnShow_SettSystem(void)
+{
+	Menu_Options_RefreshVideoSettings();
 	Settings_OnShow(&settsystem);
 }
 
@@ -695,14 +718,23 @@ enum { MOCPM_SETTINGS, MOCPM_CHOOSECONFIG, MOCPM_CHOOSESCRIPT, MOCPM_ENTERFILENA
 extern cvar_t cfg_backup, cfg_save_aliases, cfg_save_binds, cfg_save_cmdline,
 	cfg_save_cmds, cfg_save_cvars, cfg_save_unchanged, cfg_save_userinfo, cfg_use_home, cfg_save_onquit, cfg_use_gamedir, cfg_legacy_exec;
 
-void MOpt_ImportConfig(void) {
-	MOpt_configpage_mode = MOCPM_CHOOSECONFIG;
-	
+const char *Menu_Options_ConfigsDir(void)
+{
 	// hope few doubled trinary operator won't hurt your brains
 	if (cfg_use_home.integer)
-		FL_SetCurrentDir(&configs_filelist, (cfg_use_gamedir.integer) ? va("%s/%s", com_homedir, (strcmp(com_gamedirfile, "qw") == 0) ? "" : com_gamedirfile) : com_homedir);
-    else
-		FL_SetCurrentDir(&configs_filelist, (cfg_use_gamedir.integer) ? va("%s/%s/configs", com_basedir, (strcmp(com_gamedirfile, "qw") == 0) ? "ezquake" : com_gamedirfile) : va("%s/ezquake/configs", com_basedir));
+		return (cfg_use_gamedir.integer) ? va("%s/%s", com_homedir, (strcmp(com_gamedirfile, "qw") == 0) ? "" : com_gamedirfile) : com_homedir;
+	else
+		return (cfg_use_gamedir.integer) ? va("%s/%s/configs", com_basedir, (strcmp(com_gamedirfile, "qw") == 0) ? "ezquake" : com_gamedirfile) : va("%s/ezquake/configs", com_basedir);
+}
+
+const char *Menu_Options_ScriptsDir(void)
+{
+	return "./ezquake/cfg";
+}
+
+void MOpt_ImportConfig(void) {
+	MOpt_configpage_mode = MOCPM_CHOOSECONFIG;
+	FL_SetCurrentDir(&configs_filelist, Menu_Options_ConfigsDir());
 }
 void MOpt_ExportConfig(void) {
 	MOpt_configpage_mode = MOCPM_ENTERFILENAME;
@@ -712,7 +744,7 @@ void MOpt_ExportConfig(void) {
 
 void MOpt_LoadScript(void) {
 	MOpt_configpage_mode = MOCPM_CHOOSESCRIPT;
-	FL_SetCurrentDir(&configs_filelist, "./ezquake/cfg");
+	FL_SetCurrentDir(&configs_filelist, Menu_Options_ScriptsDir());
 }
 
 void MOpt_CfgSaveAllOn(void) {
@@ -936,7 +968,6 @@ setting settplayer_arr[] = {
 	ADDSET_COLOR	("Pants Color", bottomcolor),
 	ADDSET_ADVANCED_SECTION(),
 	ADDSET_NUMBER	("Fullbright Skins", r_fullbrightSkins, 0, 1, 0.05),
-	ADDSET_ENUM    	("Ruleset", ruleset, ruleset_enum),
 	ADDSET_BASIC_SECTION(),
 	
 	ADDSET_SEPARATOR("Weapon Handling"),
@@ -948,6 +979,7 @@ setting settplayer_arr[] = {
 	ADDSET_CUSTOM	("Always Run", AlwaysRunRead, AlwaysRunToggle, "Maximum forward speed at all times."),
 	ADDSET_ADVANCED_SECTION(),
     ADDSET_BOOL		("Smart Jump", cl_smartjump),
+	ADDSET_BOOL		("Smart Spawn", cl_smartspawn),
 	ADDSET_NAMED	("Movement Scripts", allow_scripts, allowscripts_enum),
 	ADDSET_BASIC_SECTION(),
 	
@@ -1292,6 +1324,12 @@ setting settmisc_arr[] = {
 	ADDSET_NAMED	("Auto Log Match", match_auto_logconsole, autorecord_enum),
 	ADDSET_BOOL		("Log Readable", log_readable),
 
+	//Menus
+	ADDSET_SEPARATOR("Menus"),
+	ADDSET_BOOL		("Classic Menus", menu_classic),
+	ADDSET_BOOL		("What's New Card", menu_news),
+	ADDSET_BOOL		("Logo Image", menu_logo),
+
 	//Paths
 	ADDSET_SEPARATOR("Paths"),
 	ADDSET_NAMED    ("Media Paths Type", cl_mediaroot, mediaroot_enum),
@@ -1362,6 +1400,14 @@ setting settsystem_arr[] = {
 	ADDSET_NUMBER("FXAA", vid_framebuffer_fxaa, 0, 17, 1),
 	ADDSET_ACTION("Apply Changes", RendererRestart, "Restarts the renderer."),
 	ADDSET_BASIC_SECTION(),
+
+	//Sessions
+	ADDSET_SEPARATOR("Sessions"),
+	ADDSET_BOOL		("Sessions (restart)", cl_sessions),
+  
+	//Menu font
+	ADDSET_SEPARATOR("Menu Font"),
+	ADDSET_NAMED	("Font", menu_font, menu_font_enum),
 
 	//Font
 	ADDSET_ADVANCED_SECTION(),
@@ -1514,4 +1560,32 @@ qbool Menu_Options_IsBindingKey (void)
 		(CTab_GetCurrentId (&options_tab) == OPTPG_BINDS && settbinds.mode == SPM_BINDING) ||
 		(CTab_GetCurrentId (&options_tab) == OPTPG_SYSTEM && settsystem.mode == SPM_BINDING)
 	);
+}
+
+static const struct {
+	const char *name;
+	settings_page *page;
+} options_pages[] = {
+	{ "Player", &settplayer },
+	{ "Graphics", &settfps },
+	{ "View", &settview },
+	{ "Controls", &settbinds },
+	{ "Misc", &settmisc },
+	{ "System", &settsystem },
+	{ "Config", &settconfig },
+};
+
+int Menu_Options_PageCount(void)
+{
+	return sizeof(options_pages) / sizeof(options_pages[0]);
+}
+
+const char *Menu_Options_PageName(int index)
+{
+	return index >= 0 && index < Menu_Options_PageCount() ? options_pages[index].name : "";
+}
+
+struct settings_page_s *Menu_Options_Page(int index)
+{
+	return index >= 0 && index < Menu_Options_PageCount() ? options_pages[index].page : NULL;
 }

@@ -15,17 +15,16 @@ See the GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program; if not, write to the Free Software
 Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
-
 */
-// sv_null.c -- this file can stub out the entire server system
-// for pure net-only clients
 
-void SV_Init (void)
-{
-}
-void SV_Shutdown (char *finalmsg)
-{
-}
-void SV_Frame (double time)
-{
-}
+// Built-in client sound assets that must be available without an external
+// sound package.
+
+#ifndef BUILTIN_SOUNDS_H
+#define BUILTIN_SOUNDS_H
+
+#include "q_shared.h"
+
+const byte *S_BuiltinSoundData(const char *path, int *length);
+
+#endif

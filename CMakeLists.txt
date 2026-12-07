@@ -1,8 +1,30 @@
 cmake_minimum_required(VERSION 3.22)
 
+option(EZQUAKE_SERVER_ONLY "Build the standalone dedicated server" OFF)
+option(ENABLE_SPEEX "Enable voice chat with Opus and Speex support" OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Android" OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(EZQUAKE_DEFAULT_DISCORD OFF)
+else()
+    set(EZQUAKE_DEFAULT_DISCORD ON)
+endif()
+option(ENABLE_DISCORD "Enable Discord Rich Presence support" ${EZQUAKE_DEFAULT_DISCORD})
+
+if(EZQUAKE_SERVER_ONLY)
+    set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
+elseif(ENABLE_SPEEX)
+    list(APPEND VCPKG_MANIFEST_FEATURES "speex")
+endif()
+
 project(ezquake C)
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+if(NOT EZQUAKE_SERVER_ONLY)
+    # The Dear ImGui menus and Discord Rich Presence use C++.
+    enable_language(CXX)
+    set(CMAKE_CXX_STANDARD 14)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT EZQUAKE_SERVER_ONLY)
     enable_language(OBJC)
 endif()
 
@@ -74,7 +96,9 @@ git_refresh_submodules()
 git_extract_version(git_version)
 
 # Xcode has its own LTO features.
-if(ENABLE_LTO AND NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(xcode_lto "$<IF:$<OR:$<CONFIG:Debug>,$<NOT:$<BOOL:${ENABLE_LTO}>>>,NO,YES>")
+elseif(ENABLE_LTO)
     check_ipo_supported(RESULT USE_LTO)
     if(USE_LTO)
         set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
@@ -88,7 +112,8 @@ if(ENABLE_LTO)
     message("-- Link Time Optimization: Enabled")
 endif()
 
-if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+# MSVC is also set for clang-cl, which takes MSVC-style flags
+if(MSVC)
     add_compile_options(
             /nologo
             /W3
@@ -113,8 +138,8 @@ else()
             $<$<COMPILE_LANGUAGE:C>:-std=gnu89>
 
             -Wall
-            -Wno-pointer-to-int-cast
-            -Wno-int-to-pointer-cast
+            $<$<COMPILE_LANGUAGE:C>:-Wno-pointer-to-int-cast>
+            $<$<COMPILE_LANGUAGE:C>:-Wno-int-to-pointer-cast>
             -Wno-strict-aliasing
             -Wno-deprecated-declarations
 
@@ -131,6 +156,19 @@ else()
     check_c_compiler_flag("-Wstrlcpy-strlcat-size" HAS_STRLCPY_STRLCAT_SIZE)
     if(HAS_STRLCPY_STRLCAT_SIZE)
         add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror=strlcpy-strlcat-size>)
+    endif()
+    check_c_compiler_flag("-Wshift-sign-overflow" HAS_SHIFT_SIGN_OVERFLOW)
+    if(HAS_SHIFT_SIGN_OVERFLOW)
+        add_compile_options("-Werror=shift-sign-overflow")
+    endif()
+    # Level 2 also catches shifting into the sign bit, as clang's -Wshift-sign-overflow
+    check_c_compiler_flag("-Wshift-overflow=2" HAS_SHIFT_OVERFLOW_2)
+    if(HAS_SHIFT_OVERFLOW_2)
+        add_compile_options("-Werror=shift-overflow=2")
+    endif()
+    check_c_compiler_flag("-Wnull-pointer-subtraction" HAS_NULL_POINTER_SUBTRACTION)
+    if(HAS_NULL_POINTER_SUBTRACTION)
+        add_compile_options("-Werror=null-pointer-subtraction")
     endif()
     check_c_compiler_flag("-Wformat-truncation" HAS_FORMAT_TRUNCATION)
     if(HAS_FORMAT_TRUNCATION)
@@ -151,7 +189,7 @@ else()
     endif()
     # Should mostly be fixed in mvdsv, and next sync can remove this
     check_c_compiler_flag("-Wshorten-64-to-32" HAS_SHORTEN_64_TO_32)
-    if(HAS_TYPE_REDEFINITION)
+    if(HAS_SHORTEN_64_TO_32)
         add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wno-shorten-64-to-32>)
     endif()
 endif()
@@ -181,8 +219,11 @@ check_dependency(PCRE2    "libpcre2-8" "PCRE2"              "pcre2::pcre2-8-stat
 check_dependency(PNG      "libpng"     "PNG"                "PNG::PNG"                     REQUIRED)
 check_dependency(SDL3     "sdl3"       "SDL3"               "SDL3::SDL3-static"            REQUIRED)
 check_dependency(SndFile  "sndfile"    "SndFile"            "SndFile::sndfile"             REQUIRED)
-check_dependency(Speex    "speex"      "Speex"              "SPEEX::SPEEX"                 OPTIONAL)
-check_dependency(SpeexDSP "speexdsp"   "SpeexDSP"           "SPEEX::SPEEXDSP"              OPTIONAL)
+if(ENABLE_SPEEX)   # voice chat (Opus + Speex)
+    check_dependency(Opus     "opus"       "Opus"               "Opus::opus"                   REQUIRED CONFIG)
+    check_dependency(Speex    "speex"      "Speex"              "SPEEX::SPEEX"                 REQUIRED)
+    check_dependency(SpeexDSP "speexdsp"   "SpeexDSP"           "SPEEX::SPEEXDSP"              REQUIRED)
+endif()
 check_dependency(cURL     "libcurl"    "CURL"               "CURL::libcurl"                REQUIRED CONFIG)
 check_dependency(zlib     "zlib"       "ZLIB"               "ZLIB::ZLIB"                   REQUIRED)
 
@@ -255,6 +296,7 @@ set(common_headers
         ${SOURCE_DIR}/q_shared.h
         ${SOURCE_DIR}/sha1.h
         ${SOURCE_DIR}/sha3.h
+        ${SOURCE_DIR}/sizebuf.h
         ${SOURCE_DIR}/version.h
         ${SOURCE_DIR}/vfs.h
         ${SOURCE_DIR}/vfs_tar.h
@@ -275,11 +317,11 @@ set(common
         ${SOURCE_DIR}/net_chan.c
         ${SOURCE_DIR}/parser.c
         ${SOURCE_DIR}/pmove.c
-        ${SOURCE_DIR}/pmove_weapon.c
         ${SOURCE_DIR}/pmovetst.c
         ${SOURCE_DIR}/q_shared.c
         ${SOURCE_DIR}/sha1.c
         ${SOURCE_DIR}/sha3.c
+        ${SOURCE_DIR}/sizebuf.c
         ${SOURCE_DIR}/version.c
         ${SOURCE_DIR}/vfs_doomwad.c
         ${SOURCE_DIR}/vfs_gzip.c
@@ -301,6 +343,35 @@ set(qwprot_headers
 )
 source_group(TREE ${QWPROT_SOURCE_DIR} PREFIX "Header Files/qwprot" FILES ${qwprot_headers})
 
+if(ENABLE_DISCORD AND NOT EZQUAKE_SERVER_ONLY)
+    set(DISCORD_DIR ${SOURCE_DIR}/discord)
+    set(DISCORD_INCLUDE_DIR ${DISCORD_DIR})
+
+    set(discord_headers
+            ${DISCORD_DIR}/discord_register.h
+            ${DISCORD_DIR}/discord_rpc.h
+            ${DISCORD_DIR}/rpc_connection.h
+            ${DISCORD_DIR}/serialization.h
+            ${DISCORD_DIR}/connection.h
+            ${DISCORD_DIR}/backoff.h
+            ${DISCORD_DIR}/msg_queue.h
+    )
+    set(discord
+            ${DISCORD_DIR}/discord_rpc.cpp
+            ${DISCORD_DIR}/rpc_connection.cpp
+            ${DISCORD_DIR}/serialization.cpp
+    )
+    if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        list(APPEND discord ${DISCORD_DIR}/connection_win.cpp ${DISCORD_DIR}/discord_register_win.cpp)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        list(APPEND discord ${DISCORD_DIR}/connection_unix.cpp ${DISCORD_DIR}/discord_register_osx.m)
+    else()
+        list(APPEND discord ${DISCORD_DIR}/connection_unix.cpp ${DISCORD_DIR}/discord_register_linux.cpp)
+    endif()
+    list(APPEND discord ${discord_headers})
+    source_group(TREE ${DISCORD_DIR} PREFIX "Source Files/discord" FILES ${discord})
+endif()
+
 set(server_headers
         ${SOURCE_DIR}/g_public.h
         ${SOURCE_DIR}/pr2.h
@@ -309,6 +380,7 @@ set(server_headers
         ${SOURCE_DIR}/progs.h
         ${SOURCE_DIR}/qwsvdef.h
         ${SOURCE_DIR}/server.h
+        ${SOURCE_DIR}/sv_broadcast.h
         ${SOURCE_DIR}/sv_log.h
         ${SOURCE_DIR}/sv_mod_frags.h
         ${SOURCE_DIR}/sv_world.h
@@ -322,6 +394,7 @@ set(server
         ${SOURCE_DIR}/pr_cmds.c
         ${SOURCE_DIR}/pr_edict.c
         ${SOURCE_DIR}/pr_exec.c
+        ${SOURCE_DIR}/sv_broadcast.c
         ${SOURCE_DIR}/sv_ccmds.c
         ${SOURCE_DIR}/sv_demo.c
         ${SOURCE_DIR}/sv_demo_misc.c
@@ -363,6 +436,8 @@ if(RENDERER_MODERN_OPENGL)
             ${MODERN_GLSL_DIR}/constants.glsl
             ${MODERN_GLSL_DIR}/draw_aliasmodel.fragment.glsl
             ${MODERN_GLSL_DIR}/draw_aliasmodel.vertex.glsl
+            ${MODERN_GLSL_DIR}/draw_scenetris.fragment.glsl
+            ${MODERN_GLSL_DIR}/draw_scenetris.vertex.glsl
             ${MODERN_GLSL_DIR}/draw_sprites.fragment.glsl
             ${MODERN_GLSL_DIR}/draw_sprites.vertex.glsl
             ${MODERN_GLSL_DIR}/draw_world.fragment.glsl
@@ -408,6 +483,7 @@ if(RENDERER_MODERN_OPENGL)
             ${SOURCE_DIR}/glm_performance.c
             ${SOURCE_DIR}/glm_rmain.c
             ${SOURCE_DIR}/glm_rsurf.c
+            ${SOURCE_DIR}/glm_scenetris.c
             ${SOURCE_DIR}/glm_sdl.c
             ${SOURCE_DIR}/glm_sprite.c
             ${SOURCE_DIR}/glm_sprite3d.c
@@ -469,6 +545,7 @@ if(RENDERER_CLASSIC_OPENGL)
             ${SOURCE_DIR}/glc_misc.c
             ${SOURCE_DIR}/glc_particles.c
             ${SOURCE_DIR}/glc_performance.c
+            ${SOURCE_DIR}/glc_scenetris.c
             ${SOURCE_DIR}/glc_sdl.c
             ${SOURCE_DIR}/glc_sky.c
             ${SOURCE_DIR}/glc_sprite3d.c
@@ -626,11 +703,14 @@ set(common_renderer_headers
         ${SOURCE_DIR}/r_lightmaps_internal.h
         ${SOURCE_DIR}/r_local.h
         ${SOURCE_DIR}/r_matrix.h
+        ${SOURCE_DIR}/r_part_script.h
+        ${SOURCE_DIR}/r_part_script_local.h
         ${SOURCE_DIR}/r_particles_qmb.h
         ${SOURCE_DIR}/r_performance.h
         ${SOURCE_DIR}/r_program.h
         ${SOURCE_DIR}/r_renderer.h
         ${SOURCE_DIR}/r_renderer_structure.h
+        ${SOURCE_DIR}/r_scenetris.h
         ${SOURCE_DIR}/r_shared.h
         ${SOURCE_DIR}/r_sprite3d.h
         ${SOURCE_DIR}/r_sprite3d_internal.h
@@ -676,6 +756,14 @@ set(common_renderer
         ${SOURCE_DIR}/r_netgraph.c
         ${SOURCE_DIR}/r_palette.c
         ${SOURCE_DIR}/r_part.c
+        ${SOURCE_DIR}/r_part_script.c
+        ${SOURCE_DIR}/r_part_script_decal.c
+        ${SOURCE_DIR}/r_part_script_effectinfo.c
+        ${SOURCE_DIR}/r_part_script_parse.c
+        ${SOURCE_DIR}/r_part_script_spawn.c
+        ${SOURCE_DIR}/r_part_script_surface.c
+        ${SOURCE_DIR}/r_part_script_trail.c
+        ${SOURCE_DIR}/r_part_script_update.c
         ${SOURCE_DIR}/r_part_trails.c
         ${SOURCE_DIR}/r_particles_qmb.c
         ${SOURCE_DIR}/r_particles_qmb_spawn.c
@@ -685,6 +773,7 @@ set(common_renderer
         ${SOURCE_DIR}/r_rlight.c
         ${SOURCE_DIR}/r_rmain.c
         ${SOURCE_DIR}/r_rmisc.c
+        ${SOURCE_DIR}/r_scenetris.c
         ${SOURCE_DIR}/r_sprite3d.c
         ${SOURCE_DIR}/r_sprites.c
         ${SOURCE_DIR}/r_states.c
@@ -723,6 +812,8 @@ set(common_hud
         ${SOURCE_DIR}/hud_groups.c
         ${SOURCE_DIR}/hud_guns.c
         ${SOURCE_DIR}/hud_health.c
+        ${SOURCE_DIR}/hud_total_strength.c
+        ${SOURCE_DIR}/hud_inlay.c
         ${SOURCE_DIR}/hud_items.c
         ${SOURCE_DIR}/hud_net.c
         ${SOURCE_DIR}/hud_performance.c
@@ -731,6 +822,7 @@ set(common_hud
         ${SOURCE_DIR}/hud_scores.c
         ${SOURCE_DIR}/hud_speed.c
         ${SOURCE_DIR}/hud_teaminfo.c
+        ${SOURCE_DIR}/hud_mapvote.c
         ${SOURCE_DIR}/hud_tracking.c
         ${SOURCE_DIR}/hud_weapon_stats.c
         ${common_hud_headers}
@@ -744,6 +836,10 @@ add_resources(documentation
         ${DOCUMENTATION_DIR}/help_commands.json
         ${DOCUMENTATION_DIR}/help_macros.json
         ${DOCUMENTATION_DIR}/help_variables.json
+)
+
+add_resources(emoticon_resources
+        ${PROJECT_SOURCE_DIR}/misc/emoticons/emoticons.pk3
 )
 
 set(client_headers
@@ -791,6 +887,7 @@ set(client_headers
         ${SOURCE_DIR}/movie_avi.h
         ${SOURCE_DIR}/mvd_utils.h
         ${SOURCE_DIR}/mvd_utils_common.h
+        ${SOURCE_DIR}/nick_override.h
         ${SOURCE_DIR}/qsound.h
         ${SOURCE_DIR}/qtv.h
         ${SOURCE_DIR}/rulesets.h
@@ -833,9 +930,15 @@ set(client
         ${SOURCE_DIR}/cl_cam.c
         ${SOURCE_DIR}/cl_cmd.c
         ${SOURCE_DIR}/cl_demo.c
+        ${SOURCE_DIR}/cl_emoticons.c
         ${SOURCE_DIR}/cl_ents.c
+        ${SOURCE_DIR}/cl_ezcsqc.c
         ${SOURCE_DIR}/cl_input.c
+        ${SOURCE_DIR}/cl_mouseaccel.c
         ${SOURCE_DIR}/cl_main.c
+        ${SOURCE_DIR}/cl_session.c
+        ${SOURCE_DIR}/cl_session.h
+        ${SOURCE_DIR}/cl_session_win.h
         ${SOURCE_DIR}/cl_multiview.c
         ${SOURCE_DIR}/cl_nqdemo.c
         ${SOURCE_DIR}/cl_parse.c
@@ -844,6 +947,7 @@ set(client
         ${SOURCE_DIR}/cl_screenshot.c
         ${SOURCE_DIR}/cl_skygroups.c
         ${SOURCE_DIR}/cl_slist.c
+        ${SOURCE_DIR}/cl_sprays.c
         ${SOURCE_DIR}/cl_tent.c
         ${SOURCE_DIR}/cl_view.c
         ${SOURCE_DIR}/collision.c
@@ -887,6 +991,7 @@ set(client
         ${SOURCE_DIR}/movie.c
         ${SOURCE_DIR}/mvd_autotrack.c
         ${SOURCE_DIR}/mvd_utils.c
+        ${SOURCE_DIR}/nick_override.c
         ${SOURCE_DIR}/mvd_xmlstats.c
         ${SOURCE_DIR}/demo_spawnwarn.c
         ${SOURCE_DIR}/qtv.c
@@ -894,6 +999,7 @@ set(client
         ${SOURCE_DIR}/sbar.c
         ${SOURCE_DIR}/settings_page.c
         ${SOURCE_DIR}/skin.c
+        ${SOURCE_DIR}/builtin_sounds.c
         ${SOURCE_DIR}/snd_main.c
         ${SOURCE_DIR}/snd_mem.c
         ${SOURCE_DIR}/snd_mix.c
@@ -915,8 +1021,12 @@ set(client
         ${SOURCE_DIR}/xsd_document.c
         ${client_headers}
 )
+if(ENABLE_DISCORD)
+    list(APPEND client ${SOURCE_DIR}/cl_prescence.c)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
-    list(APPEND client ${SOURCE_DIR}/movie_avi.c)
+    list(APPEND client ${SOURCE_DIR}/movie_avi.c ${SOURCE_DIR}/cl_session_win.c)
 endif()
 if(EZQUAKE_SOUND_BACKEND_OBOE)
     list(APPEND client ${SOURCE_DIR}/snd_backend_oboe.cpp)
@@ -928,7 +1038,7 @@ source_group(TREE ${SOURCE_DIR} PREFIX "Header Files/client" FILES ${client_head
 
 set(sys_headers ${SOURCE_DIR}/localtime.h)
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
-    set(sys ${SOURCE_DIR}/localtime_win.c)
+    set(sys ${SOURCE_DIR}/localtime_win.c ${SOURCE_DIR}/sys_win_shared.c)
 else()
     set(sys
             ${SOURCE_DIR}/localtime_posix.c
@@ -1001,6 +1111,7 @@ set(ezquake_sources
         ${common_hud}
         ${server}
         ${client}
+        ${discord}
 
         ${common_opengl}
         ${common_renderer}
@@ -1027,6 +1138,7 @@ target_include_directories(ezquake PRIVATE
         ${EZQUAKE_SDL_INCLUDE_DIR}
         ${EZQUAKE_MINIZIP_INCLUDE_DIR}
         ${OBOE_INCLUDE_DIR}
+        $<$<BOOL:${ENABLE_DISCORD}>:${DISCORD_INCLUDE_DIR}>
 )
 
 # nextQuake release version: the VERSION file is the single source (also read by
@@ -1044,6 +1156,7 @@ target_compile_definitions(ezquake PRIVATE
 
         JSS_CAM
         USE_PR2
+        SV_HAS_CSQC
         WITH_NQPROGS
 
         $<$<BOOL:${DEBUG_MEMORY_ALLOCATIONS}>:DEBUG_MEMORY_ALLOCATIONS>
@@ -1057,6 +1170,11 @@ target_compile_definitions(ezquake PRIVATE
         $<$<BOOL:${EZQUAKE_SOUND_BACKEND_OBOE}>:EZQUAKE_SOUND_BACKEND_OBOE>
         $<$<BOOL:${EZQUAKE_SOUND_BACKEND_SDL}>:EZQUAKE_SOUND_BACKEND_SDL>
 
+        $<$<BOOL:${ENABLE_DISCORD}>:WITH_DISCORD>
+        $<$<AND:$<BOOL:${ENABLE_DISCORD}>,$<PLATFORM_ID:Windows>>:DISCORD_WINDOWS>
+        $<$<AND:$<BOOL:${ENABLE_DISCORD}>,$<PLATFORM_ID:Darwin>>:DISCORD_OSX>
+        $<$<AND:$<BOOL:${ENABLE_DISCORD}>,$<PLATFORM_ID:Linux>>:DISCORD_LINUX>
+
         WITH_PNG
         WITH_JPEG
         WITH_ZIP
@@ -1065,7 +1183,7 @@ target_compile_definitions(ezquake PRIVATE
         $<$<BOOL:${HAVE_FREETYPE}>:EZ_FREETYPE_SUPPORT>
         $<$<BOOL:${HAVE_FREETYPE}>:EZ_FREETYPE_SUPPORT_STATIC>
 
-        $<$<AND:$<BOOL:${HAVE_SPEEX}>,$<BOOL:${HAVE_SPEEXDSP}>>:WITH_SPEEX>
+        $<$<BOOL:${ENABLE_SPEEX}>:WITH_SPEEX>
 
         # antilag 1 prototype protocol extensions; values must match the
         # commented-out defines in src/qwprot/src/protocol.h (shared with
@@ -1075,6 +1193,9 @@ target_compile_definitions(ezquake PRIVATE
         $<$<BOOL:${ANTILAG}>:FTE_PEXT_ACCURATETIMINGS=0x00000040>
 
         PCRE2_CODE_UNIT_WIDTH=8
+
+        IMGUI_DISABLE_OBSOLETE_FUNCTIONS
+        IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS
 )
 
 target_link_libraries(ezquake PRIVATE
@@ -1082,6 +1203,7 @@ target_link_libraries(ezquake PRIVATE
         $<$<BOOL:${RENDERER_CLASSIC_OPENGL}>:shaders_classic>
         $<$<BOOL:${RENDERER_VULKAN}>:shaders_vulkan>
         documentation
+        emoticon_resources
         git_version
 
         ${CMAKE_DL_LIBS}
@@ -1099,10 +1221,14 @@ target_link_libraries(ezquake PRIVATE
 
         $<$<BOOL:${HAVE_FREETYPE}>:Dep::FreeType>
 
-        $<$<AND:$<BOOL:${HAVE_SPEEX}>,$<BOOL:${HAVE_SPEEXDSP}>>:Dep::Speex>
-        $<$<AND:$<BOOL:${HAVE_SPEEX}>,$<BOOL:${HAVE_SPEEXDSP}>>:Dep::SpeexDSP>
+        $<$<BOOL:${ENABLE_SPEEX}>:Dep::Speex>
+        $<$<BOOL:${ENABLE_SPEEX}>:Dep::SpeexDSP>
+        $<$<BOOL:${ENABLE_SPEEX}>:Dep::Opus>
 
         Threads::Threads
+
+        $<$<AND:$<BOOL:${ENABLE_DISCORD}>,$<PLATFORM_ID:Windows>>:psapi>
+        $<$<AND:$<BOOL:${ENABLE_DISCORD}>,$<PLATFORM_ID:Windows>>:advapi32>
 
         ${FRAMEWORK_APPKIT}
         ${FRAMEWORK_FOUNDATION}
@@ -1160,10 +1286,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 
     set_target_properties(ezquake PROPERTIES
             XCODE_ATTRIBUTE_PRODUCT_NAME                            "ezQuake"
-            XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER               "com.ezquake.ezQuake"
+            XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER               "com.ezquake.unezQuake"
             XCODE_ATTRIBUTE_MARKETING_VERSION                       "${version}"
             XCODE_ATTRIBUTE_CURRENT_PROJECT_VERSION                 "${version}"
-            XCODE_ATTRIBUTE_LLVM_LTO                                $<IF:$<OR:$<CONFIG:Debug>,$<NOT:$<BOOL:${ENABLE_LTO}>>>,NO,Monolithic>
+            XCODE_ATTRIBUTE_LLVM_LTO                                "${xcode_lto}"
             XCODE_ATTRIBUTE_GCC_OPTIMIZATION_LEVEL                  $<IF:$<CONFIG:Debug>,0,3>
             XCODE_ATTRIBUTE_DEAD_CODE_STRIPPING                     YES
             XCODE_ATTRIBUTE_GENERATE_INFOPLIST_FILE                 YES
@@ -1180,7 +1306,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
                 XCODE_ATTRIBUTE_CODE_SIGN_INJECT_BASE_ENTITLEMENTS[variant=Debug]          YES
                 XCODE_ATTRIBUTE_CODE_SIGN_INJECT_BASE_ENTITLEMENTS[variant=RelWithDebInfo] YES
                 XCODE_ATTRIBUTE_CODE_SIGN_INJECT_BASE_ENTITLEMENTS[variant=Release]        NO
-                XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "dist/macOS/ezquake.entitlements.plist"
+                XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "dist/macOS/unezquake.entitlements.plist"
         )
     endif()
 endif()

@@ -24,7 +24,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "quakedef.h"
 #include "EX_qtvlist.h"
 
-cvar_t qtv_api_url = {"qtv_api_url", "http://qtvapi.quakeworld.nu/api/v1/servers"};
+cvar_t qtv_api_url = {"qtv_api_url", "http://qtvapi.quakeworld.nu/api/v1/servers", CVAR_NOTFROMSERVER};
 
 static json_t *root;
 static SDL_mutex *qtvlist_mutex;
@@ -155,12 +155,10 @@ static void qtvlist_print_server_and_qtvaddress_list(void)
 }
 #endif
 
-static const char *qtvlist_get_qtvaddress(const char *qwserver, short port)
-{
-	int i, j;
-	json_t *server_array, *server_entry, *gs_array, *gs_entry;
-	const char *hostname, *ipaddress;
+static const char *qtvlist_find_qtvaddress(const char *qwserver, int port);
 
+static const char *qtvlist_get_qtvaddress(const char *qwserver, int port)
+{
 	if (qwserver == NULL) {
 		return NULL;
 	}
@@ -170,7 +168,23 @@ static const char *qtvlist_get_qtvaddress(const char *qwserver, short port)
 		return NULL;
 	}
 
+	return qtvlist_find_qtvaddress(qwserver, port);
+}
+
+static const char *qtvlist_find_qtvaddress(const char *qwserver, int port)
+{
+	int i, j;
+	json_t *server_array, *server_entry, *gs_array, *gs_entry;
+	const char *hostname, *ipaddress;
+	struct in6_addr server_ip6;
+	qbool is_ipv6;
+
+	if (qwserver == NULL || root == NULL) {
+		return NULL;
+	}
+
 	server_array = json_object_get(root, "Servers");
+	is_ipv6 = inet_pton(AF_INET6, qwserver, &server_ip6) == 1;
 	
 	for (i = 0; i < json_array_size(server_array); i++) {
 		server_entry = json_array_get(server_array, i);
@@ -188,10 +202,18 @@ static const char *qtvlist_get_qtvaddress(const char *qwserver, short port)
 				continue;
 			}
 
-			if (strcmp(qwserver, hostname) == 0 || strcmp(qwserver, ipaddress) == 0) {
-				if ((short)json_integer_value(json_object_get(gs_entry, "Port")) == port) {
+			if (json_integer_value(json_object_get(gs_entry, "Port")) != port)
+				continue;
+			if (strcmp(qwserver, hostname) == 0 || strcmp(qwserver, ipaddress) == 0)
+				return json_string_value(json_object_get(gs_entry, "Link"));
+
+			if (is_ipv6) {
+				struct in6_addr catalog_ip6;
+
+				// The catalog may spell the same IPv6 address differently.
+				if (inet_pton(AF_INET6, ipaddress, &catalog_ip6) == 1 &&
+				    memcmp(&server_ip6, &catalog_ip6, sizeof(server_ip6)) == 0)
 					return json_string_value(json_object_get(gs_entry, "Link"));
-				}
 			}
 		}
 	}
@@ -392,7 +414,12 @@ static void qtvlist_get_gameaddress(const char *qtvaddress, char *out_addr, size
 
 				port = json_integer_value(json_object_get(gs_entry, "Port"));
 
-				snprintf(out_addr, out_addr_len, "%s:%" JSON_INTEGER_FORMAT, ipaddress, port);
+				if (strchr(ipaddress, ':') && ipaddress[0] != '[') {
+					snprintf(out_addr, out_addr_len, "[%s]:%" JSON_INTEGER_FORMAT, ipaddress, port);
+				}
+				else {
+					snprintf(out_addr, out_addr_len, "%s:%" JSON_INTEGER_FORMAT, ipaddress, port);
+				}
 				return;
 			}
 		}
@@ -404,7 +431,10 @@ err:
 static void qtvlist_qtv_cmd(void)
 {
 	char tmp[256] = {0};
-	char *port;
+	const char *host = tmp;
+	char *separator;
+	int port = PORT_SERVER;
+	qbool is_ipv6;
 	const char *qtvaddress;
 	extern qbool connected_via_proxy;
 
@@ -448,16 +478,26 @@ static void qtvlist_qtv_cmd(void)
 		/* User provided which qwserver to find a QTV stream address for */
 		strlcpy(&tmp[0], Cmd_Argv(1), sizeof(tmp));
 	} else {
-		Com_Printf("usage: %s [qwserver:port]\n", Cmd_Argv(0));
+		Com_Printf("usage: %s [qwserver[:port] or [IPv6]:port]\n", Cmd_Argv(0));
 		return;
 	}
 
-	port = strchr(&tmp[0], ':');
-	if (port == NULL) {
-		port = "27500";
-	} else {
-		*port = 0;
-		port++;
+	separator = strchr(tmp, ':');
+	is_ipv6 = tmp[0] == '[' || (separator && strchr(separator + 1, ':'));
+	if (is_ipv6) {
+		netadr_t address;
+
+		if (!NET_StringToAdrList(tmp, &address, 1) || address.type != NA_IPV6) {
+			Com_Printf("Invalid IPv6 game server address '%s'\n", tmp);
+			return;
+		}
+		host = NET_BaseAdrToString(address);
+		if (address.port)
+			port = ntohs(address.port);
+	}
+	else if (separator) {
+		*separator = 0;
+		port = Q_atoi(separator + 1);
 	}
 
 	if (!SDL_TryLockMutex(qtvlist_mutex)) {
@@ -465,14 +505,15 @@ static void qtvlist_qtv_cmd(void)
 		return;
 	}
 
-	qtvaddress = qtvlist_get_qtvaddress((const char*)&tmp[0], Q_atoi(port));
+	qtvaddress = qtvlist_get_qtvaddress(host, port);
 
 	if (qtvaddress != NULL) {
 		Cbuf_AddText("qtvplay ");
 		Cbuf_AddText(qtvaddress);
 		Cbuf_AddText("\n");
 	} else {
-		Com_Printf("No QTV stream address found for '%s:%s'\n", &tmp[0], port);
+		Com_Printf(is_ipv6 ? "No QTV stream address found for '[%s]:%d'\n" :
+		                      "No QTV stream address found for '%s:%d'\n", host, port);
 	}
 
 	SDL_UnlockMutex(qtvlist_mutex);
@@ -620,6 +661,48 @@ void qtvlist_joinfromqtv_cmd(void)
 	} else {
 		Com_Printf("No game address found for this QTV stream\n");
 	}
+}
+
+qbool qtvlist_has_stream(const char *address)
+{
+	char host[256];
+	const char *qwserver = host;
+	char *separator;
+	int port = PORT_SERVER;
+	qbool found;
+
+	if (qtvlist_mutex == NULL || root == NULL || address == NULL) {
+		return false;
+	}
+
+	if (strlcpy(host, address, sizeof(host)) >= sizeof(host)) {
+		return false;
+	}
+	separator = strchr(host, ':');
+	if (host[0] == '[' || (separator && strchr(separator + 1, ':'))) {
+		netadr_t adr;
+
+		if (!NET_StringToAdrList(host, &adr, 1) || adr.type != NA_IPV6) {
+			return false;
+		}
+		qwserver = NET_BaseAdrToString(adr);
+		if (adr.port) {
+			port = ntohs(adr.port);
+		}
+	}
+	else if (separator) {
+		*separator = 0;
+		port = Q_atoi(separator + 1);
+	}
+
+	// never block the menu while the list is being downloaded
+	if (SDL_TryLockMutex(qtvlist_mutex) != 0) {
+		return false;
+	}
+	found = qtvlist_find_qtvaddress(qwserver, port) != NULL;
+	SDL_UnlockMutex(qtvlist_mutex);
+
+	return found;
 }
 
 void qtvlist_init(void)

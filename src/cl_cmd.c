@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include <time.h>
 #include "quakedef.h"
+#include "sbar.h"
 #include "sha1.h"
 #include "gl_model.h"
 #include "teamplay.h"
@@ -143,15 +144,15 @@ void CL_ForwardToServer_f (void) {
 			server_string = (char *) Q_malloc(server_string_len);
 
 			SHA1_Init();
-			SHA1_Update((unsigned char *)Cmd_Argv(1));
-			SHA1_Update((unsigned char *)" ");
-			SHA1_Update((unsigned char *)Cmd_Argv(2));
-			SHA1_Update((unsigned char *)client_time_str);
-			SHA1_Update((unsigned char *)" ");
+			SHA1_Update(Cmd_Argv(1));
+			SHA1_Update(" ");
+			SHA1_Update(Cmd_Argv(2));
+			SHA1_Update(client_time_str);
+			SHA1_Update(" ");
 			for (i = 3; i < Cmd_Argc(); ++i)
 			{
-				SHA1_Update((unsigned char *)Cmd_Argv(i));
-				SHA1_Update((unsigned char *)" ");
+				SHA1_Update(Cmd_Argv(i));
+				SHA1_Update(" ");
 			}
 
 			snprintf(server_string, server_string_len, "%s %s%s ",
@@ -408,7 +409,7 @@ void CL_Packet_f(void) {
 		return;
 	}
 
-	if (!NET_StringToAdr(Cmd_Argv(1), &adr)) {
+	if (!NET_StringToGameAdr(Cmd_Argv(1), &adr)) {
 		Com_Printf("Bad address\n");
 		return;
 	}
@@ -529,7 +530,7 @@ void CL_QStat_f (void)
 		return;
 	}
 
-	if (!NET_StringToAdr (Cmd_Argv(1), &adr))
+	if (!NET_StringToGameAdr (Cmd_Argv(1), &adr))
 	{
 		Com_Printf ("Bad address\n");
 		return;
@@ -572,24 +573,24 @@ void CL_Rcon_f (void) {
 		}
 		
 		SHA1_Init();
-		SHA1_Update((unsigned char *)"rcon ");
+		SHA1_Update("rcon ");
 		if (rcon_password.string[0])
 		{
-			SHA1_Update((unsigned char *)rcon_password.string);
-			SHA1_Update((unsigned char *)client_time_str);
+			SHA1_Update(rcon_password.string);
+			SHA1_Update(client_time_str);
 			i_from = 1;
 		}
 		else // first arg must be pass in such case, so handle this
 		{
-			SHA1_Update((unsigned char *)Cmd_Argv(1));
-			SHA1_Update((unsigned char *)client_time_str);
+			SHA1_Update(Cmd_Argv(1));
+			SHA1_Update(client_time_str);
 			i_from = 2;
 		}
-		SHA1_Update((unsigned char *)" ");
+		SHA1_Update(" ");
 		for (i = i_from; i < Cmd_Argc(); i++)
 		{
-			SHA1_Update((unsigned char *)Cmd_Argv(i));
-			SHA1_Update((unsigned char *)" ");
+			SHA1_Update(Cmd_Argv(i));
+			SHA1_Update(" ");
 		}
 		strlcat (message, SHA1_Final(), sizeof(message));
 		strlcat (message, client_time_str, sizeof(message));
@@ -616,7 +617,10 @@ void CL_Rcon_f (void) {
 			Com_Printf ("You must either be connected or set 'rcon_address' to issue rcon commands\n");
 			return;
 		}
-		NET_StringToAdr (rcon_address.string, &to);
+		if (!NET_StringToGameAdr (rcon_address.string, &to)) {
+			Com_Printf ("Bad rcon_address\n");
+			return;
+		}
 		if (to.port == 0)
 			to.port = BigShort (PORT_SERVER);
 	}
@@ -624,7 +628,7 @@ void CL_Rcon_f (void) {
 	NET_SendPacket (NS_CLIENT, strlen(message)+1, message, to);
 }
 
-qbool CL_Download_Accept(const char *filename)
+qbool CL_Download_ValidateFilename(const char *filename)
 {
 	if (strstr(filename, "..") || !strcmp(filename, "") || filename[0] == '/' || strchr(filename, '\\') || strchr(filename, ':') || strstr(filename, "//")) {
 		Com_Printf("Warning: Invalid characters in filename \"%s\"\n", filename);
@@ -636,19 +640,16 @@ qbool CL_Download_Accept(const char *filename)
 		return false;
 	}
 
-	vfsfile_t *f = FS_OpenVFS(filename, "rb", FS_ANY);
-	if (f) {
-		VFS_CLOSE(f);
-		return false;
-	}
-
 	return true;
 }
 
-void CL_Download_f (void){
-	char *dir; // we save to demo_dir or gamedir
-	char *filename; // which file to dl, will be sent to server
-	char ondiskname[sizeof(cls.downloadname)]; // hack, save file to "right" place
+void CL_Download_f(void)
+{
+	char *filename;
+	const char *dir, *localname;
+	char destination[sizeof(cls.downloadname)];
+	dltype_t type = dl_single;
+	int length;
 	extern char *CL_DemoDirectory(void);
 
 	if (cls.state == ca_disconnected) {
@@ -656,37 +657,44 @@ void CL_Download_f (void){
 		return;
 	}
 
-	filename = Cmd_Argv(1);
-	strlcpy(ondiskname, filename, sizeof(ondiskname)); // in most cases this is same as filename
+	if (cls.downloadmethod != DL_NONE) {
+		Com_Printf("A download is already in progress.\n");
+		return;
+	}
 
-	if (Cmd_Argc() != 2 || !filename[0] || !CL_Download_Accept(filename)) {
+	filename = Cmd_Argv(1);
+	if (Cmd_Argc() != 2 || !filename[0] || !CL_Download_ValidateFilename(filename)) {
 		Com_Printf ("Usage: %s <datafile>\n", Cmd_Argv(0));
 		return;
 	}
 
-	// hack: save demos in demo_dir
-	if (
-				    Utils_RegExpMatch("\\.mvd(\\.(gz|bz2|rar|zip))?$", filename)
-				 || Utils_RegExpMatch("\\.(qwd|qwz|dem)$", filename)
-			) {
-		dir = CL_DemoDirectory(); // seems filename is a demo
-		// so, we save file in /dir/<demo_dir> instead of /dir/<demo_dir>/demos
-		strlcpy(ondiskname, COM_SkipPath(filename), sizeof(ondiskname));
+	dir = cls.gamedir;
+	localname = filename;
+	// The server's demos/ prefix is independent of the client's demo_dir.
+	if (Utils_RegExpMatch("\\.mvd(\\.(gz|bz2|rar|zip))?$", filename)
+	 || Utils_RegExpMatch("\\.(qwd|qwz|dem)$", filename)) {
+		dir = CL_DemoDirectory();
+		localname = COM_SkipPath(filename);
+		if (cbuf_current == &cbuf_svc && !cls.demoplayback && !strncmp(filename, "demos/", 6)) {
+			// The server waits for this transfer before offering the next queued demo.
+			type = dl_server_demo;
+		}
 	}
-	else
-		dir = cls.gamedir; // not a demo
 
-	// download to a temp name, and only rename
-	// to the real name when done, so if interrupted
-	// a runt file wont be left
+	length = snprintf(destination, sizeof(destination), "%s/%s", dir, localname);
+	if (length < 0 || (size_t)length >= sizeof(destination)) {
+		Com_Printf("Download path is too long.\n");
+		return;
+	}
+	if (type != dl_server_demo && COM_FileExists(destination)) {
+		Com_Printf("%s already exists.\n", destination);
+		return;
+	}
 
-	cls.downloadtype      = dl_single;
+	cls.downloadtype      = type;
 	cls.downloadmethod    = DL_QW; // by default its DL_QW, if server support DL_QWCHUNKED it will be changed.
 	cls.downloadstarttime = Sys_DoubleTime();
-
-	snprintf(cls.downloadname, sizeof(cls.downloadname), "%s/%s", dir, ondiskname);
-	COM_StripExtension(cls.downloadname, cls.downloadtempname, sizeof(cls.downloadtempname));
-	strlcat(cls.downloadtempname, ".tmp", sizeof(cls.downloadtempname));
+	strlcpy(cls.downloadname, destination, sizeof(cls.downloadname));
 
 	if (cls.mvdplayback == QTV_PLAYBACK)
 	{
@@ -746,7 +754,7 @@ void CL_Color_f (void) {
 			Com_Printf ("\"color\" is \"%s %s\"\n",
 				Info_ValueForKey (cls.userinfo, "topcolor"),
 				Info_ValueForKey (cls.userinfo, "bottomcolor") );
-			Com_Printf ("color <0-16> [0-16]\n");
+			Com_Printf ("color <0-%d> [0-%d]\n", SBAR_COLOR_MAX, SBAR_COLOR_MAX);
 			return;
 		case 2:
 			top = bottom = Q_atoi(Cmd_Argv(1));
@@ -756,8 +764,8 @@ void CL_Color_f (void) {
 			bottom = Q_atoi(Cmd_Argv(2));
 	}
 
-	Cvar_SetValue (&topcolor, bound(0, top, 16));
-	Cvar_SetValue (&bottomcolor, bound(0, bottom, 16));
+	Cvar_SetValue (&topcolor, bound(0, top, SBAR_COLOR_MAX));
+	Cvar_SetValue (&bottomcolor, bound(0, bottom, SBAR_COLOR_MAX));
 }
 
 //usage: fullinfo \name\unnamed\topcolor\0\bottomcolor\1, etc
@@ -968,6 +976,8 @@ void CL_InitCommands (void) {
 	Cvar_Register(&cl_sayfilter_coloredtext);
 	Cvar_Register(&cl_sayfilter_sendboth);
 	Cvar_ResetCurrentGroup();
+
+	CL_InitSprays();
 }
 
 /*

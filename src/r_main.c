@@ -55,6 +55,9 @@ void R_Shutdown(r_shutdown_mode_t mode)
 #endif
 	if (mode != r_shutdown_reload) {
 		R_BrushModelFreeMemory();
+#ifdef RENDERER_OPTION_MODERN_OPENGL
+		GLM_FreeAliasModelBatches();
+#endif
 		if (renderer.DeleteVAOs) {
 			renderer.DeleteVAOs();
 		}

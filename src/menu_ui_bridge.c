@@ -18,6 +18,7 @@ See the GNU General Public License for more details.
 // plain C data, plus the glue between menu.c's states and the new menus.
 
 #include "quakedef.h"
+#include "sbar.h"
 #include "keys.h"
 #include "menu.h"
 #include "menu_options.h"
@@ -33,6 +34,7 @@ See the GNU General Public License for more details.
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
+#include "version.h"
 
 #define MUI_MAX_PREVIEWS 32
 
@@ -86,6 +88,10 @@ static void OnChange_menu_classic(cvar_t *var, char *value, qbool *cancel);
 cvar_t menu_classic = {"menu_classic", "0", 0, OnChange_menu_classic};
 // size of the new menus relative to the automatic scale (based on window height)
 cvar_t menu_scale = {"menu_scale", "1"};
+cvar_t menu_news = {"menu_news", "1"};
+cvar_t menu_logo = {"menu_logo", "1"};
+// font of the new menus, index into the list in menu_imgui.cpp (0 = unezQuake default)
+cvar_t menu_font = {"menu_font", "0"};
 
 static qbool mui_video_ready;
 // menu_classic as it was when the client started
@@ -188,6 +194,26 @@ float MUI_MenuScale(void)
 	return bound(0.5f, menu_scale.value, 3.0f);
 }
 
+mui_bool MUI_ShowNews(void)
+{
+	return menu_news.integer != 0;
+}
+
+void MUI_SetShowNews(mui_bool show)
+{
+	Cvar_SetValue(&menu_news, show ? 1 : 0);
+}
+
+int MUI_MenuFont(void)
+{
+	return menu_font.integer;
+}
+
+const char *MUI_Version(void)
+{
+	return NEXTQUAKE_VERSION;
+}
+
 mui_bool MUI_ConfirmQuit(void)
 {
 	return cl_confirmquit.integer != 0;
@@ -205,7 +231,7 @@ void MUI_SetClipboard(const char *text)
 
 void *MUI_LoadFile(const char *path, int *size)
 {
-	vfsfile_t *f = FS_OpenVFS(path, "rb", FS_ANY);
+	vfsfile_t *f = FS_OpenVFS(path, "rb", COM_IsExplicitOSPath(path) ? FS_NONE_OS : FS_GAME);
 	vfserrno_t err;
 	byte *data;
 	int length;
@@ -294,9 +320,39 @@ unsigned long long MUI_MapPreviewTexture(const char *map, int *width, int *heigh
         return VK_ImGui_TextureID(preview->texture);
 }
 
+static struct {
+	texture_ref texture;
+	qbool loaded;
+} mui_logo;
+
+unsigned long long MUI_LogoTexture(int *width, int *height)
+{
+	*width = *height = 0;
+	if (!mui_video_ready || !menu_logo.integer) {
+		return 0;
+	}
+	if (!mui_logo.loaded) {
+		// load once, also remembering if there's no logo so the disk isn't hit every frame
+		mui_logo.texture = R_LoadTextureImage("textures/menu/logo", "menu:logo", 0, 0, TEX_NOCOMPRESS | TEX_NOSCALE | TEX_ALPHA);
+		mui_logo.loaded = true;
+	}
+	if (!R_TextureReferenceIsValid(mui_logo.texture)) {
+		return 0;
+	}
+	*width = R_TextureWidth(mui_logo.texture);
+	*height = R_TextureHeight(mui_logo.texture);
+	return VK_ImGui_TextureID(mui_logo.texture);
+}
+
 void MUI_FlushTextures(void)
 {
 	int i;
+
+	if (R_TextureReferenceIsValid(mui_logo.texture)) {
+		VK_ImGui_ReleaseTexture(mui_logo.texture);
+		R_DeleteTexture(&mui_logo.texture);
+	}
+	memset(&mui_logo, 0, sizeof(mui_logo));
 
 	for (i = 0; i < MUI_MAX_PREVIEWS; i++) {
                 if (R_TextureReferenceIsValid(mui_previews[i].texture)) {
@@ -405,7 +461,7 @@ int MUI_Browser_Snapshot(mui_server_t *out, int max)
 		}
 
 		memset(server, 0, sizeof(*server));
-		strlcpy(server->address, s->display.ip, sizeof(server->address));
+		strlcpy(server->address, NET_AdrToString(s->address), sizeof(server->address));
 		value = ValueForKey(s, "hostname");
 		MUI_PlainText(server->name, value && value[0] ? value : s->display.name, sizeof(server->name));
 		MUI_PlainText(server->map, s->display.map, sizeof(server->map));
@@ -477,7 +533,10 @@ static void MUI_Browser_Connect(const char *address, qbool spectator)
 		return;
 	}
 
-	if (sb_findroutes.integer && NET_StringToAdr(address, &adr)) {
+	if (sb_findroutes.integer && NET_StringToAdrList(address, &adr, 1)) {
+		if (!adr.port) {
+			adr.port = htons(PORT_SERVER);
+		}
 		Cbuf_AddText(spectator ? "spectator 1\n" : "spectator 0\n");
 		SB_PingTree_ConnectBestPath(&adr);
 	}
@@ -632,11 +691,6 @@ int MUI_ListFiles(const char *dir, const char *extensions_regex, mui_file_t *out
 #define MUI_ENUM_NAME(s, i)  ((s)->named_ints[(i) * 2])
 #define MUI_ENUM_VALUE(s, i) ((s)->named_ints[(i) * 2 + 1])
 
-static const char *mui_color_names[17] = {
-	"White", "Brown", "Lavender", "Khaki", "Red", "Light Brown", "Peach", "Light Peach", "Purple",
-	"Dark Purple", "Tan", "Green", "Yellow", "Blue", "Orange", "Bright Red", "Black"
-};
-
 static struct {
         qbool active;
         int page, index;
@@ -673,6 +727,11 @@ static setting *MUI_Setting(int page, int index)
 		return NULL;
 	}
 	return &p->settings[index];
+}
+
+void MUI_Settings_OnShow(void)
+{
+	Menu_Options_RefreshVideoSettings();
 }
 
 int MUI_Settings_PageCount(void)
@@ -720,7 +779,7 @@ void MUI_Settings_Info(int page, int index, mui_setting_info_t *out)
 		case stt_enum:        out->type = MUI_SETTING_ENUM; out->option_count = (int)s->max + 1; break;
 		case stt_action:      out->type = MUI_SETTING_ACTION; break;
 		case stt_string:      out->type = MUI_SETTING_STRING; break;
-		case stt_playercolor: out->type = MUI_SETTING_COLOR; out->option_count = 17; break;
+		case stt_playercolor: out->type = MUI_SETTING_COLOR; out->option_count = SBAR_COLOR_MAX + 1; break;
 		case stt_skin:        out->type = MUI_SETTING_SKIN; break;
 		case stt_bind:        out->type = MUI_SETTING_BIND; out->variable = s->varname; break;
 		default:              out->type = MUI_SETTING_IGNORED; break;
@@ -869,7 +928,7 @@ int MUI_Settings_GetOption(int page, int index)
 			return (int)bound(s->min, VARFVAL(s->cvar), s->max);
 		case stt_playercolor:
 			i = (int)VARFVAL(s->cvar);
-			return (i >= 0 && i <= 16) ? i : -1;
+			return (i >= 0 && i <= SBAR_COLOR_MAX) ? i : -1;
 		case stt_enum:
 			for (i = 0; i <= s->max; i++) {
 				if (!strcasecmp(VARSVAL(s->cvar), MUI_ENUM_VALUE(s, i))) {
@@ -917,7 +976,7 @@ const char *MUI_Settings_OptionName(int page, int index, int option)
 		case stt_enum:
 			return option <= s->max && s->named_ints ? MUI_ENUM_NAME(s, option) : "";
 		case stt_playercolor:
-			return option <= 16 ? mui_color_names[option] : "";
+			return Sbar_ColorName(option);
 		default:
 			return "";
 	}
@@ -933,10 +992,13 @@ unsigned int MUI_PaletteColor(int index)
 
 unsigned int MUI_Settings_PlayerColor(int color)
 {
-	if (color < 0 || color > 16) {
+	byte rgb[3];
+
+	if (color < 0 || color > SBAR_COLOR_MAX) {
 		return 0;
 	}
-	return MUI_PaletteColor(Sbar_ColorForMap(color));
+	Sbar_ColorToRGB(color, rgb);
+	return (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
 }
 
 const char *MUI_Settings_CustomValue(int page, int index)
@@ -1061,6 +1123,9 @@ void M_ImGui_Init(void)
 {
 	Cvar_SetCurrentGroup(CVAR_GROUP_MENU);
 	Cvar_Register(&menu_scale);
+	Cvar_Register(&menu_news);
+	Cvar_Register(&menu_logo);
+	Cvar_Register(&menu_font);
 	Cvar_ResetCurrentGroup();
 }
 

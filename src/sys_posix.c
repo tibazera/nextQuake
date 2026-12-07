@@ -17,6 +17,10 @@ along with this program; if not, write to the Free Software
 Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // accept4
+#endif
+
 #include <unistd.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -37,16 +41,24 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <semaphore.h>
 #include <sys/ioctl.h>
 #include <sys/poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <errno.h>
 #include <dirent.h>
 #include <sys/resource.h>
 #include <time.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <linux/fs.h>
+#endif
 
+#ifndef SERVERONLY
 #include <SDL.h>
+#endif
 #include <dlfcn.h>
 
 #include "quakedef.h"
+#include "cl_session.h"
 #include "server.h"
 #include <pcre2.h>
 
@@ -59,13 +71,17 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 int noconinput = 0;
 
-qbool stdin_ready;
-int do_stdin = 1;
+uint64_t Sys_TimestampMilliseconds(void)
+{
+	struct timeval now;
+
+	gettimeofday(&now, NULL);
+	return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_usec / 1000;
+}
 
 void OnChange_sys_highpriority (cvar_t *, char *, qbool *);
 
-cvar_t sys_highpriority = {"sys_highpriority", "", 0, OnChange_sys_highpriority};
-cvar_t sys_nostdout     = {"sys_nostdout", "0" };
+cvar_t sys_highpriority = {"sys_highpriority", "", CVAR_NOTFROMSERVER, OnChange_sys_highpriority};
 cvar_t sys_fontsdir     = {"sys_fontsdir", "/usr/local/share/fonts/"};
 
 #ifdef __ANDROID__
@@ -216,63 +232,78 @@ static void Android_EnforceDataArgs(int *argc, char ***argv)
 
 void Sys_Printf (char *fmt, ...)
 {
-#ifdef DEBUG
+#if defined(DEBUG) || !defined(NDEBUG) || defined(SERVERONLY)
 	va_list argptr;
+#ifdef SERVERONLY
+	char text[4096];
+#else
 	char text[2048];
 	unsigned char *p;
+#endif
+
+	if (sys_nostdout.value)
+		return;
 
 	va_start (argptr,fmt);
 	vsnprintf (text, sizeof(text), fmt, argptr);
 	va_end (argptr);
 
-	if (sys_nostdout.value)
-		return;
-
+#ifdef SERVERONLY
+	fputs(Q_normalizetext(text), stdout);
+	fflush(stdout);
+#else
 	for (p = (unsigned char *) text; *p; p++)
 		if ((*p > 128 || *p < 32) && *p != 10 && *p != 13 && *p != 9)
 			printf("[%02x]", *p);
 		else
 			putc(*p, stdout);
+#endif
 #else
 	return;
 #endif
 }
 
+#ifndef SERVERONLY
 void Sys_Quit(void)
 {
-	fcntl (0, F_SETFL, fcntl (0, F_GETFL, 0) & ~O_NDELAY);
+	fcntl(0, F_SETFL, fcntl(0, F_GETFL, 0) & ~O_NDELAY);
 	exit(0);
 }
+#endif
 
 void Sys_Init(void)
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(SERVERONLY)
 	extern void init_macos_extras(void);
 	init_macos_extras();
 #endif
 	Cvar_Register(&sys_highpriority);
+#ifndef SERVERONLY
 	Cvar_Register(&sys_fontsdir);
+#endif
 }
 
-void Sys_Error(char *error, ...)
+#ifndef SERVERONLY
+void Sys_Error(const char *error, ...)
 {
 	extern FILE *qconsole_log;
 	va_list argptr;
 	char string[1024];
 
-	fcntl (0, F_SETFL, fcntl (0, F_GETFL, 0) & ~O_NDELAY);	//change stdin to non blocking
-
-	va_start (argptr, error);
-	vsnprintf (string, sizeof(string), error, argptr);
-	va_end (argptr);
+	fcntl(0, F_SETFL, fcntl(0, F_GETFL, 0) & ~O_NDELAY);
+	va_start(argptr, error);
+	vsnprintf(string, sizeof(string), error, argptr);
+	va_end(argptr);
 	fprintf(stderr, "Error: %s\n", string);
-	if (qconsole_log)
+	if (qconsole_log) {
 		fprintf(qconsole_log, "Error: %s\n", string);
-
-	Host_Shutdown ();
-	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", string, NULL);
+	}
+	Host_Shutdown();
+	if (!CL_SessionIsWorker())
+		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", string, NULL);
 	exit(1);
 }
+#endif
 
 void Sys_mkdir (const char *path)
 {
@@ -287,6 +318,35 @@ Sys_remove
 int Sys_remove(char *path)
 {
 	return unlink(path);
+}
+
+FILE *Sys_FOpenExclusive(const char *path)
+{
+	return fopen(path, "wbx");
+}
+
+int Sys_RenameNoReplace(const char *source, const char *destination)
+{
+#if defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+	if (syscall(SYS_renameat2, AT_FDCWD, source, AT_FDCWD, destination, RENAME_NOREPLACE) == 0) {
+		return 0;
+	}
+	if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
+		return errno;
+	}
+#elif defined(__APPLE__)
+	if (renamex_np(source, destination, RENAME_EXCL) == 0) {
+		return 0;
+	}
+	if (errno != ENOTSUP) {
+		return errno;
+	}
+#endif
+	// Both names are in the same directory. link() fails if the destination exists.
+	if (link(source, destination) == -1 || unlink(source) == -1) {
+		return errno;
+	}
+	return 0;
 }
 
 int Sys_rmdir(const char *path)
@@ -315,7 +375,7 @@ Sys_listdir
 ================
 */
 
-dir_t Sys_listdir (const char *path, const char *ext, int sort_type)
+static dir_t Sys_ListDir(const char *path, const char *ext, int sort_type, qbool read_metadata)
 {
 	static file_t list[MAX_DIRFILES]; // FIXME: thread un-safe.
 	dir_t dir;
@@ -371,20 +431,17 @@ dir_t Sys_listdir (const char *path, const char *ext, int sort_type)
 				continue;
 			}
 		}
-		snprintf(pathname, sizeof(pathname), "%s/%s", path, oneentry->d_name);
-		if ((testdir = opendir(pathname)))
-		{
-			dir.numdirs++;
-			list[dir.numfiles].isdir = true;
-			list[dir.numfiles].size = list[dir.numfiles].time = 0;
-			closedir(testdir);
-		}
-		else
-		{
-			list[dir.numfiles].isdir = false;
-			//list[dir.numfiles].time = Sys_FileTime(pathname);
-			dir.size +=
-				(list[dir.numfiles].size = Sys_FileSizeTime(pathname, &list[dir.numfiles].time));
+		if (read_metadata) {
+			snprintf(pathname, sizeof(pathname), "%s/%s", path, oneentry->d_name);
+			if ((testdir = opendir(pathname))) {
+				dir.numdirs++;
+				list[dir.numfiles].isdir = true;
+				closedir(testdir);
+			}
+			else {
+				dir.size +=
+					(list[dir.numfiles].size = Sys_FileSizeTime(pathname, &list[dir.numfiles].time));
+			}
 		}
 		strlcpy (list[dir.numfiles].name, oneentry->d_name, MAX_DEMO_NAME);
 
@@ -412,6 +469,17 @@ dir_t Sys_listdir (const char *path, const char *ext, int sort_type)
 	return dir;
 }
 
+dir_t Sys_listdir(const char *path, const char *ext, int sort_type)
+{
+	return Sys_ListDir(path, ext, sort_type, true);
+}
+
+dir_t Sys_listdir_no_metadata(const char *path, const char *ext)
+{
+	return Sys_ListDir(path, ext, SORT_NO, false);
+}
+
+
 int Sys_chdir(const char *path)
 {
 	return (chdir(path) == 0);
@@ -422,14 +490,18 @@ char *Sys_getcwd(char *buf, int bufsize)
 	return getcwd(buf, bufsize);
 }
 
-#if (_POSIX_TIMERS > 0) && defined(_POSIX_MONOTONIC_CLOCK)
+// macOS exposes clock_gettime independently of _POSIX_TIMERS.
+#if defined(__APPLE__) || (_POSIX_TIMERS > 0 && defined(_POSIX_MONOTONIC_CLOCK))
 #include <time.h>
 double Sys_DoubleTime(void)
 {
 	static unsigned int secbase;
 	struct timespec ts;
 
-#ifdef __linux__
+#if defined(__APPLE__)
+	// Like the Linux raw monotonic clock, this stops during suspend.
+	clock_gettime(CLOCK_UPTIME_RAW, &ts);
+#elif defined(__linux__)
 	clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
 #else
 	clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -460,6 +532,74 @@ double Sys_DoubleTime(void)
 }
 #endif
 
+#ifdef SERVERONLY
+typedef struct {
+	int (*func)(void *);
+	void *data;
+} sys_thread_args_t;
+
+static void *Sys_DetachedThreadMain(void *data)
+{
+	sys_thread_args_t args = *(sys_thread_args_t *)data;
+
+	free(data);
+	args.func(args.data);
+	return NULL;
+}
+
+int Sys_CreateDetachedThread(int (*func)(void *), void *data)
+{
+	pthread_t thread;
+	pthread_attr_t attr;
+	sys_thread_args_t *args;
+	int error;
+
+	if (pthread_attr_init(&attr) != 0) {
+		return -1;
+	}
+	error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (error != 0) {
+		pthread_attr_destroy(&attr);
+		return -1;
+	}
+	args = malloc(sizeof(*args));
+	if (!args) {
+		pthread_attr_destroy(&attr);
+		return -1;
+	}
+	args->func = func;
+	args->data = data;
+	error = pthread_create(&thread, &attr, Sys_DetachedThreadMain, args);
+	pthread_attr_destroy(&attr);
+	if (error != 0) {
+		free(args);
+		return -1;
+	}
+	return 0;
+}
+
+qbool Sys_MutexInit(sys_mutex_t *mutex)
+{
+	return pthread_mutex_init(mutex, NULL) == 0;
+}
+
+void Sys_MutexLock(sys_mutex_t *mutex)
+{
+	pthread_mutex_lock(mutex);
+}
+
+void Sys_MutexUnlock(sys_mutex_t *mutex)
+{
+	pthread_mutex_unlock(mutex);
+}
+
+qbool Sys_MutexTryLock(sys_mutex_t *mutex)
+{
+	return pthread_mutex_trylock(mutex) == 0;
+}
+#endif
+
+#ifndef SERVERONLY
 #ifdef __ANDROID__
 __attribute__((visibility("default")))
 #endif
@@ -479,6 +619,7 @@ int main(int argc, char **argv)
 #endif
 
 	COM_InitArgv (argc, argv);
+	CL_SessionsEarlyInit();
 
 	// let me use -condebug C:\condebug.log before Quake FS init, so I get ALL messages before quake fully init
 	if ((i = COM_CheckParm(cmdline_param_console_debug)) && i < COM_Argc() - 1) {
@@ -489,8 +630,9 @@ int main(int argc, char **argv)
 	}
 
 	signal(SIGFPE, SIG_IGN);
+	// A QTV peer can disconnect between socket readiness and send().
+	signal(SIGPIPE, SIG_IGN);
 
-	// we need to check for -noconinput and -nostdout before Host_Init is called
 	if (!(noconinput = COM_CheckParm(cmdline_param_client_nostdinput)))
 		fcntl(0, F_SETFL, fcntl (0, F_GETFL, 0) | O_NDELAY);
 
@@ -533,6 +675,7 @@ int main(int argc, char **argv)
 		Host_Frame(time);
 	}
 }
+#endif
 
 void Sys_MakeCodeWriteable (unsigned long startaddr, unsigned long length) {
 	int r;
@@ -748,6 +891,7 @@ int Sys_EnumerateFiles (char *gpath, char *match, int (*func)(char *, int, void 
 }
 
 /*************************** INTER PROCESS CALLS *****************************/
+#ifndef SERVERONLY
 #define PIPE_BUFFERSIZE		1024
 
 static int fifo_pipe = -1;
@@ -822,6 +966,7 @@ unsigned int Sys_SendIPC(const char *buf)
 }
 
 
+#endif
 /********************************** SEMAPHORES *******************************/
 /* Sys_Sem*() returns 0 on success; on error, -1 is returned */
 int Sys_SemInit(sem_t *sem, int value, int max_value) 
@@ -845,16 +990,108 @@ int Sys_SemDestroy(sem_t *sem)
 }
 
 /*********************************************************************************/
+#ifndef SOCK_CLOEXEC
+// On systems without atomic close-on-exec, exclude process launches until
+// the new socket is marked. DNS and connect run outside this lock.
+static pthread_mutex_t sys_spawn_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int Sys_SetSocketCloseOnExec(int sock)
+{
+	if (sock != -1 && fcntl(sock, F_SETFD, FD_CLOEXEC) == -1) {
+		close(sock);
+		return -1;
+	}
+	return sock;
+}
+#endif
+
+// A background script can outlive a restart and otherwise keep the port bound.
+int Sys_OpenSocket(int family, int type, int protocol)
+{
+#ifdef SOCK_CLOEXEC
+	return socket(family, type | SOCK_CLOEXEC, protocol);
+#else
+	int sock;
+
+	pthread_mutex_lock(&sys_spawn_mutex);
+	sock = Sys_SetSocketCloseOnExec(socket(family, type, protocol));
+	pthread_mutex_unlock(&sys_spawn_mutex);
+	return sock;
+#endif
+}
+
+int Sys_AcceptSocket(int listener, struct sockaddr *address, socklen_t *length)
+{
+#ifdef SOCK_CLOEXEC
+	return accept4(listener, address, length, SOCK_CLOEXEC);
+#else
+	int sock;
+
+	pthread_mutex_lock(&sys_spawn_mutex);
+	sock = Sys_SetSocketCloseOnExec(accept(listener, address, length));
+	pthread_mutex_unlock(&sys_spawn_mutex);
+	return sock;
+#endif
+}
+
+#ifdef SERVERONLY
+void Sys_ExecServer(char **argv)
+{
+	int fd, error;
+	int maxfd = getdtablesize();
+
+#ifndef SOCK_CLOEXEC
+	pthread_mutex_lock(&sys_spawn_mutex);
+#endif
+	// Pack files and QTV connections must not carry over to the new process.
+	for (fd = STDERR_FILENO + 1; fd < maxfd; ++fd) {
+		fcntl(fd, F_SETFD, FD_CLOEXEC);
+	}
+	execvp(argv[0], argv);
+	error = errno;
+#ifndef SOCK_CLOEXEC
+	pthread_mutex_unlock(&sys_spawn_mutex);
+#endif
+	fprintf(stderr, "Could not restart: %s\n", strerror(error));
+	exit(1);
+}
+#endif
+
+int Sys_RunCommand(const char *command)
+{
+#ifdef SOCK_CLOEXEC
+	return system(command);
+#else
+	int result;
+
+	pthread_mutex_lock(&sys_spawn_mutex);
+	result = system(command);
+	pthread_mutex_unlock(&sys_spawn_mutex);
+	return result;
+#endif
+}
+
 int Sys_Script (const char *path, const char *args)
 {
-	char str[1024];
+	char dir[2 * sizeof(fs_gamedir)];
+	char *command;
+	const char *src;
+	char *dst = dir;
+	int result;
 
-	snprintf(str, sizeof(str), "cd %s\n./%s.qws %s &\ncd ..", fs_gamedir, path, args);
+	// Keep the game directory literal inside the shell's double quotes.
+	for (src = fs_gamedir; *src; ++src) {
+		if (strchr("\\\"$`", *src)) {
+			*dst++ = '\\';
+		}
+		*dst++ = *src;
+	}
+	*dst = '\0';
 
-	if (system(str) == -1)
-		return 0;
-
-	return 1;
+	command = Q_strdup_printf("cd \"%s\" || exit 1\n./%s.qws %s &", dir, path, args);
+	result = Sys_RunCommand(command);
+	Q_free(command);
+	return result == 0;
 }
 
 DL_t Sys_DLOpen(const char *path)
@@ -995,7 +1232,7 @@ void Sys_RegisterQWURLProtocol_f(void)
     fprintf(fptr, "%s", open_cmd);
     fclose(fptr);
 
-	if(system("xdg-mime default qw-url-handler.desktop x-scheme-handler/qw") != 0){
+	if(Sys_RunCommand("xdg-mime default qw-url-handler.desktop x-scheme-handler/qw") != 0){
         Con_Printf("Failed to register qw-url-handler file with xdg-mime, please make sure this program is installed.");
     }
 

@@ -25,6 +25,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #ifndef SERVERONLY
 void CL_ClearState(void);
 void CL_ClearQueuedPackets(void);
+unsigned int CL_SupportedFTEExtensions2(void);
 #endif
 
 server_static_t	svs;				// persistent server info
@@ -45,6 +46,13 @@ int fofs_trackent;
 int fofs_visibility;
 int fofs_hide_players;
 int fofs_teleported;
+int	fofs_client_time;
+int	fofs_attack_finished;
+int	fofs_client_nextthink;
+int	fofs_client_thinkindex;
+int	fofs_client_ping;
+int fofs_client_predflags;
+int fofs_alpha;
 
 /*
 ================
@@ -132,7 +140,7 @@ static void SV_CreateBaseline (void)
 		}
 
 #ifdef FTE_PEXT_TRANS
-		svent->e.baseline.trans = svent->xv.alpha >= 1.0f ? 0 : bound(0, (byte)(svent->xv.alpha * 254.0), 254);
+		svent->e.baseline.trans = SV_EdictTrans(svent);
 #endif
 #ifdef FTE_PEXT_COLOURMOD
 		svent->e.baseline.colourmod[0] = bound(0, svent->xv.colourmod[0] * (256.0f / 8.0f), 255);
@@ -187,7 +195,7 @@ static unsigned SV_CheckModel(char *mdl)
 	int mark;
 
 	mark = Hunk_LowMark ();
-	buf = (byte *) FS_LoadHunkFile (mdl, &filesize);
+	buf = (byte *) FS_LoadGameHunkFile (mdl, &filesize);
 	if (!buf)
 	{
 		if (!strcmp (mdl, "progs/player.mdl"))
@@ -206,6 +214,162 @@ static unsigned SV_CheckModel(char *mdl)
 	return crc;
 }
 
+#ifdef SV_HAS_CSQC
+// CSQC is only meaningful for a PR2 mod (native/QVM). A PR1 classic progs.dat
+// cannot drive CSQC, so with it loaded we must not load/announce csprogs and
+// must not advertise FTE_PEXT_CSQC to clients.
+qbool SV_CSQCActive(void)
+{
+	return sv_vm != NULL;
+}
+
+void SV_UpdateCSQCExtension(void)
+{
+	if (sv_vm)
+		svs.fteprotocolextensions |= FTE_PEXT_CSQC;
+	else
+		svs.fteprotocolextensions &= ~FTE_PEXT_CSQC;
+}
+
+static void SV_LoadCSQC(void)
+{
+	extern cvar_t sv_csqc_progname;
+	byte *file;
+	int size;
+
+	// "no csprogs" state (checksum 0 + empty star keys) covers both the PR1
+	// (no CSQC at all) and the missing-csprogs-file cases; set it in one place.
+	if (!SV_CSQCActive() || !(file = FS_LoadGameTempFile(sv_csqc_progname.string, &size)))
+	{
+		sv.csqcchecksum = 0;
+		Info_SetValueForStarKey(svs.info, "*csprogs", "", MAX_SERVERINFO_STRING);
+		Info_SetValueForStarKey(svs.info, "*csprogssize", "", MAX_SERVERINFO_STRING);
+		Info_SetValueForStarKey(svs.info, "*csprogsname", "", MAX_SERVERINFO_STRING);
+		return;
+	}
+
+	{
+		char text[64];
+		sv.csqcchecksum = Com_BlockChecksum(file, size);
+		sprintf(text, "0x%x", sv.csqcchecksum);
+		Info_SetValueForStarKey(svs.info, "*csprogs", text, MAX_SERVERINFO_STRING);
+		sprintf(text, "0x%x", (unsigned int)size);
+		Info_SetValueForStarKey(svs.info, "*csprogssize", text, MAX_SERVERINFO_STRING);
+		Info_SetValueForStarKey(svs.info, "*csprogsname", sv_csqc_progname.string, MAX_SERVERINFO_STRING);
+	}
+}
+#endif
+
+/* Select visibility policy for a freshly loaded server map. */
+static cm_vispolicy_t SV_VisibilityPolicy(void)
+{
+	if (sv_calcphs.value == 0)
+		return CM_VIS_NO_PHS;
+	if (sv_calcphs.value == 1)
+		return CM_VIS_FULL;
+	return CM_VIS_AUTO;
+}
+
+/*
+================
+SV_InitEdicts
+
+Initialize the edict table and client pointers after the map capacity is finalized.
+================
+*/
+static void SV_InitEdicts(void)
+{
+	int i;
+	edict_t *ent;
+
+	if (sv.max_edicts <= MAX_CLIENTS || sv.max_edicts > MAX_EDICTS)
+	{
+		SV_Error("SV_InitEdicts: invalid map capacity %d", sv.max_edicts);
+	}
+
+	sv.edicts = Q_calloc(sv.max_edicts, sizeof(*sv.edicts));
+
+	for (i = 0; i < sv.max_edicts; i++)
+	{
+		sv.edicts[i].v = (entvars_t *)((byte *)sv.game_edicts + i * pr_edict_size);
+		sv.edicts[i].e.entnum = i;
+		sv.edicts[i].e.area.ed = &sv.edicts[i]; // Area lists use this to find the owning edict.
+	}
+
+	// Reserve client slots before running any clear callbacks.
+	sv.num_edicts = MAX_CLIENTS + 1;
+	for (i = 0; i < MAX_CLIENTS; i++)
+	{
+		svs.clients[i].edict = &sv.edicts[i + 1];
+	}
+
+	/* Clear callbacks may abort startup; allow game shutdown to use
+	 * the edict pointers already initialized above. */
+	sv.edicts_initialized = true;
+	for (i = 0; i < sv.max_edicts; i++)
+	{
+		PR_ClearEdict(&sv.edicts[i]);
+	}
+
+	for (i = 0; i < MAX_CLIENTS; i++)
+	{
+		ent = EDICT_NUM(i + 1);
+		// restore client name.
+		PR_SetEntityString(ent, ent->v->netname, svs.clients[i].name);
+		//ZOID - make sure we update frags right
+		svs.clients[i].old_frags = 0;
+	}
+}
+
+/*
+================
+SV_ShutdownGame
+
+Shut down and unload the game before clearing pointers to its entities.
+================
+*/
+void SV_ShutdownGame(void)
+{
+	int i;
+
+	if (sv.edicts_initialized)
+	{
+		/* A callback error may reenter shutdown; do not invoke it twice. */
+		sv.edicts_initialized = false;
+		PR_GameShutDown();
+	}
+	PR_UnLoadProgs();
+
+	if (sv.edicts)
+	{
+		for (i = 0; i < sv.max_edicts; i++)
+		{
+			SV_UnlinkEdict(&sv.edicts[i]);
+		}
+		Q_free(sv.edicts);
+	}
+
+#ifdef SV_HAS_CSQC
+	SV_FreeCSQCList();
+#endif
+
+	sv.game_edicts = NULL;
+	sv_player = NULL;
+	for (i = 0; i < MAX_CLIENTS; i++)
+	{
+		SV_ClearEntityHistory(&svs.clients[i]);
+		svs.clients[i].edict = NULL;
+#ifdef SV_HAS_CSQC
+		/* Each map must enable CSQC again. Keep negotiated capabilities so CSQC
+		 * can resume after switching from PR2 to PR1 and back. */
+		svs.clients[i].csqcactive = false;
+		Q_free(svs.clients[i].pendingcsqcbits);
+		svs.clients[i].max_net_ents = 0;
+#endif
+	}
+	SV_ClearEntityHistory(&demo.recorder);
+}
+
 /*
 ================
 SV_SpawnServer
@@ -222,7 +386,9 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 
 	edict_t *ent;
 	int i;
+	int inline_models;
 	int skill_level = current_skill;
+	cm_vispolicy_t vispolicy;
 
 	extern cvar_t sv_loadentfiles, sv_loadentfiles_dir;
 	char *entitystring;
@@ -243,7 +409,11 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	NET_InitServer();
 #endif
 
+	SV_MVD_FinishMap();
 	SV_SaveSpawnparms ();
+	for (i = 0; i < MAX_CLIENTS; ++i) {
+		SV_RD_ClearClient(&svs.clients[i]);
+	}
 	SV_LoadAccounts();
 
 #ifdef USE_PR2
@@ -258,15 +428,13 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 			svs.clients[i].state = cs_free;
 			Info_RemoveAll(&svs.clients[i]._userinfo_ctx_);
 			Info_RemoveAll(&svs.clients[i]._userinfoshort_ctx_);
-			SV_FullClientUpdate(&svs.clients[i], &sv.reliable_datagram);
+			/* No roster update needed: sv is cleared below and clients re-sign on. */
 			svs.clients[i].isBot = 0;
 		}
 	}
 #endif
 
-	// Shutdown game.
-	PR_GameShutDown();
-	PR_UnLoadProgs();
+	SV_ShutdownGame();
 
 	svs.spawncount++; // any partially connected client will be restarted
 
@@ -360,13 +528,12 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 #endif
 	PR_InitProg();
 
-	for (i = 0; i < sv.max_edicts; i++)
-	{
-		sv.edicts[i].v = (entvars_t *)((byte *)sv.game_edicts + i * pr_edict_size);
-		sv.edicts[i].e.entnum = i;
-		sv.edicts[i].e.area.ed = &sv.edicts[i]; // yeah, pretty funny, but this help to find which edict_t own this area (link_t)
-		PR_ClearEdict(&sv.edicts[i]);
-	}
+#ifdef SV_HAS_CSQC
+	// after progs are loaded we know whether the mod is PR2 (CSQC-capable) or
+	// PR1 (.dat, no CSQC); recompute the advertised extension and csprogs keys.
+	SV_UpdateCSQCExtension();
+	SV_LoadCSQC();
+#endif
 
 	fofs_items2 = ED_FindFieldOffset ("items2"); // ZQ_ITEMS2 extension
 	fofs_maxspeed = ED_FindFieldOffset ("maxspeed");
@@ -378,6 +545,19 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	fofs_visibility = ED_FindFieldOffset ("visclients");
 	fofs_hide_players = ED_FindFieldOffset ("hideplayers");
 	fofs_teleported = ED_FindFieldOffset ("teleported");
+	// PR2 mods set xv.alpha through their own extension field call.
+#ifdef USE_PR2
+	fofs_alpha = sv_vm ? 0 : ED_FindFieldOffset("alpha");
+#else
+	fofs_alpha = ED_FindFieldOffset("alpha");
+#endif
+
+	fofs_client_time = ED_FindFieldOffset("client_time");
+	fofs_attack_finished = ED_FindFieldOffset("attack_finished");
+	fofs_client_nextthink = ED_FindFieldOffset("client_nextthink");
+	fofs_client_thinkindex = ED_FindFieldOffset("client_thinkindex");
+	fofs_client_ping = ED_FindFieldOffset("client_ping");
+	fofs_client_predflags = ED_FindFieldOffset("client_predflags");
 
 #ifdef MVD_PEXT1_HIGHLAGTELEPORT
 	if (fofs_teleported) {
@@ -405,6 +585,16 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 #endif
 		}
 
+	}
+#endif
+#ifdef MVD_PEXT1_WEAPONPREDICTION
+	{
+		if (fofs_client_time && fofs_attack_finished && fofs_client_ping) {
+			svs.mvdprotocolextension1 |= MVD_PEXT1_WEAPONPREDICTION;
+		}
+		else {
+			svs.mvdprotocolextension1 &= ~MVD_PEXT1_WEAPONPREDICTION;
+		}
 	}
 #endif
 #ifdef MVD_PEXT1_DEBUG_ANTILAG
@@ -446,19 +636,6 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	GE_PausedTic = ED_FindFunctionOffset ("GE_PausedTic");
 	GE_ShouldPause = ED_FindFunctionOffset ("GE_ShouldPause");
 
-	// leave slots at start for clients only
-	sv.num_edicts = MAX_CLIENTS+1;
-	for (i=0 ; i<MAX_CLIENTS ; i++)
-	{
-		ent = EDICT_NUM(i+1);
-		// restore client name.
-		PR_SetEntityString(ent, ent->v->netname, svs.clients[i].name);
-		// reserve edict.
-		svs.clients[i].edict = ent;
-		//ZOID - make sure we update frags right
-		svs.clients[i].old_frags = 0;
-	}
-
 	// fill sv.mapname and sv.modelname with new map name
 	strlcpy (sv.mapname, mapname, sizeof(sv.mapname));
 	snprintf (sv.modelname, sizeof(sv.modelname), "maps/%s.bsp", sv.mapname);
@@ -467,7 +644,8 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	Cvar_ForceSet (&host_mapname, mapname);
 #endif
 
-	if (!(sv.worldmodel = CM_LoadMap (sv.modelname, false, &sv.map_checksum, &sv.map_checksum2))) // true if bad map
+	vispolicy = SV_VisibilityPolicy();
+	if (!(sv.worldmodel = CM_LoadMap (sv.modelname, false, vispolicy, &sv.map_checksum, &sv.map_checksum2))) // true if bad map
 	{
 		Con_Printf ("Cant load map %s, falling back to %s\n", mapname, oldmap);
 
@@ -477,25 +655,24 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 		mapname = oldmap;
 
 		// and re-load old map
-		sv.worldmodel = CM_LoadMap (sv.modelname, false, &sv.map_checksum, &sv.map_checksum2);
+		sv.worldmodel = CM_LoadMap (sv.modelname, false, vispolicy, &sv.map_checksum, &sv.map_checksum2);
 
 		// this should never happen
 		if (!sv.worldmodel)
 			SV_Error ("CM_LoadMap: bad map");
 	}
 
-	{
-		extern cvar_t sv_extlimits, sv_bspversion;
+	sv.max_edicts = min(sv.max_edicts, SV_MapEdictCapacity(true));
 
-		if (sv_extlimits.value == 0 || (sv_extlimits.value == 2 && sv_bspversion.value < 2)) {
-			sv.max_edicts = min(sv.max_edicts, MAX_EDICTS_SAFE);
-		}
-	}
+	SV_MVD_ConfigureMap();
+
+	sv.checkpvs = (byte *)Hunk_AllocName(CM_PVSRowBytes(), "checkpvs");
 
 	sv.map_checksum2 = Com_TranslateMapChecksum (sv.mapname, sv.map_checksum2);
 	sv.static_entity_count = 0;
 
 	SV_ClearWorld (); // clear physics interaction links
+	SV_InitEdicts();
 
 #ifdef USE_PR2
 	if ( sv_vm )
@@ -511,7 +688,11 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	}
 	sv.model_precache[1] = sv.modelname;
 	sv.models[1] = sv.worldmodel;
-	for (i = 1; i < CM_NumInlineModels(); i++)
+	inline_models = CM_NumInlineModels();
+	// The loop writes at 1 + i, so its last index must be below MAX_MODELS.
+	if (inline_models > MAX_MODELS - 1)
+		SV_Error ("SV_SpawnServer: too many inline models (%d, max %d)", inline_models, MAX_MODELS - 1);
+	for (i = 1; i < inline_models; i++)
 	{
 		sv.model_precache[1+i] = localmodels[i];
 		sv.models[i+1] =  CM_InlineModel (localmodels[i]);
@@ -584,14 +765,14 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 		if (sv_loadentfiles_dir.string[0])
 		{
 			snprintf(ent_path, sizeof(ent_path), "maps/%s/%s.ent", sv_loadentfiles_dir.string, entityfile);
-			entitystring = (char *) FS_LoadHunkFile(ent_path, NULL);
+			entitystring = (char *) FS_LoadGameHunkFile(ent_path, NULL);
 		}
 
 		// try maps/ if not loaded yet.
 		if (!entitystring)
 		{
 			snprintf(ent_path, sizeof(ent_path), "maps/%s.ent", entityfile);
-			entitystring = (char *) FS_LoadHunkFile(ent_path, NULL);
+			entitystring = (char *) FS_LoadGameHunkFile(ent_path, NULL);
 		}
 
 		if (entitystring) {
@@ -608,6 +789,23 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 
 	// look up some model indexes for specialized message compression
 	SV_FindModelNumbers ();
+
+	for (i = 0; i < MAX_CLIENTS; ++i) {
+		client_t *client = &svs.clients[i];
+
+#ifndef SERVERONLY
+		/* A loopback client shares this process: select its supported RD codec
+		 * for new map serverdata without disconnecting the listen server. */
+		if (client->state >= cs_preconnected && SV_EntityCapacityRequiresRD()
+			&& client->netchan.remote_address.type == NA_LOOPBACK) {
+			client->fteprotocolextensions2 |= CL_SupportedFTEExtensions2() & FTE_PEXT2_REPLACEMENTDELTAS;
+		}
+#endif
+		/* Unsettled pext clients are checked by signon after negotiation. */
+		if (client->state >= cs_preconnected && !client->process_pext) {
+			SV_CheckClientMapSupport(client);
+		}
+	}
 
 	// all spawning is completed, any further precache statements
 	// or prog writes to the signon message are errors

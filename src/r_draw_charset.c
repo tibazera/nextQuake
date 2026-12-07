@@ -30,14 +30,28 @@ $Id: gl_draw.c,v 1.104 2007-10-18 05:28:23 dkure Exp $
 #include "r_texture.h"
 #include "r_draw.h"
 #include "r_trace.h"
+#include "keys.h"
 
 static void OnChange_gl_consolefont(cvar_t *, char *, qbool *);
 void Draw_InitFont(void);
+static void Draw_TextCacheSetColor(const byte* color);
 
 cvar_t gl_alphafont    = { "gl_alphafont", "1" };
 cvar_t gl_consolefont  = { "gl_consolefont", "povo5", CVAR_AUTO, OnChange_gl_consolefont };
 cvar_t scr_coloredText = { "scr_coloredText", "1" };
+
+// Set while drawing a string whose colors are part of its content and are applied
+// whatever scr_coloredText says (Draw_SForceColoredAlphaString).
+static qbool draw_force_colored_text;
+
+static qbool Draw_ColoredTextEnabled(void)
+{
+	return scr_coloredText.integer || draw_force_colored_text;
+}
 cvar_t gl_charsets_min = { "gl_charsets_min", "1" };
+cvar_t vid_postprocess_text = { "vid_postprocess_text", "1" };
+
+extern cvar_t scr_conalpha;
 
 static byte *draw_chars; // 8*8 graphic characters
 
@@ -46,8 +60,28 @@ int char_mapping[256]; // need to expand in future...
 
 static byte cache_currentColor[4];
 static qbool nextCharacterIsCrosshair = false;
+static qbool draw_console_text = false;
+static qbool draw_console_aligned_hud = false;
 
 static const byte color_white[4] = { 255, 255, 255, 255 };
+
+static qbool Draw_TextUnderConsole(float y)
+{
+	if (vid_postprocess_text.integer) {
+		return false;
+	}
+	if (draw_console_text) {
+		return false;
+	}
+	if (draw_console_aligned_hud) {
+		return false;
+	}
+	if (scr_con_current <= 0 || key_dest != key_console) {
+		return false;
+	}
+
+	return (y < scr_con_current);
+}
 
 /*
 * Load_LMP_Charset
@@ -68,7 +102,7 @@ static qbool Load_LMP_Charset(char *name, int flags, charset_t* charset)
 		filesize = 128 * 128;
 	}
 	else {
-		data = FS_LoadTempFile(va("gfx/%s.lmp", name), &filesize);
+		data = FS_LoadGameTempFile(va("gfx/%s.lmp", name), &filesize);
 	}
 
 	if (!data)
@@ -319,7 +353,7 @@ static float Draw_StringBase(float x, float y, const char *text, clrinfo_t *colo
 	// Make sure we set the color from scratch so that the 
 	// overall opacity is applied properly.
 	rgba[0] = rgba[1] = rgba[2] = rgba[3] = 255;
-	if (scr_coloredText.integer && color_count > 0) {
+	if (Draw_ColoredTextEnabled() && color_count > 0) {
 		COLOR_TO_RGBA(color[0].c, rgba);
 	}
 
@@ -335,7 +369,7 @@ static float Draw_StringBase(float x, float y, const char *text, clrinfo_t *colo
 					b = HexToInt(text[i + 4]);
 
 					if (r >= 0 && g >= 0 && b >= 0) {
-						if (scr_coloredText.value) {
+						if (Draw_ColoredTextEnabled()) {
 							rgba[0] = (r * 16);
 							rgba[1] = (g * 16);
 							rgba[2] = (b * 16);
@@ -365,11 +399,12 @@ static float Draw_StringBase(float x, float y, const char *text, clrinfo_t *colo
 				}
 			}
 		}
-		else if (scr_coloredText.value && (color_index < color_count) && (i == color[color_index].i)) {
+		else if (Draw_ColoredTextEnabled() && (color_index < color_count) && (i == color[color_index].i)) {
 			// Change color if the color array tells us this index should have a new color.
 
-			// Set the new color if it's not the same as the last.
-			if (color[color_index].c != last_color) {
+			// Set the new color if it's not the same as the last. The first one is
+			// always set, so that the opacity is applied to white text too.
+			if (color_index == 0 || color[color_index].c != last_color) {
 				last_color = color[color_index].c;
 				COLOR_TO_RGBA(color[color_index].c, rgba);
 				rgba[3] = 255 * alpha;
@@ -408,6 +443,20 @@ void Draw_BigString(float x, float y, const char *text, clrinfo_t *color, int co
 float Draw_SColoredAlphaString(float x, float y, const char *text, clrinfo_t *color, int color_count, int red, float scale, float alpha, qbool proportional)
 {
 	return Draw_StringBase(x, y, text, color, color_count, red, scale, alpha, false, 0, proportional, 0);
+}
+
+// Like Draw_SColoredAlphaString with a color array, but the colors are applied even
+// when the user has turned scr_coloredText off. For text whose colors come from
+// the content being drawn rather than from the client's own decoration.
+float Draw_SForceColoredAlphaString(float x, float y, const char *text, clrinfo_t *color, int color_count, float scale, float alpha, qbool proportional)
+{
+	float width;
+
+	draw_force_colored_text = true;
+	width = Draw_StringBase(x, y, text, color, color_count, 0, scale, alpha, false, 0, proportional, 0);
+	draw_force_colored_text = false;
+
+	return width;
 }
 
 void Draw_SColoredStringAligned(int x, int y, const char *text, clrinfo_t* color, int color_count, float scale, float alpha, qbool proportional, text_alignment_t align, float max_x)
@@ -689,6 +738,7 @@ void Draw_Charset_Init(void)
 		Cvar_Register(&gl_alphafont);
 		Cvar_Register(&gl_charsets_min);
 		Cvar_Register(&scr_coloredText);
+		Cvar_Register(&vid_postprocess_text);
 		Cvar_ResetCurrentGroup();
 	}
 
@@ -731,9 +781,19 @@ void Draw_SetCrosshairTextMode(qbool enabled)
 	nextCharacterIsCrosshair = enabled;
 }
 
+void Draw_SetConsoleTextMode(qbool enabled)
+{
+	draw_console_text = enabled;
+}
+
+void Draw_SetConsoleAlignedHud(qbool enabled)
+{
+	draw_console_aligned_hud = enabled;
+}
+
 static void Draw_TextCacheInit(float x, float y, float scale)
 {
-	memcpy(cache_currentColor, color_white, sizeof(cache_currentColor));
+	Draw_TextCacheSetColor(color_white);
 }
 
 static void Draw_TextCacheSetColor(const byte* color)
@@ -746,6 +806,7 @@ static float Draw_TextCacheAddCharacter(float x, float y, wchar ch, float scale,
 	int new_charset = (ch >> 8) & 0xFF;
 	charset_t* texture = &char_textures[0];
 	mpic_t* pic;
+	byte color[4];
 
 #ifdef EZ_FREETYPE_SUPPORT
 	if (proportional) {
@@ -778,6 +839,12 @@ static float Draw_TextCacheAddCharacter(float x, float y, wchar ch, float scale,
 		texture = &char_textures[0];
 		pic = &texture->glyphs['*'];
 	}
+	memcpy(color, cache_currentColor, sizeof(color));
+	if (Draw_TextUnderConsole(y)) {
+		float conalpha = SCR_NEED_CONSOLE_BACKGROUND ? 1.0f : bound(0.0f, scr_conalpha.value, 1.0f);
+		float alpha = (color[3] / 255.0f) * (1.0f - conalpha);
+		color[3] = bound(0, Q_rint(alpha * 255.0f), 255);
+	}
 	R_TraceAPI("R_DrawChar(%d %c = %d[%d], pic[%d/%s] %0.3f %0.3f, %0.3f", ch, (ch < 256 ? ch : '?'), new_charset, ch & 0xFF, pic->texnum.index, R_TextureIdentifier(pic->texnum), texture->custom_scale_x, texture->custom_scale_y, scale);
 	R_TraceAPI(
 		"-> %f,%f %f,%f [%d,%d %d,%d]",
@@ -787,7 +854,7 @@ static float Draw_TextCacheAddCharacter(float x, float y, wchar ch, float scale,
 		(int)((pic->sh - pic->sl) * R_TextureWidth(pic->texnum)),
 		(int)((pic->th - pic->tl) * R_TextureHeight(pic->texnum))
 	);
-	R_DrawImage(x, y, texture->custom_scale_x * scale * 8, texture->custom_scale_y * scale * 8, pic->sl, pic->tl, pic->sh - pic->sl, pic->th - pic->tl, cache_currentColor, false, pic->texnum, true, nextCharacterIsCrosshair);
+	R_DrawImage(x, y, texture->custom_scale_x * scale * 8, texture->custom_scale_y * scale * 8, pic->sl, pic->tl, pic->sh - pic->sl, pic->th - pic->tl, color, false, pic->texnum, true, nextCharacterIsCrosshair);
 	return FontCharacterWidthWide(ch, scale, proportional);
 }
 
@@ -834,9 +901,7 @@ void R_Draw_ResetCharGLState(void)
 
 void R_Draw_SetColor(byte* rgba)
 {
-	extern cvar_t scr_coloredText;
-
-	if (scr_coloredText.integer) {
+	if (Draw_ColoredTextEnabled()) {
 		Draw_TextCacheSetColor(rgba);
 	}
 }

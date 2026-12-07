@@ -3,6 +3,58 @@
 Release versions follow `MAJOR.MINOR.PATCH` and live in the `VERSION` file.
 Only Android and iOS are release targets.
 
+## 0.2.0
+
+Merges [unezQuake](https://github.com/dusty-qw/unezquake) up to `f6c7498b`
+(2026-12-04, unezQuake 2.1.3-dev) into nextQuake. Thanks to Dusty and the
+unezQuake contributors. The Vulkan renderer, touch controls, Android launcher
+and data folder are unchanged.
+
+### Download
+
+- APK: `nextQuake-0.2.0-android-arm64.apk`
+- Size: 19,111,339 bytes
+- SHA-256: `C89861AC800FEB4D88394B11ECFFFA10F90364A14AE69B9B4450F3C899434FB7`
+- Android application ID: `org.nextquake.android` (versionCode 200)
+
+### Added (from unezQuake)
+
+- EZCSQC client-side prediction for weapons, projectiles, explosions, beams
+  and sounds on servers with `sv_antilag 1`, replacing nextQuake's older
+  weapon prediction port. New prediction cvars: `cl_predict_sound`,
+  `cl_predict_beam`, `cl_predict_projectiles`, `cl_predict_explosions`,
+  `cl_predict_legacy`, `cl_predict_lerp`, `cl_predict_scale`,
+  `_cl_predict_interp`.
+- Opus voice chat (receiving and sending where the device allows), alongside
+  Speex for older clients.
+- IPv6 for game, master server and QTV connections.
+- Protocol and map work: 32k entities, extended model and sound indices
+  (SOUNDDBL), large BSP visibility matrices decoded on demand.
+- Dear ImGui menu updates: selectable menu fonts (`menu_font`), logo texture,
+  server browser and QTV fixes, settings search fixes. Kept on Vulkan/SDL3
+  with nextQuake's touch handling.
+- Chat emoticons (`cl_emoticons`), extra player and team colours, wipeout
+  scoreboard and teaminfo flag status, quad powerup faces.
+- Server-side changes from mvdsv for local games and the built-in server.
+
+### Fixed (from unezQuake)
+
+- Malformed BSP maps and alias models are rejected instead of crashing.
+- Infostring, `_luma` skin, PNG, image resampling, alias `%`, config `exec`,
+  demo, download and `laststats` fixes, plus many prediction and network
+  fixes (`CL_PING` timing, stale collision prediction, lift sticking).
+
+### Not included
+
+- Sprays: the client does not advertise the sprays extension, so servers send
+  none.
+- Sessions (several game windows in one process) and Discord Rich Presence are
+  desktop-only and stay off on Android.
+- FTE particle scripts have no Vulkan path yet; Vulkan keeps the classic
+  particles.
+- unezQuake's desktop CI (Windows/Linux/macOS, SDL2/OpenGL) does not apply to
+  this tree; nextQuake keeps its Android CI.
+
 ## 0.1.2
 
 Compatibility and Vulkan correctness release based on testing by

@@ -78,7 +78,7 @@ func_t mod_ConsoleCmd, mod_UserCmd;
 func_t mod_UserInfo_Changed, mod_localinfoChanged;
 func_t mod_ChatMessage;
 
-cvar_t	sv_progsname = {"sv_progsname", "qwprogs"};
+cvar_t	sv_progsname = {"sv_progsname", "qwprogs", CVAR_NOTFROMSERVER};
 #ifdef WITH_NQPROGS
 cvar_t  sv_forcenqprogs = {"sv_forcenqprogs", "0"};
 #endif
@@ -923,11 +923,6 @@ const char *ED_ParseEdict (const char *data, edict_t *ent)
 		if (keyname[0] == '_')
 			continue;
 
-		if (!strcmp (keyname, "alpha"))
-		{
-			ent->xv.alpha = bound(0.0f, atof (com_token), 1.0f);
-			continue;
-		}
 		if (!strcmp(keyname, "colormod"))
 		{
 			float v[3];
@@ -944,7 +939,7 @@ const char *ED_ParseEdict (const char *data, edict_t *ent)
 		key = ED_FindField (keyname);
 		if (!key)
 		{
-			Con_Printf ("%s is not a field\n", keyname);
+			Con_DPrintf ("%s is not a field\n", keyname);
 			continue;
 		}
 
@@ -1139,6 +1134,7 @@ void PR1_LoadProgs (void)
 {
 	int	i;
 	char num[32];
+	char name[MAX_OSPATH] = "progs.dat";
 	int filesize;
 
 	// flush the non-C variable lookup cache
@@ -1153,24 +1149,33 @@ void PR1_LoadProgs (void)
 	pr_nqprogs = false;
 
 	// forced load of NQ progs.
-	if (!progs && Cvar_Value("sv_forcenqprogs") && (progs = (dprograms_t *)FS_LoadHunkFile ("progs.dat", &filesize)))
+	if (!progs && Cvar_Value("sv_forcenqprogs") && (progs = (dprograms_t *)FS_LoadGameHunkFile (name, &filesize)))
 		pr_nqprogs = true;
 #endif
 
 	if (!progs)
 	{
-		char name[MAX_OSPATH];
 		snprintf(name, sizeof(name), "%s.dat", sv_progsname.string);
-		progs = (dprograms_t *)FS_LoadHunkFile (name, &filesize);
+		progs = (dprograms_t *)FS_LoadGameHunkFile (name, &filesize);
 	}
 	if (!progs)
-		progs = (dprograms_t *)FS_LoadHunkFile ("qwprogs.dat", &filesize);
+	{
+		strlcpy (name, "qwprogs.dat", sizeof(name));
+		progs = (dprograms_t *)FS_LoadGameHunkFile (name, &filesize);
+	}
 	if (!progs)
-		progs = (dprograms_t *)FS_LoadHunkFile ("spprogs.dat", &filesize);
+	{
+		strlcpy (name, "spprogs.dat", sizeof(name));
+		progs = (dprograms_t *)FS_LoadGameHunkFile (name, &filesize);
+	}
 #ifdef WITH_NQPROGS
 	// low priority load of NQ progs.
-	if (!progs && (progs = (dprograms_t *)FS_LoadHunkFile ("progs.dat", &filesize)))
-		pr_nqprogs = true;
+	if (!progs)
+	{
+		strlcpy (name, "progs.dat", sizeof(name));
+		if ((progs = (dprograms_t *)FS_LoadGameHunkFile (name, &filesize)))
+			pr_nqprogs = true;
+	}
 #endif
 
 	if (!progs)
@@ -1246,13 +1251,20 @@ void PR1_LoadProgs (void)
 	for (i = 0; i < progs->numglobals; i++)
 		((int *)pr_globals)[i] = LittleLong (((int *)pr_globals)[i]);
 
+#ifdef SV_HAS_CSQC
+	// fresh progs image: registered csqc stats (pointerstat pointers into the
+	// old progs memory) are invalid now
+	SV_ClearQCStats ();
+#endif
+
 	PR_InitBuiltins();
+	Con_Printf ("Game code loaded: %s (QuakeC)\n", name);
 }
 
 void PR1_InitProg(void)
 {
-	sv.game_edicts = (entvars_t*) Hunk_AllocName (MAX_EDICTS * pr_edict_size, "edicts");
-	sv.max_edicts = MAX_EDICTS;
+	sv.max_edicts = SV_MapEdictCapacity(false);
+	sv.game_edicts = (entvars_t*) Hunk_AllocName (sv.max_edicts * pr_edict_size, "edicts");
 }
 
 /*
@@ -1277,7 +1289,7 @@ void PR1_Init (void)
 
 edict_t *EDICT_NUM(int n)
 {
-	if (n < 0 || n >= sv.max_edicts)
+	if (!sv.edicts || n < 0 || n >= sv.max_edicts)
 		SV_Error ("EDICT_NUM: bad number %i", n);
 	return &sv.edicts[n];
 }

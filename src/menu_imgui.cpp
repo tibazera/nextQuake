@@ -37,12 +37,14 @@ extern "C" void IN_TouchHapticPulse(void);
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "imgui.h"
 #include "imgui_internal.h" // keyboard navigation needs the focused window
 #include "fonts/oxanium.h"
+#include "fonts/menu_fonts.h"
 #include "vk_imgui_bridge.h"
 
 #include "menu_ui_bridge.h"
@@ -54,10 +56,19 @@ namespace {
 //=============================================================================
 
 struct Backend {
+	bool forwarded_input = false;
+	SDL_Window *window = nullptr;
+	Uint64 input_time = 0;
+	std::string clipboard;
+	SDL_Rect ime_rect = { 0, 0, 1, 1 };
 	bool initialised = false;
 	bool was_open = false;
 	ImFont *font = nullptr;
 	ImFont *font_bold = nullptr;
+	// every selectable menu font, loaded once; font/font_bold point at the menu_font one
+	ImFont *fonts[16] = {};
+	ImFont *fonts_bold[16] = {};
+	int font_count = 0;
 	float scale = 1.0f;
 };
 
@@ -65,6 +76,8 @@ Backend backend;
 
 int current_page = MUI_PAGE_HOME;
 mui_client_state_t client;
+std::string copied_server_address;
+double server_address_copied_until = 0;
 
 // server browser cache
 struct BrowserCache {
@@ -589,7 +602,7 @@ bool NavItem(const char *label, bool active, bool danger, float height)
 		// clearly visible over any background: fill, outline and a short accent line
 		ImVec2 a(pos.x, pos.y + S(12)), b(pos.x + size.x, pos.y + size.y - S(12));
 		dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 40), S(6));
-		dl->AddRect(a, b, IM_COL32(255, 255, 255, 90), S(6), 0, S(1.5f));
+		dl->AddRect(a, b, IM_COL32(255, 255, 255, 90), S(6), S(1.5f));
 		float w = ts.x * 0.6f;
 		float x = pos.x + (size.x - w) * 0.5f;
 		dl->AddRectFilled(ImVec2(x, pos.y + size.y - S(5)), ImVec2(x + w, pos.y + size.y - S(2)), Col(COLOR_ACCENT, 0.6f), S(2));
@@ -612,6 +625,18 @@ bool NavItem(const char *label, bool active, bool danger, float height)
 
 void DrawLogo(ImDrawList *dl, ImVec2 pos, float height)
 {
+	int tex_w = 0, tex_h = 0;
+	unsigned long long texture = MUI_LogoTexture(&tex_w, &tex_h);
+
+	// textures/menu/logo if there is one, fitted into the clickable logo area
+	if (texture && tex_w > 0 && tex_h > 0) {
+		float aspect = (float)tex_w / tex_h;
+		float h = std::min(height * 0.74f, S(190) / aspect);
+		float y = pos.y + (height - h) * 0.5f;
+		dl->AddImage(ImTextureRef((ImTextureID)texture), ImVec2(pos.x, y), ImVec2(pos.x + h * aspect, y + h));
+		return;
+	}
+
 	// wordmark only
 	float font_size = S(FONT_LARGE * 1.15f);
 	float x = pos.x;
@@ -682,12 +707,43 @@ void DrawTopBar()
 			}
 		}
 		ImGui::SameLine(0, S(14));
-		char where[256];
-		snprintf(where, sizeof(where), client.map[0] ? "%s  %s" : "%s", client.server, client.map);
 		ImVec2 text_pos(ImGui::GetCursorScreenPos().x, wpos.y + (height - ImGui::GetTextLineHeight()) * 0.5f);
 		ImVec4 clip(text_pos.x, wpos.y, wpos.x + nav_x - S(16), wpos.y + height);
 		if (clip.z > clip.x) {
-			dl->AddText(backend.font, ImGui::GetFontSize(), text_pos, Col(COLOR_TEXT_DIM), where, nullptr, 0, &clip);
+			ImVec2 address_size = ImGui::CalcTextSize(client.server);
+			bool hovered = false;
+			if (client.server[0] && strcmp(client.server, "local") != 0) {
+				ImGui::SetCursorScreenPos(text_pos);
+				if (ImGui::InvisibleButton("##server_address", ImVec2(std::min(address_size.x, clip.z - clip.x), address_size.y))) {
+					ImGui::SetClipboardText(client.server);
+					copied_server_address = client.server;
+					server_address_copied_until = ImGui::GetTime() + 3.0;
+				}
+				hovered = ImGui::IsItemHovered();
+				if (hovered) {
+					bool copied = copied_server_address == client.server && ImGui::GetTime() < server_address_copied_until;
+					ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+					FontSize fs(FONT_SMALL);
+					ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(5), S(5)));
+					ImGui::PushStyleColor(ImGuiCol_Text, copied ? COLOR_GOOD : COLOR_TEXT);
+					if (ImGui::BeginTooltip()) {
+						const char *text = copied ? "Copied!" : "Copy address";
+						ImVec2 pos = ImGui::GetCursorScreenPos();
+						// Reserve the normal text bounds, then draw two pixels higher.
+						ImGui::Dummy(ImGui::CalcTextSize(text));
+						pos.y -= 2.0f;
+						ImGui::GetWindowDrawList()->AddText(pos, ImGui::GetColorU32(ImGuiCol_Text), text);
+						ImGui::EndTooltip();
+					}
+					ImGui::PopStyleColor();
+					ImGui::PopStyleVar();
+				}
+			}
+			dl->AddText(backend.font, ImGui::GetFontSize(), text_pos, Col(hovered ? COLOR_ACCENT_HOVER : COLOR_TEXT_DIM), client.server, nullptr, 0, &clip);
+			if (client.map[0]) {
+				ImVec2 map_pos(text_pos.x + address_size.x + ImGui::CalcTextSize("  ").x, text_pos.y);
+				dl->AddText(backend.font, ImGui::GetFontSize(), map_pos, Col(COLOR_TEXT_DIM), client.map, nullptr, 0, &clip);
+			}
 		}
 	}
 
@@ -749,6 +805,18 @@ float ContentRight()
 	return ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
 }
 
+bool TableRowSelectable(const char *label, bool selected, ImGuiSelectableFlags flags = 0)
+{
+	// Selectable expands by half ItemSpacing. Match that expansion to the cell
+	// padding so its hit box and highlight cover the entire row.
+	const ImGuiStyle &style = ImGui::GetStyle();
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, style.CellPadding.y * 2));
+	bool pressed = ImGui::Selectable(label, selected, flags | ImGuiSelectableFlags_SpanAllColumns,
+		ImVec2(0, ImGui::GetFrameHeight()));
+	ImGui::PopStyleVar();
+	return pressed;
+}
+
 void BrowserHeader(const char *title, const char *subtitle)
 {
 	float start_y = ImGui::GetCursorPosY();
@@ -772,6 +840,101 @@ void BrowserHeader(const char *title, const char *subtitle)
 // quick play
 //=============================================================================
 
+// colour chip (shirt over pants) like in the player table
+void DrawPlayerChip(ImDrawList *dl, const mui_player_t &p, ImVec2 pos, float w, float h)
+{
+	unsigned int top = MUI_PaletteColor(p.top_color), bottom = MUI_PaletteColor(p.bottom_color);
+	dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h * 0.5f), IM_COL32((top >> 16) & 255, (top >> 8) & 255, top & 255, 255), S(2), ImDrawFlags_RoundCornersTop);
+	dl->AddRectFilled(ImVec2(pos.x, pos.y + h * 0.5f), ImVec2(pos.x + w, pos.y + h), IM_COL32((bottom >> 16) & 255, (bottom >> 8) & 255, bottom & 255, 255), S(2), ImDrawFlags_RoundCornersBottom);
+}
+
+// Names of the players in game, on a dark panel over the middle of the preview. Two teams get a
+// column each, otherwise the names flow into a second column when one isn't enough. Whatever
+// doesn't fit ends in a "+N more" line.
+void DrawCardPlayers(ImDrawList *dl, const std::vector<const mui_player_t *> &players, ImVec2 min, ImVec2 max)
+{
+	float fs = S(FONT_SMALL);
+	float line_h = fs * 1.25f;
+	ImVec2 pad(S(8), S(5));
+	int rows = (int)((max.y - min.y - pad.y * 2) / line_h);
+
+	if (players.empty() || rows < 1) {
+		return;
+	}
+
+	// split by team when there are exactly two
+	std::vector<std::vector<const mui_player_t *>> columns;
+	for (const mui_player_t *p : players) {
+		if (!p->team[0]) {
+			columns.clear();
+			break;
+		}
+		size_t i;
+		for (i = 0; i < columns.size() && strcmp(columns[i][0]->team, p->team); i++)
+			;
+		if (i == columns.size()) {
+			columns.emplace_back();
+		}
+		columns[i].push_back(p);
+	}
+	if (columns.size() != 2) {
+		columns.clear();
+		int ncols = (int)players.size() > rows ? 2 : 1;
+		int per_col = ncols == 1 ? rows : std::max(rows, (int)(players.size() + 1) / 2);
+		for (size_t i = 0; i < players.size(); i++) {
+			if (i % per_col == 0) {
+				columns.emplace_back();
+			}
+			columns.back().push_back(players[i]);
+		}
+		// a third column means it overflowed, fold the rest into "+N more" below
+		while (columns.size() > 2) {
+			columns[1].insert(columns[1].end(), columns.back().begin(), columns.back().end());
+			columns.pop_back();
+		}
+	}
+
+	int used_rows = 0;
+	for (const auto &col : columns) {
+		used_rows = std::max(used_rows, std::min((int)col.size(), rows));
+	}
+
+	float chip_w = S(8), gap = S(6), col_gap = S(14);
+	float max_col_w = (max.x - min.x - pad.x * 2 - col_gap * (columns.size() - 1)) / columns.size();
+	float col_w = 0;
+	for (const auto &col : columns) {
+		for (const mui_player_t *p : col) {
+			col_w = std::max(col_w, chip_w + gap + backend.font->CalcTextSizeA(fs, FLT_MAX, 0, p->name).x);
+		}
+	}
+	col_w = std::min(col_w, max_col_w);
+
+	float panel_w = col_w * columns.size() + col_gap * (columns.size() - 1) + pad.x * 2;
+	float panel_h = used_rows * line_h + pad.y * 2;
+	ImVec2 panel_min(min.x + (max.x - min.x - panel_w) * 0.5f, min.y + (max.y - min.y - panel_h) * 0.5f);
+	dl->AddRectFilled(panel_min, ImVec2(panel_min.x + panel_w, panel_min.y + panel_h), IM_COL32(0, 0, 0, 165), S(6));
+
+	for (size_t c = 0; c < columns.size(); c++) {
+		const auto &col = columns[c];
+		float x = panel_min.x + pad.x + c * (col_w + col_gap);
+		float y = panel_min.y + pad.y;
+		int shown = (int)col.size() > rows ? rows - 1 : (int)col.size();
+
+		for (int i = 0; i < shown; i++) {
+			const mui_player_t *p = col[i];
+			DrawPlayerChip(dl, *p, ImVec2(x, y + line_h * 0.15f), chip_w, line_h * 0.7f);
+			ImVec4 clip(x, y, x + col_w, y + line_h);
+			dl->AddText(backend.font, fs, ImVec2(x + chip_w + gap, y + (line_h - fs) * 0.5f), Col(COLOR_TEXT), p->name, nullptr, 0, &clip);
+			y += line_h;
+		}
+		if (shown < (int)col.size()) {
+			char more[32];
+			snprintf(more, sizeof(more), "+%d more", (int)col.size() - shown);
+			dl->AddText(backend.font, fs, ImVec2(x + chip_w + gap, y + (line_h - fs) * 0.5f), Col(COLOR_TEXT_DIM), more);
+		}
+	}
+}
+
 void QuickPlayCard(const mui_server_t &s, float width, float height)
 {
 	ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -789,8 +952,20 @@ void QuickPlayCard(const mui_server_t &s, float width, float height)
 	// buttons must stay up until the click completes
 	bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseHoveringRect(pos, max);
 
+	// players in game, best first
+	std::vector<const mui_player_t *> players;
+	for (int i = 0; i < s.player_count; i++) {
+		if (!s.player[i].spectator) {
+			players.push_back(&s.player[i]);
+		}
+	}
+	std::stable_sort(players.begin(), players.end(), [](const mui_player_t *a, const mui_player_t *b) {
+		return a->frags > b->frags;
+	});
+
 	dl->AddRectFilled(pos, max, hovered ? IM_COL32(255, 255, 255, 20) : IM_COL32(255, 255, 255, 10), rounding);
-	DrawMapPreview(dl, s.map, pos, ImVec2(max.x, pos.y + preview_h), rounding, ImDrawFlags_RoundCornersTop, true);
+	// the placeholder's big map name would sit under the player names, the card shows the map name anyway
+	DrawMapPreview(dl, s.map, pos, ImVec2(max.x, pos.y + preview_h), rounding, ImDrawFlags_RoundCornersTop, players.empty());
 	dl->AddRectFilledMultiColor(ImVec2(pos.x, pos.y + preview_h * 0.55f), ImVec2(max.x, pos.y + preview_h),
 		IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 190), IM_COL32(0, 0, 0, 190));
 	const bool chosen = quickplay_selected == s.address;
@@ -813,10 +988,12 @@ void QuickPlayCard(const mui_server_t &s, float width, float height)
 		DrawBadge(dl, ImVec2(max.x - pw - S(10), pos.y + S(10)), ping, IM_COL32(0, 0, 0, 170), Col(PingColor(s.ping)));
 	}
 
-	// map name over the bottom of the preview
+	// map name over the bottom of the preview, player names between it and the badges
 	{
 		std::string map = ToUpper(s.map);
 		float fs = S(FONT_LARGE * 1.1f);
+		float badges_bottom = pos.y + S(10) + S(FONT_SMALL) + S(3) * 2;
+		DrawCardPlayers(dl, players, ImVec2(pos.x + S(10), badges_bottom + S(6)), ImVec2(max.x - S(10), pos.y + preview_h - fs - S(16)));
 		dl->AddText(backend.font, fs, ImVec2(pos.x + S(12), pos.y + preview_h - fs - S(10)), IM_COL32_WHITE, map.c_str());
 	}
 
@@ -876,79 +1053,197 @@ void QuickPlayCard(const mui_server_t &s, float width, float height)
 
 void DrawQuickPlay()
 {
-	if (!BeginPage("##quickplay")) {
+	if (!BeginPage("##quickplay"))
+	{
 		EndPage();
 		return;
 	}
 
-	std::vector<const mui_server_t *> list;
+	static char selected_mode[24] = "";
+
+	std::vector<const mui_server_t*> list;
+	std::set<std::string> modes;
+
 	int players_online = 0;
-	for (const mui_server_t &s : browser.servers) {
-		if (!s.proxy && s.ping >= 0) {
-			players_online += s.players;
+
+	// build list from available modes
+	for (const mui_server_t& s : browser.servers)
+	{
+		if (s.proxy || s.ping < 0)
+		{
+			continue;
 		}
-		if (!s.proxy && s.ping >= 0 && s.players > 0) {
-			list.push_back(&s);
+
+		if (s.players > 0)
+		{
+			if (s.mode[0] != '\0')
+			{
+				modes.insert(ToUpper(s.mode));
+			}
+
+			if (selected_mode[0] == '\0' ||
+				std::string(ToUpper(s.mode)) == selected_mode)
+			{
+				list.push_back(&s);
+				players_online += s.players;
+			}
 		}
 	}
-	std::stable_sort(list.begin(), list.end(), [](const mui_server_t *a, const mui_server_t *b) {
-		return a->ping < b->ping;
-	});
+
+	std::stable_sort(list.begin(), list.end(),[](const mui_server_t* a, const mui_server_t* b) { return a->ping < b->ping; });
 
 	char subtitle[128];
 	snprintf(subtitle, sizeof(subtitle), "%d servers with players  -  %d players online  -  closest first", (int)list.size(), players_online);
+
 	BrowserHeader("Quick Play", subtitle);
 
-	// best match: closest server with room
-	const mui_server_t *best = nullptr;
-	for (const mui_server_t *s : list) {
-		if (!ServerIsFull(*s)) {
-			best = s;
-			break;
+	const mui_server_t* best = nullptr;
+
+	if (!list.empty())
+	{
+		best = list.front();
+
+		for (const mui_server_t* s : list)
+		{
+			if (!ServerIsFull(*s))
+			{
+				best = s;
+				break;
+			}
 		}
-	}
-	if (best) {
-		char label[160];
-		snprintf(label, sizeof(label), "Play now: %s  (%s, %d ms)", best->map, best->mode, best->ping);
-		if (AccentButton(label, ImVec2(0, S(36)))) {
-			MUI_Browser_Join(best->address);
-		}
-		ImGui::Spacing();
 	}
 
+	if (best)
+	{
+		char label[160];
+
+		snprintf(label, sizeof(label), "Play now: %s  (%s, %d ms)", best->map, best->mode, best->ping);
+
+		if (AccentButton(label, ImVec2(0, S(36))))
+		{
+			MUI_Browser_Join(best->address);
+		}
+	}
+
+	if (!modes.empty())
+	{
+		if (best)
+		{
+			ImGui::SameLine(0, S(6));
+		}
+
+		ImDrawList* dl = ImGui::GetWindowDrawList();
+
+		std::vector<std::string> badge_modes;
+		badge_modes.push_back("ALL");
+
+		for (const std::string& mode : modes)
+		{
+			badge_modes.push_back(mode);
+		}
+
+		for (size_t i = 0; i < badge_modes.size(); ++i)
+		{
+			if (i > 0)
+			{
+				ImGui::SameLine(0, S(6));
+			}
+
+			const std::string& mode = badge_modes[i];
+			const bool is_all = (mode == "ALL");
+			const bool selected = is_all ? selected_mode[0] == '\0' : std::string(selected_mode) == mode;
+
+			ImVec2 badge_size;
+
+			{
+				FontSize fs(FONT_SMALL);
+				badge_size = ImGui::CalcTextSize(mode.c_str());
+			}
+
+			badge_size.x += S(14);
+			badge_size.y += S(6);
+			ImVec2 pos = ImGui::GetCursorScreenPos();
+			
+			ImGui::PushID(mode.c_str());
+			
+			bool clicked = ImGui::InvisibleButton("##mode", ImVec2(badge_size.x, S(36)));
+			bool hovered = ImGui::IsItemHovered();
+			pos.y += (S(36) - badge_size.y) * 0.5f;
+			
+			ImU32 bg = selected ? Col(COLOR_ACCENT) : Col(COLOR_ACCENT, hovered ? 0.9f : 0.55f);
+			
+			DrawBadge(dl, pos, mode.c_str(), bg, IM_COL32(20, 12, 6, 255));
+
+			if (clicked)
+			{
+				if (is_all || selected)
+				{
+					selected_mode[0] = '\0';
+				} else {
+					snprintf(selected_mode, sizeof(selected_mode), "%s", mode.c_str());
+				}
+			}
+
+			ImGui::PopID();
+		}
+	}
+
+	ImGui::Spacing();
+
 	ImGui::BeginChild("##cards", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
-	if (list.empty()) {
+
+	if (list.empty())
+	{
 		ImGui::Dummy(ImVec2(0, S(40)));
 		FontSize fs(FONT_LARGE);
-		if (browser.status.refreshing || !browser.have_snapshot) {
+
+		if (browser.status.refreshing || !browser.have_snapshot)
+		{
 			TextDim("Looking for servers...");
 		}
-		else {
-			TextDim("No servers with players right now. Try refreshing, or browse all servers.");
-			if (ImGui::Button("Browse servers")) {
+		else
+		{
+			if (selected_mode[0] == '\0')
+			{
+				TextDim("No servers with players right now. Try refreshing, or browse all servers.");
+			}
+			else
+			{
+				TextDim("No servers with players for this mode. Select ALL to see other servers.");
+			}
+
+			if (ImGui::Button("Browse servers"))
+			{
 				SetPage(MUI_PAGE_SERVERS);
 			}
 		}
 	}
-	else {
+	else
+	{
 		float spacing = S(16);
 		float avail = ImGui::GetContentRegionAvail().x;
 		int columns = std::max(1, (int)((avail + spacing) / (S(300) + spacing)));
 		float card_w = (avail - spacing * (columns - 1)) / columns;
 		float card_h = card_w * 9.0f / 16.0f + S(78);
 
-		for (size_t i = 0; i < list.size(); i++) {
-			if (i % columns != 0) {
+		for (size_t i = 0; i < list.size(); ++i)
+		{
+			if (i % columns != 0)
+			{
 				ImGui::SameLine(0, spacing);
 			}
+
 			QuickPlayCard(*list[i], card_w, card_h);
-			if (i % columns == (size_t)columns - 1) {
-				ImGui::Dummy(ImVec2(0, spacing - ImGui::GetStyle().ItemSpacing.y));
+
+			if (i % columns == (size_t)columns - 1)
+			{
+				ImGui::Dummy(
+					ImVec2(0, spacing - ImGui::GetStyle().ItemSpacing.y));
 			}
 		}
 	}
-	ImGui::EndChild();
 
+	ImGui::EndChild();
 	EndPage();
 }
 
@@ -1090,7 +1385,7 @@ void DrawServers()
 
 	ImGui::BeginChild("##serverlist", ImVec2(details_w > 0 ? avail_w - details_w - S(16) : 0, table_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
 	ImGuiTableFlags flags = ImGuiTableFlags_Sortable | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable
-		| ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Hideable;
+		| ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Hideable | ImGuiTableFlags_PadOuterX;
 	if (ImGui::BeginTable("##servertable", 6, flags)) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_DefaultSort, S(56), COL_PING);
@@ -1147,8 +1442,7 @@ void DrawServers()
 				ImGui::PushID(s.address);
 
 				ImGui::TableSetColumnIndex(COL_PING);
-				ImGui::AlignTextToFramePadding();
-				if (ImGui::Selectable("##row", is_selected, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick, ImVec2(0, S(26)))) {
+				if (TableRowSelectable("##row", is_selected, ImGuiSelectableFlags_AllowDoubleClick)) {
 					selected_server = s.address;
 					if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
 						MUI_Browser_Join(s.address);
@@ -1164,6 +1458,7 @@ void DrawServers()
 					ImGui::EndPopup();
 				}
 				ImGui::SameLine(0, 0);
+				ImGui::AlignTextToFramePadding();
 				if (s.ping < 0) {
 					TextDim("--");
 				}
@@ -1316,7 +1611,8 @@ void DrawDemos()
 		ImGui::InputTextWithHint("##demosearch", "Filter demos...", demo_search, sizeof(demo_search));
 		ImGui::Spacing();
 
-		ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp;
+		ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp
+			| ImGuiTableFlags_PadOuterX;
 		if (ImGui::BeginTable("##demotable", 3, flags)) {
 			ImGui::TableSetupScrollFreeze(0, 1);
 			ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 4.0f);
@@ -1335,11 +1631,10 @@ void DrawDemos()
 				ImGui::PushID(f.name);
 				char label[256];
 				snprintf(label, sizeof(label), f.is_dir ? "%s/" : "%s", f.name);
-				ImGui::AlignTextToFramePadding();
 				if (f.is_dir) {
 					ImGui::PushStyleColor(ImGuiCol_Text, COLOR_ACCENT_HOVER);
 				}
-				if (ImGui::Selectable(label, false, ImGuiSelectableFlags_SpanAllColumns, ImVec2(0, S(24)))) {
+				if (TableRowSelectable(label, false)) {
 					if (f.is_dir) {
 						enter_dir = f.name;
 					}
@@ -1755,7 +2050,7 @@ int DrawSettingsList(int page, const char *filter, bool show_page_name)
 		}
 
 		if (!table_open) {
-			table_open = ImGui::BeginTable("##settings", 3, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg);
+			table_open = ImGui::BeginTable("##settings", 3, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_PadOuterX);
 			if (!table_open) {
 				continue;
 			}
@@ -1825,10 +2120,18 @@ void DrawSettings()
 		FontSize fs(FONT_LARGE);
 		for (int i = 0; i < pages; i++) {
 			bool selected = i == settings_page && !settings_search[0];
-			if (ImGui::Selectable(MUI_Settings_PageName(i), selected, 0, ImVec2(0, S(36)))) {
+			const char *label = MUI_Settings_PageName(i);
+			ImVec2 text_pos = ImGui::GetCursorScreenPos();
+			ImGui::PushID(i);
+			if (ImGui::Selectable("##category", selected, 0, ImVec2(0, S(36)))) {
 				settings_page = i;
 				settings_search[0] = '\0';
 			}
+			// Inset the label while keeping the whole category row clickable.
+			text_pos.x += ImGui::GetStyle().FramePadding.x;
+			text_pos.y += (S(36) - ImGui::GetTextLineHeight()) * 0.5f;
+			ImGui::GetWindowDrawList()->AddText(text_pos, ImGui::GetColorU32(ImGuiCol_Text), label);
+			ImGui::PopID();
 		}
 	}
 
@@ -1928,10 +2231,124 @@ void DrawQuit()
 // home
 //=============================================================================
 
+// ponytail: hand-written from CHANGELOG.md/git log, update on release (CHANGELOG.md is not shipped with the client)
+enum NewsTag { NEWS_NEW, NEWS_CHANGED, NEWS_FIX };
+
+struct NewsItem {
+	NewsTag tag;
+	const char *text;
+};
+
+// the first NEWS_HIGHLIGHTS items are shown while the card is not expanded
+const NewsItem NEWS_ITEMS[] = {
+	{ NEWS_NEW,     "Sessions: stay connected to up to nine servers in one window (session 2, session 1, session_list)" },
+	{ NEWS_NEW,     "Redesigned menu with Quick Play, server browser, demos and searchable settings (credit Bance)" },
+	{ NEWS_NEW,     "cl_ping replaces cl_delay_packet and delays both incoming and outgoing packets" },
+	{ NEWS_NEW,     "Chat emoticons (cl_emoticons) and extra player and team colors" },
+	{ NEWS_NEW,     "Player names on Quick Play cards" },
+	{ NEWS_NEW,     "menu_classic 1 brings back the classic menu" },
+	{ NEWS_CHANGED, "Session hotkeys reworked, Ctrl+number shortcuts removed" },
+	{ NEWS_CHANGED, "Cursor position is shared across sessions" },
+	{ NEWS_FIX,     "Windows sessions no longer couple rendering to input, fullscreen Alt+Tab minimizes safely" },
+	{ NEWS_FIX,     "HUD status-bar redraw, auto-HUD backups and finale visibility" },
+	{ NEWS_FIX,     "Stale menu state no longer hides the HUD" },
+	{ NEWS_FIX,     "AppImage session startup with bundled glibc" },
+	{ NEWS_FIX,     "Shift+Esc opens the console when tilde does not work" },
+	{ NEWS_FIX,     "1024-byte serverinfo support" },
+	{ NEWS_FIX,     "LG animation at high pings" },
+	{ NEWS_FIX,     "Various sound prediction issues" },
+};
+const int NEWS_HIGHLIGHTS = 4;
+
+bool news_expanded = false;
+
+void NewsBadge(NewsTag tag)
+{
+	static const ImVec4 colors[] = {
+		COLOR_GOOD,                           // NEW
+		COLOR_ACCENT,                         // CHANGED
+		ImVec4(0.38f, 0.62f, 0.96f, 1.00f),   // FIX
+	};
+	static const char *labels[] = { "NEW", "CHANGED", "FIX" };
+	const ImVec4 &c = colors[tag];
+
+	FontSize fs(12.0f);
+	Badge(labels[tag], ImVec4(c.x, c.y, c.z, 0.18f), c);
+}
+
+void DrawNewsCard()
+{
+	ImGuiIO &io = ImGui::GetIO();
+	float width = S(news_expanded ? 460 : 320), pad = S(18);
+	float top = TopBarHeight() + S(22);
+	int count = news_expanded ? IM_ARRAYSIZE(NEWS_ITEMS) : NEWS_HIGHLIGHTS;
+
+	if (!MUI_ShowNews()) {
+		return;
+	}
+
+	ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - width - S(28), top));
+	ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, io.DisplaySize.y - top - S(120)));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, S(18)));
+	if (ImGui::Begin("##news", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+		ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) {
+		float button = ImGui::GetFrameHeight();
+
+		{
+			FontSize fs(FONT_LARGE, backend.font_bold);
+			ImGui::TextUnformatted("What's new");
+		}
+		{
+			// bold product name and dim version on one baseline
+			float size = S(FONT_SMALL);
+			ImVec2 pos = ImGui::GetCursorScreenPos();
+			ImVec2 name = backend.font_bold->CalcTextSizeA(size, FLT_MAX, 0, "nextQuake ");
+			ImDrawList *dl = ImGui::GetWindowDrawList();
+			dl->AddText(backend.font_bold, size, pos, Col(COLOR_TEXT), "nextQuake ");
+			dl->AddText(backend.font, size, ImVec2(pos.x + name.x, pos.y), Col(COLOR_TEXT_DIM), MUI_Version());
+			ImGui::Dummy(ImVec2(name.x, name.y));
+		}
+		// close, top right of the card; sets menu_news 0
+		ImGui::SetCursorPos(ImVec2(width - pad - button, S(18)));
+		if (ImGui::Button("x", ImVec2(button, button))) {
+			MUI_SetShowNews(false);
+		}
+		ImGui::Spacing();
+
+		if (ImGui::BeginTable("##newsitems", 2, ImGuiTableFlags_None)) {
+			ImGui::TableSetupColumn("tag", ImGuiTableColumnFlags_WidthFixed, S(news_expanded ? 70 : 44));
+			ImGui::TableSetupColumn("text", ImGuiTableColumnFlags_WidthStretch);
+			for (int i = 0; i < count; i++) {
+				ImGui::TableNextRow(ImGuiTableRowFlags_None, S(24));
+				ImGui::TableSetColumnIndex(0);
+				NewsBadge(NEWS_ITEMS[i].tag);
+				ImGui::TableSetColumnIndex(1);
+				FontSize fs(FONT_SMALL);
+				ImGui::TextWrapped("%s", NEWS_ITEMS[i].text);
+			}
+			ImGui::EndTable();
+		}
+
+		ImGui::Spacing();
+		ImGui::PushStyleColor(ImGuiCol_Text, COLOR_ACCENT);
+		{
+			FontSize fs(FONT_SMALL);
+			if (ImGui::Selectable(news_expanded ? "Show less" : "Show all changes", false, 0, ImGui::CalcTextSize("Show all changes"))) {
+				news_expanded = !news_expanded;
+			}
+		}
+		ImGui::PopStyleColor();
+	}
+	ImGui::End();
+	ImGui::PopStyleVar();
+}
+
 void DrawHome()
 {
 	ImGuiIO &io = ImGui::GetIO();
 	ImDrawList *dl = ImGui::GetBackgroundDrawList();
+
+	DrawNewsCard();
 
 	if (!client.background_scene) {
 		return;
@@ -1963,6 +2380,9 @@ void SetPage(int page)
 	current_page = page;
 	MUI_Settings_CancelBinding();
 
+	if (page == MUI_PAGE_SETTINGS) {
+		MUI_Settings_OnShow();
+	}
 	if (page == MUI_PAGE_QUICKPLAY || page == MUI_PAGE_SERVERS) {
 		MUI_Browser_Refresh(-1);
 	}
@@ -2130,6 +2550,64 @@ static ImFont *AddMenuFont(const unsigned char *data, int size)
 	return font;
 }
 
+// Fonts selectable with menu_font, in cvar value order (keep in sync with menu_font_enum in menu_options.c).
+// A font without a bold weight uses its regular one for titles.
+struct MenuFontDef {
+	const unsigned char *regular;
+	int regular_size;
+	const unsigned char *bold;
+	int bold_size;
+};
+
+#define MENU_FONT(r, b) { r, (int)sizeof(r), b, (int)sizeof(b) }
+#define MENU_FONT_SINGLE(r) { r, (int)sizeof(r), nullptr, 0 }
+static const MenuFontDef menu_fonts[] = {
+	{ nullptr, 0, nullptr, 0 },  // unezQuake: ImGui's default font
+	MENU_FONT(oxanium_medium_ttf, oxanium_bold_ttf),
+	MENU_FONT(orbitron_regular_ttf, orbitron_bold_ttf),
+	MENU_FONT(rajdhani_regular_ttf, rajdhani_bold_ttf),
+	MENU_FONT(chakra_petch_regular_ttf, chakra_petch_bold_ttf),
+	MENU_FONT(exo2_regular_ttf, exo2_bold_ttf),
+	MENU_FONT(saira_regular_ttf, saira_bold_ttf),
+	MENU_FONT(titillium_regular_ttf, titillium_bold_ttf),
+	MENU_FONT_SINGLE(russo_one_regular_ttf),
+	MENU_FONT_SINGLE(share_tech_mono_regular_ttf),
+};
+#undef MENU_FONT
+#undef MENU_FONT_SINGLE
+
+static void LoadMenuFonts(void)
+{
+	ImGuiIO &io = ImGui::GetIO();
+	int i;
+
+	backend.font_count = IM_ARRAYSIZE(menu_fonts);
+	IM_STATIC_ASSERT(IM_ARRAYSIZE(menu_fonts) <= IM_ARRAYSIZE(backend.fonts));
+	for (i = 0; i < backend.font_count; i++) {
+		const MenuFontDef &def = menu_fonts[i];
+
+		if (!def.regular) {
+			backend.fonts[i] = backend.fonts_bold[i] = io.Fonts->AddFontDefaultVector();
+			continue;
+		}
+		backend.fonts[i] = AddMenuFont(def.regular, def.regular_size);
+		backend.fonts_bold[i] = def.bold ? AddMenuFont(def.bold, def.bold_size) : backend.fonts[i];
+	}
+}
+
+// pick the menu_font font, called before every ImGui frame so changes apply immediately
+static void SelectMenuFont(void)
+{
+	int index = MUI_MenuFont();
+
+	if (index < 0 || index >= backend.font_count) {
+		index = 0;
+	}
+	backend.font = backend.fonts[index];
+	backend.font_bold = backend.fonts_bold[index];
+	ImGui::GetIO().FontDefault = backend.font;
+}
+
 void MenuUI_VidInit(const void *vulkan_init)
 {
 	if (backend.initialised) {
@@ -2144,13 +2622,14 @@ void MenuUI_VidInit(const void *vulkan_init)
 	io.LogFilename = nullptr;
 	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
-	backend.font = AddMenuFont(oxanium_medium_ttf, sizeof(oxanium_medium_ttf));
-	backend.font_bold = AddMenuFont(oxanium_bold_ttf, sizeof(oxanium_bold_ttf));
+	LoadMenuFonts();
+	SelectMenuFont();
 
 	if (!MUIVK_BackendInit((const muivk_init_t *)vulkan_init)) {
 		ImGui::DestroyContext();
 		backend.font = nullptr;
 		backend.font_bold = nullptr;
+		backend.font_count = 0;
 		return;
 	}
 
@@ -2171,13 +2650,22 @@ void MenuUI_VidShutdown(void)
 	backend.initialised = false;
 	backend.font = nullptr;
 	backend.font_bold = nullptr;
+	backend.font_count = 0;
 }
 
 mui_bool MenuUI_ProcessEvent(const void *sdl_event)
 {
 	const SDL_Event *event = (const SDL_Event *)sdl_event;
 
-	if (!backend.initialised || !MUI_MenuIsOpen() || MUI_Settings_IsBinding()) {
+	if (!backend.initialised)
+		return false;
+	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
+		// focus and size changes always reach ImGui, menu open or not
+		if (event->type != SDL_EVENT_WINDOW_MOUSE_LEAVE)
+			MUIVK_ProcessEvent(event);
+		return false;
+	}
+	if (!MUI_MenuIsOpen() || MUI_Settings_IsBinding()) {
 		// the game gets everything (and so does key binding)
 		return false;
 	}
@@ -2224,6 +2712,48 @@ int MenuUI_WantsTextInput(void)
 	return backend.initialised && MUI_MenuIsOpen() && ImGui::GetIO().WantTextInput;
 }
 
+void MenuUI_ResetInput(mui_bool focused, unsigned int modifiers)
+{
+	if (!backend.initialised)
+		return;
+	ImGuiIO &io = ImGui::GetIO();
+	io.ClearEventsQueue();
+	io.ClearInputKeys();
+	io.ClearInputMouse();
+	ImGui::ClearActiveID();
+	io.AddFocusEvent(focused != 0);
+	(void)modifiers;
+	MUI_Settings_CancelBinding();
+}
+
+void MenuUI_InputPolicy(menu_ui_input_policy_t *policy)
+{
+	memset(policy, 0, sizeof(*policy));
+	policy->show_cursor = true;
+	policy->cursor_shape = SDL_SYSTEM_CURSOR_ARROW;
+	policy->ime_w = policy->ime_h = 1;
+	if (!backend.initialised || !MUI_MenuIsOpen())
+		return;
+	ImGuiIO &io = ImGui::GetIO();
+	ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
+	policy->show_cursor = !io.MouseDrawCursor && cursor != ImGuiMouseCursor_None;
+	switch (cursor) {
+	case ImGuiMouseCursor_TextInput: policy->cursor_shape = SDL_SYSTEM_CURSOR_IBEAM; break;
+	case ImGuiMouseCursor_ResizeAll: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZEALL; break;
+	case ImGuiMouseCursor_ResizeNS: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZENS; break;
+	case ImGuiMouseCursor_ResizeEW: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZEWE; break;
+	case ImGuiMouseCursor_ResizeNESW: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZENESW; break;
+	case ImGuiMouseCursor_ResizeNWSE: policy->cursor_shape = SDL_SYSTEM_CURSOR_SIZENWSE; break;
+	case ImGuiMouseCursor_Hand: policy->cursor_shape = SDL_SYSTEM_CURSOR_HAND; break;
+	case ImGuiMouseCursor_NotAllowed: policy->cursor_shape = SDL_SYSTEM_CURSOR_NO; break;
+	default: break;
+	}
+	policy->capture_mouse = ImGui::IsAnyMouseDown();
+	policy->text_input = io.WantTextInput;
+	policy->ime_x = backend.ime_rect.x; policy->ime_y = backend.ime_rect.y;
+	policy->ime_w = backend.ime_rect.w; policy->ime_h = backend.ime_rect.h;
+}
+
 void MenuUI_SetPage(int page)
 {
 	SetPage(page);
@@ -2260,6 +2790,7 @@ void MenuUI_Render(void)
 
 	MUIVK_NewFrame();
 	UpdateScale();
+	SelectMenuFont();
 	ImGui::NewFrame();
 	BuildFrame();
 	TouchFeedback();

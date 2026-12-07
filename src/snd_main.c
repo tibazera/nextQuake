@@ -22,6 +22,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include <SDL.h>
 #include "quakedef.h"
+#include "cl_session.h"
 #include "qsound.h"
 #include "snd_backend.h"
 #include "utils.h"
@@ -69,7 +70,7 @@ static vec3_t	listener_up;
 // because we don't want to free anything until we are
 // sure we won't need it.
 
-#define MAX_SFX (MAX_SOUNDS*2) // 256 * 2 = 512
+#define MAX_SFX (MAX_SOUNDS*2)
 
 static sfx_t	*known_sfx;
 static int	num_sfx;
@@ -93,6 +94,8 @@ cvar_t s_ambientlevel = {"s_ambientlevel", "0.3"};
 cvar_t s_ambientfade = {"s_ambientfade", "100"};
 cvar_t s_show = {"s_show", "0"};
 cvar_t s_swapstereo = {"s_swapstereo", "0"};
+cvar_t s_qizmo_enhanced_stereo = {"s_qizmo_enhanced_stereo", "0"};
+cvar_t s_qizmo_enhanced_stereo_offset = {"s_qizmo_enhanced_stereo_offset", "4"};
 cvar_t s_linearresample = {"s_linearresample", "0", CVAR_LATCH_SOUND };
 cvar_t s_linearresample_stream = {"s_linearresample_stream", "0"};
 #ifdef __ANDROID__
@@ -237,7 +240,7 @@ void S_MixOutput(byte *stream, int len, qbool blocking_lock)
 	}
 
 	// Mixer is run in main thread when capturing, play silence instead
-	if (Movie_IsCapturing()) {
+	if (Movie_IsCapturing() || !CL_SessionIsActive()) {
 		memset(stream, 0, len);
 		return;
 	}
@@ -277,7 +280,7 @@ static void S_FModCheckExtraSounds(void)
 	int i;
 
 	for (i = 0; i < (sizeof(soundlist)/sizeof(*soundlist)); i++) {
-		if (!(data = FS_LoadTempFile(soundlist[i], &filesize))) {
+		if (!(data = FS_LoadGameTempFile(soundlist[i], &filesize))) {
 			Com_Printf("Couldn't load file, ignoring FMod check for '%s'\n", soundlist[i]);
 			continue;
 		}
@@ -354,9 +357,7 @@ static void S_Restart_f (void)
 	S_Startup();
 
 	CL_InitTEnts();
-#ifdef MVD_PEXT1_WEAPONPREDICTION
 	CL_InitWepSounds();
-#endif
 	for (i=1; i < MAX_SOUNDS; i++) {
 
 		if (!cl.sound_name[i][0])
@@ -392,6 +393,8 @@ static void S_Register_RegularCvarsAndCommands(void)
 	Cvar_Register(&s_ambientfade);
 	Cvar_Register(&s_show);
 	Cvar_Register(&s_swapstereo);
+	Cvar_Register(&s_qizmo_enhanced_stereo);
+	Cvar_Register(&s_qizmo_enhanced_stereo_offset);
 	Cvar_Register(&s_linearresample_stream);
 	Cvar_Register(&s_desiredsamples);
 	Cvar_Register(&s_silent_racing);
@@ -483,8 +486,15 @@ static sfx_t *S_FindName (char *name)
 			return &known_sfx[i];
 	}
 
-	if (num_sfx == MAX_SFX)
-		Sys_Error ("S_FindName: out of sfx_t");
+	if (num_sfx == MAX_SFX) {
+		static qbool warned;
+
+		if (!warned) {
+			Com_Printf ("S_FindName: no room for %s, %d sounds are known\n", name, MAX_SFX);
+			warned = true;
+		}
+		return NULL;
+	}
 
 	sfx = &known_sfx[i];
 	strlcpy (sfx->name, name, sizeof (sfx->name));
@@ -558,6 +568,8 @@ static void SND_Spatialize (channel_t *ch)
 	vec_t dot, dist, lscale, rscale, scale;
 	vec3_t source_vec;
 
+	ch->stereo_offset = 0;
+
 	// anything coming from the view entity will always be full volume
 	if ((ch->entnum == cl.playernum + 1) || (ch->entnum == SELF_SOUND_ENTITY)) {
 		ch->leftvol = ch->master_vol;
@@ -571,9 +583,22 @@ static void SND_Spatialize (channel_t *ch)
 	dist = VectorNormalize(source_vec) * ch->dist_mult;
 	dot = DotProduct(listener_right, source_vec);
 
+	if (ch->flags & CHANNEL_FLAG_NOPAN) {
+		ch->leftvol = ch->rightvol = max(0, (int)(ch->master_vol * (1.0 - dist)));
+		return;
+	}
+
 	if (shw->numchannels == 1) {
 		rscale = 1.0;
 		lscale = 1.0;
+	} else if (s_qizmo_enhanced_stereo.integer && !(ch->flags & CHANNEL_FLAG_VOICE)) {
+		// Panning constants extracted from the Qizmo 2.91 binary.
+		rscale = 0.625 + (0.375 * dot);
+		lscale = 0.625 - (0.375 * dot);
+		// Timing calculation reconstructed from the Qizmo 2.91 binary.
+		// Keep its float-rounded pi/2 and truncate BEFORE multiplying by the offset.
+		ch->stereo_offset = bound(0, s_qizmo_enhanced_stereo_offset.integer, 1024)
+			* (int) (1.5707963705062866 - acos(bound(-1.0, dot, 1.0)));
 	} else {
 		rscale = 1.0 + dot;
 		lscale = 1.0 - dot;
@@ -596,6 +621,11 @@ static void SND_Spatialize (channel_t *ch)
 // =======================================================================
 
 void S_StartSound (int entnum, int entchannel, sfx_t *sfx, vec3_t origin, float fvol, float attenuation)
+{
+	S_StartSoundFlags(entnum, entchannel, sfx, origin, fvol, attenuation, 0);
+}
+
+void S_StartSoundFlags(int entnum, int entchannel, sfx_t *sfx, vec3_t origin, float fvol, float attenuation, int flags)
 {
 	channel_t *target_chan, *check;
 	sfxcache_t *sc;
@@ -620,6 +650,7 @@ void S_StartSound (int entnum, int entchannel, sfx_t *sfx, vec3_t origin, float 
 	target_chan->master_vol = (int) (fvol * 255);
 	target_chan->entnum = entnum;
 	target_chan->entchannel = entchannel;
+	target_chan->flags = flags;
 	SND_Spatialize(target_chan);
 
 	if (!target_chan->leftvol && !target_chan->rightvol) {
@@ -701,6 +732,11 @@ static void S_StopAllSounds_f(void)
 
 void S_StaticSound (sfx_t *sfx, vec3_t origin, float vol, float attenuation)
 {
+	S_StaticSoundFlags(sfx, origin, vol, attenuation, 0);
+}
+
+void S_StaticSoundFlags(sfx_t *sfx, vec3_t origin, float vol, float attenuation, int flags)
+{
 	channel_t *ss;
 	sfxcache_t *sc;
 
@@ -735,6 +771,7 @@ void S_StaticSound (sfx_t *sfx, vec3_t origin, float vol, float attenuation)
 	ss->master_vol = (int) vol;
 	ss->dist_mult = (attenuation/64) / sound_nominal_clip_dist;
 	ss->end = shw->paintedtime + (int) sc->total_length;
+	ss->flags = flags;
 
 	SND_Spatialize (ss);
 
@@ -833,7 +870,7 @@ void S_Update (vec3_t origin, vec3_t forward, vec3_t right, vec3_t up)
 
 		if (i >= MAX_DYNAMIC_CHANNELS + NUM_AMBIENTS) {
 			// see if it can just use the last one
-			if (combine && combine->sfx == ch->sfx) {
+			if (combine && combine->sfx == ch->sfx && combine->stereo_offset == ch->stereo_offset) {
 				combine->leftvol += ch->leftvol;
 				combine->rightvol += ch->rightvol;
 				ch->leftvol = ch->rightvol = 0;
@@ -842,7 +879,7 @@ void S_Update (vec3_t origin, vec3_t forward, vec3_t right, vec3_t up)
 			// search for one
 			combine = channels+MAX_DYNAMIC_CHANNELS + NUM_AMBIENTS;
 			for (j = MAX_DYNAMIC_CHANNELS + NUM_AMBIENTS; j < i; j++, combine++)
-				if (combine->sfx == ch->sfx)
+				if (combine->sfx == ch->sfx && combine->stereo_offset == ch->stereo_offset)
 					break;
 
 			if (j == total_channels) {

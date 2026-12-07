@@ -45,10 +45,12 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "gl_model.h"
 #include "rulesets.h"
 #include "teamplay.h"
+#include "nick_override.h"
 #include "pmove.h"
 #include "version.h"
 #include "qsound.h"
 #include "keys.h"
+#include "cl_session.h"
 #include "config_manager.h"
 #include "EX_qtvlist.h"
 #include "r_renderer.h"
@@ -651,6 +653,12 @@ void Host_ClearMemory (void)
 
 void Host_Frame (double time)
 {
+	if (CL_SessionIsCoordinator()) {
+		VID_CoordinatorFrame();
+		CL_SessionsFrame();
+		CL_SessionsWait();
+		return;
+	}
 	if (setjmp (host_abort))
 		return;			// something bad happened, or the server disconnected
 
@@ -727,6 +735,8 @@ static void Commands_For_Configs_Init (void)
 
 	Cmd_AddCommand ("sb_sourceunmarkall", SB_SourceUnmarkAll);
 	Cmd_AddCommand ("sb_sourcemark", SB_SourceMark);
+
+	Nick_Init();
 }
 
 // meag: try to move all renamed cvars here so they exist prior to config load, and
@@ -762,6 +772,8 @@ static void Host_RegisterLegacyCvars(void)
 	Cmd_AddLegacyCommand("gamma", v_gamma.name);
 	Cmd_AddLegacyCommand("contrast", v_contrast.name);
 	Cmd_AddLegacyCommand("gl_gammacorrection", "vid_gammacorrection");
+
+	Cmd_AddLegacyCommand("cl_idrive", "cl_socd");
 
 	// if you don't like renaming things in this way, let's have some talk with tea - johnnycz
 	Cmd_AddLegacyCommand("con_sound_mm1_file", "s_mm1_file");
@@ -814,6 +826,8 @@ void Host_Init (int argc, char **argv, int default_memsize)
 	vfsfile_t *vf;
 	cvar_t *v;
 	char cfg[MAX_PATH] = {0};
+	char startup_command[1024];
+	qbool have_startup_command;
 	int i;
 	char *cfg_name;
 
@@ -822,6 +836,8 @@ void Host_Init (int argc, char **argv, int default_memsize)
 
 	COM_InitArgv (argc, argv);
 	COM_StoreOriginalCmdline(argc, argv);
+	// Resolve a demo in the launch directory before CL_Init changes to com_basedir.
+	have_startup_command = COM_CheckArgsForPlayableFiles(startup_command, sizeof(startup_command));
 
 	if (!SDL_Init(0))
 	{
@@ -873,13 +889,16 @@ void Host_Init (int argc, char **argv, int default_memsize)
 	Cbuf_Execute ();
 
 	Con_Init ();
+	/* The window owner needs config/console services, but no engine, game
+	 * sockets, assets, renderer, audio or startup command execution. */
+	if (CL_SessionsInitCoordinator())
+		return;
 	NET_InitClient ();
 	Netchan_Init ();
 
 	Sys_Init ();
 	Sys_CvarInit();
 	CM_Init ();
-	Mod_Init ();
 	VersionCheck_Init();
 
 #ifndef CLIENTONLY
@@ -923,11 +942,11 @@ void Host_Init (int argc, char **argv, int default_memsize)
 //	Com_Printf(Host_PrintBars("ezQuake\x9c" "SourceForge\x9c" "net", 38));
 	Com_Printf(NEXTQUAKE_NAME " &c1e1%s&r\n", NEXTQUAKE_VERSION);
 	Com_Printf("\n");
-	Com_Printf(Host_PrintBars("&c1e1ezQuake Initialized&r", 38));
+	Com_Printf(Host_PrintBars("&c1e1" NEXTQUAKE_NAME " Initialized&r", 38));
 	Com_Printf("\n");
 	Com_Printf("Type /help to access the manual.\nUse /describe for help on commands.\n\n", VersionString());
 
-	if ((vf = FS_OpenVFS("autoexec.cfg", "rb", FS_ANY))) {
+	if (CL_SessionNumber() == 1 && (vf = FS_OpenGameConfig("autoexec.cfg", NULL))) {
 		Cbuf_AddText ("exec autoexec.cfg\n\n");
 		VFS_CLOSE(vf);
 	}
@@ -937,17 +956,11 @@ void Host_Init (int argc, char **argv, int default_memsize)
 
 	Sys_CheckQWProtocolHandler();
 
-	// Check if a qtv/demo file is specified as the first argument, in that case play that
-	// otherwise, do some more checks of what to show at startup.
-	{
-		char cmd[1024] = {0};
-
-		if (COM_CheckArgsForPlayableFiles(cmd, sizeof(cmd))) {
-			Cbuf_AddText(cmd);
-		}
-		else {
-			Startup_Place();
-		}
+	if (have_startup_command) {
+		Cbuf_AddText(startup_command);
+	}
+	else if (CL_SessionNumber() == 1) {
+		Startup_Place();
 	}
 
 	// Trigger changes config has made to defaults
@@ -956,6 +969,10 @@ void Host_Init (int argc, char **argv, int default_memsize)
 	Cbuf_Execute();
 
 	host_everything_loaded = true;
+	if (CL_SessionNumber() > 1) {
+		CL_Disconnect();
+		key_dest = key_console;
+	}
 #ifdef DEBUG_MEMORY_ALLOCATIONS
 	Sys_Printf("\nevent,init\n");
 #endif
@@ -972,6 +989,18 @@ void Host_Shutdown (void)
 		return;
 	}
 	isdown = true;
+	if (CL_SessionIsCoordinator()) {
+		CL_SessionsShutdown();
+		VID_Shutdown(false);
+		Con_Shutdown();
+		Cmd_Shutdown();
+		Key_Shutdown();
+		Cvar_Shutdown();
+		FS_Shutdown();
+		Q_free(com_args_original);
+		curl_global_cleanup();
+		return;
+	}
 
 	// on low-end systems quit process may last long time (was about 1 minute for me on old compo),
 	// at the same time may repeats repeats repeats some sounds, trying preventing this
@@ -997,18 +1026,33 @@ void Host_Shutdown (void)
 	curl_global_cleanup();
 }
 
-void Host_Quit (void)
+static qbool host_quitting;
+
+void Host_Quit(void)
 {
+	if (host_quitting || CL_SessionRequestQuit(false))
+		return;
+	Host_QuitSession(true);
+}
+
+/* Local teardown only. The session coordinator decides who may save. */
+void Host_QuitSession(qbool save_config)
+{
+	if (host_quitting)
+		return;
+	host_quitting = true;
 #ifdef DEBUG_MEMORY_ALLOCATIONS
 	Sys_Printf("\nevent,quit\n");
 #endif
 
-	// execute user's trigger
-	TP_ExecTrigger ("f_exit");
-	Cbuf_Execute();
-	
-	// save config (conditional)
-	Config_QuitSave();
+	if (!CL_SessionIsCoordinator()) {
+		// execute user's trigger
+		TP_ExecTrigger ("f_exit");
+		Cbuf_Execute();
+		// save config (conditional)
+		if (save_config)
+			Config_QuitSave();
+	}
 
 	// turn off
 	Host_Shutdown ();

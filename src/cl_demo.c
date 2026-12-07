@@ -39,6 +39,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "demo_extension.h"
 #include "mvd_utils.h"
 #include "r_trace.h"
+#include "r_part_script.h"
 #include "sha3.h"
 #ifndef CLIENTONLY
 #include "server.h"
@@ -117,9 +118,9 @@ static char tempqwz_name[MAX_PATH] = { 0 };
 
 static vfsfile_t *CL_Open_Demo_File(const char *name, qbool searchpaks, char **fullpath);
 static void OnChange_demo_dir(cvar_t *var, char *string, qbool *cancel);
-cvar_t demo_dir = {"demo_dir", "", 0, OnChange_demo_dir};
+cvar_t demo_dir = {"demo_dir", "", CVAR_NOTFROMSERVER, OnChange_demo_dir};
 cvar_t demo_benchmarkdumps = {"demo_benchmarkdumps", "1"};
-cvar_t cl_startupdemo = {"cl_startupdemo", ""};
+cvar_t cl_startupdemo = {"cl_startupdemo", "", CVAR_NOTFROMSERVER};
 cvar_t demo_jump_rewind = { "demo_jump_rewind", "-10" };
 cvar_t cl_demo_qwd_delta = { "cl_demo_qwd_delta", "1" };
 cvar_t demo_jump_skip_messages = { "demo_jump_skip_messages", "1" };
@@ -409,6 +410,31 @@ static char *TrimModelName (const char *full)
 	return shortn;
 }
 
+/* QWD and MVD startup records must retain extended ambient sound IDs. */
+static void CL_WriteStaticSound(sizebuf_t *msg, const static_sound_t *ss)
+{
+	int i;
+
+	if (ss->sound_num > 255) {
+		MSG_WriteByte(msg, svc_fte_spawnstaticsound2);
+		MSG_WriteByte(msg, STATIC_SOUND_LARGEINDEX);
+	}
+	else {
+		MSG_WriteByte(msg, svc_spawnstaticsound);
+	}
+	for (i = 0; i < 3; ++i) {
+		MSG_WriteCoord(msg, ss->org[i]);
+	}
+	if (ss->sound_num > 255) {
+		MSG_WriteShort(msg, ss->sound_num);
+	}
+	else {
+		MSG_WriteByte(msg, ss->sound_num);
+	}
+	MSG_WriteByte(msg, ss->vol);
+	MSG_WriteByte(msg, ss->atten);
+}
+
 void CL_WriteServerdata (sizebuf_t *msg)
 {
 	int ignore_extensions;
@@ -447,12 +473,19 @@ void CL_WriteServerdata (sizebuf_t *msg)
 
 	// Maintain demo pseudo-compatibility,
 	ignore_extensions = 0;
+#ifdef MVD_PEXT1_SPRAYS
+	// Local QWD recordings intentionally omit svc_spray messages because old
+	// clients cannot skip unknown svc payloads. Do not advertise the matching
+	// extension bit in demo serverdata either, or older clients may reject the
+	// demo before playback starts.
+	ignore_extensions |= MVD_PEXT1_SPRAYS;
+#endif
 
 #ifdef PROTOCOL_VERSION_MVD1
 	if (cls.mvdprotocolextensions1 & ~ignore_extensions)
 	{
 		MSG_WriteLong (msg, PROTOCOL_VERSION_MVD1);
-		MSG_WriteLong (msg, cls.mvdprotocolextensions1);
+		MSG_WriteLong (msg, cls.mvdprotocolextensions1 & ~ignore_extensions);
 	}
 #endif // PROTOCOL_VERSION_MVD1
 
@@ -480,6 +513,196 @@ void CL_WriteServerdata (sizebuf_t *msg)
 	MSG_WriteFloat(msg, movevars.friction);
 	MSG_WriteFloat(msg, movevars.waterfriction);
 	MSG_WriteFloat(msg, cl.entgravity);
+}
+
+/* Adapt the client-owned names to the shared signon/demo chunk encoder. */
+static int CL_WriteSoundListChunk(sizebuf_t *buf, int cursor)
+{
+	char *sounds[MAX_SOUNDS];
+	int count = 0, next;
+
+	while (count + 1 < MAX_SOUNDS && cl.sound_name[count + 1][0]) {
+		++count;
+		sounds[count] = cl.sound_name[count];
+	}
+	if (!MSG_WriteSoundListChunk(buf, sounds, count, cursor, MAX_MSGLEN / 2, &next)) {
+		Host_Error("Unable to write demo soundlist chunk");
+	}
+	return next;
+}
+
+static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int modelindex, int index)
+{
+	int j;
+	qbool extended = modelindex > 255;
+
+	if (cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) {
+		const rd_entity_state_t *raw = CL_RD_Static(index);
+		if (!raw) {
+			Host_Error("Missing RD static startup state");
+		}
+		MSG_WriteByte(buf, svc_fte_spawnstatic2);
+		if (!MSG_RD_WriteBaseline(buf, raw, false, (cls.mvdprotocolextensions1 & MVD_PEXT1_FLOATCOORDS) != 0))
+			Host_Error("RD static startup record does not fit");
+		return;
+	}
+
+#ifdef FTE_PEXT_SCALE
+	extended |= ent->scale && (cls.fteprotocolextensions & FTE_PEXT_SCALE)
+		&& (cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2);
+#endif
+	if (extended) {
+		entity_state_t from = { 0 }, to = { 0 };
+		if (!(cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2)
+			|| (modelindex > 255 && !(cls.fteprotocolextensions & FTE_PEXT_MODELDBL)))
+			return;
+		to.number = 1;
+		to.modelindex = modelindex;
+		to.frame = ent->frame;
+		to.skinnum = ent->skinnum;
+#ifdef FTE_PEXT_SCALE
+		to.scale = bound(0, ent->scale * 16, 255);
+#endif
+		VectorCopy(ent->origin, to.origin);
+		VectorCopy(ent->angles, to.angles);
+		MSG_WriteByte(buf, svc_fte_spawnstatic2);
+		MSG_WriteDeltaEntity(&from, &to, buf, true, cls.fteprotocolextensions, cls.mvdprotocolextensions1);
+		return;
+	}
+
+	MSG_WriteByte(buf, svc_spawnstatic);
+	MSG_WriteByte(buf, modelindex);
+	MSG_WriteByte(buf, ent->frame);
+	MSG_WriteByte(buf, 0);
+	MSG_WriteByte(buf, ent->skinnum);
+	for (j = 0; j < 3; j++) {
+		MSG_WriteCoord(buf, ent->origin[j]);
+		MSG_WriteAngle(buf, ent->angles[j]);
+	}
+}
+
+static void CL_WriteDemoBaseline(sizebuf_t *buf, int entity, const entity_state_t *state)
+{
+	int j;
+	qbool extended = state->modelindex > 255;
+
+	if (cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) {
+		const rd_client_entity_t *raw = CL_RD_Baseline(entity);
+		if (!raw) {
+			return;
+		}
+		MSG_WriteByte(buf, svc_fte_spawnbaseline2);
+		if (!MSG_RD_WriteBaseline(buf, &raw->state, true, (cls.mvdprotocolextensions1 & MVD_PEXT1_FLOATCOORDS) != 0))
+			Host_Error("RD baseline startup record does not fit");
+		return;
+	}
+
+	if ((unsigned)state->modelindex >= MAX_MODELS)
+		return;
+#ifdef FTE_PEXT_SCALE
+	extended |= state->scale && (cls.fteprotocolextensions & FTE_PEXT_SCALE)
+		&& (cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2);
+#endif
+	if (extended) {
+		entity_state_t from = { 0 }, to;
+		if (!entity)
+			return;
+		if (!(cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2)
+			|| (state->modelindex > 255 && !(cls.fteprotocolextensions & FTE_PEXT_MODELDBL)))
+			return;
+		to = *state;
+		to.number = entity;
+		MSG_WriteByte(buf, svc_fte_spawnbaseline2);
+		MSG_WriteDeltaEntity(&from, &to, buf, true, cls.fteprotocolextensions, cls.mvdprotocolextensions1);
+		return;
+	}
+
+	MSG_WriteByte(buf, svc_spawnbaseline);
+	MSG_WriteShort(buf, entity);
+	MSG_WriteByte(buf, state->modelindex);
+	MSG_WriteByte(buf, state->frame);
+	MSG_WriteByte(buf, state->colormap);
+	MSG_WriteByte(buf, state->skinnum);
+	for (j = 0; j < 3; j++) {
+		MSG_WriteCoord(buf, state->origin[j]);
+		MSG_WriteAngle(buf, state->angles[j]);
+	}
+}
+
+static void CL_WriteRecordMVDMessage(sizebuf_t *msg);
+
+/* Emit accepted state locally; return the next synthetic QWD startup sequence. */
+static int CL_WriteRDCurrentState(qbool mvd, int seq)
+{
+	byte data[MAX_MSGLEN * 2];
+	sizebuf_t msg;
+	int phase;
+	qbool corrections = false;
+	if (!CL_RD_Valid()) {
+		Host_Error("No accepted RD state for demo startup");
+	}
+	/* Angle16 preserves precision. Plain-pitch records need an angle8 fixup,
+	 * followed by predinfo-only restoration of transient movement fields. */
+	for (phase = 0; phase < 3; ++phase) {
+		int number = 1;
+		qbool first = true;
+		if (phase && !corrections) {
+			break;
+		}
+		do {
+			int start = number;
+			SZ_Init(&msg, data, sizeof(data));
+			MSG_WriteByte(&msg, svc_fte_updateentities);
+			MSG_WriteFloat(&msg, CL_RD_Time(false));
+			if (!phase && first) {
+				MSG_RD_WriteRemove(&msg, 0);
+			}
+			first = false;
+			msg.maxsize -= 2;
+			for (; number < CL_MAX_EDICTS; ++number) {
+				const rd_client_entity_t *entity = CL_RD_Entity(number, false);
+				const rd_client_entity_t *baseline = CL_RD_Baseline(number);
+				rd_entity_state_t nullstate;
+				rd_delta_t delta = {0, 0};
+				float pitch;
+				qbool plain;
+				if (!entity) {
+					continue;
+				}
+				pitch = entity->state.angles[0] * -3;
+				pitch = ((int)(pitch * 65536.0f / 360.0f) & 65535) * (360.0f / 65536.0f);
+				plain = entity->viewangles[0] != pitch;
+				if (phase && !plain) {
+					continue;
+				}
+				if (!phase) {
+					corrections |= plain;
+					MSG_RD_InitState(&nullstate);
+					delta = MSG_RD_SelectDelta(baseline ? &baseline->state : &nullstate, &entity->state, true);
+					delta.fields |= UF_RESET | UF_ANGLESXZ | UF_ANGLESY | UF_PREDINFO;
+				}
+				else {
+					delta.fields = phase == 1 ? UF_ANGLESXZ : UF_PREDINFO;
+				}
+				if (!MSG_RD_WriteEntity(&msg, &entity->state, delta,
+										(cls.mvdprotocolextensions1 & MVD_PEXT1_FLOATCOORDS) != 0)) {
+					break;
+				}
+			}
+			if (number == start) {
+				Host_Error("Invalid RD entity %d in demo startup", number);
+				return seq;
+			}
+			msg.maxsize = sizeof(data);
+			MSG_WriteShort(&msg, 0);
+			if (mvd) {
+				CL_WriteRecordMVDMessage(&msg);
+			} else {
+				CL_WriteStartupDemoMessage(&msg, seq++);
+			}
+		} while (number < CL_MAX_EDICTS);
+	}
+	return seq;
 }
 
 //
@@ -522,48 +745,12 @@ static void CL_WriteStartupData (void)
 	//
 	// Write the soundlist.
 	//
-	MSG_WriteByte (&buf, svc_soundlist);
-	MSG_WriteByte (&buf, 0);
-
-	// Loop through all sounds and write them to the demo.
 	n = 0;
-	s = cl.sound_name[n + 1];
-	while (*s)
-	{
-		// Write the sound name to the buffer.
-		MSG_WriteString (&buf, s);
-
-		// If the buffer is half full, flush it.
-		if (buf.cursize > MAX_MSGLEN / 2)
-		{
-			// End of the partial sound list.
-			MSG_WriteByte (&buf, 0);
-
-			// Write how many sounds we've listed so far.
-			MSG_WriteByte (&buf, n);
-
-			// Flush the buffer to the demo file and clear the buffer.
-			CL_WriteStartupDemoMessage (&buf, seq++);
-			SZ_Clear (&buf);
-
-			// Start on a new sound list and continue writing the
-			// remaining sounds.
-			MSG_WriteByte (&buf, svc_soundlist);
-			MSG_WriteByte (&buf, n + 1);
-		}
-
-		n++;
-		s = cl.sound_name[n+1];
-	}
-
-	// If the buffer isn't empty flush and clear it.
-	if (buf.cursize)
-	{
-		MSG_WriteByte (&buf, 0);
-		MSG_WriteByte (&buf, 0);
-		CL_WriteStartupDemoMessage (&buf, seq++);
-		SZ_Clear (&buf);
-	}
+	do {
+		n = CL_WriteSoundListChunk(&buf, n);
+		CL_WriteStartupDemoMessage(&buf, seq++);
+		SZ_Clear(&buf);
+	} while (n);
 
 	// Vwep modellist
 	if (cl.vwep_enabled && cl.vw_model_name[0][0]) 
@@ -596,14 +783,14 @@ static void CL_WriteStartupData (void)
 
 	// Loop through the models
 	n = 0;
-	s = cl.model_name[n + 1];
-	while (*s)
+	while (n + 1 < MAX_MODELS && cl.model_name[n + 1][0])
 	{
+		s = cl.model_name[n + 1];
 		// Write the model name to the buffer.
 		MSG_WriteString (&buf, s);
 
 		// If the buffer is half full, flush it.
-		if (buf.cursize	> MAX_MSGLEN / 2)
+		if (buf.cursize	> MAX_MSGLEN / 2 && (n & 0xff))
 		{
 			// End of partial model list.
 			MSG_WriteByte (&buf, 0);
@@ -616,11 +803,15 @@ static void CL_WriteStartupData (void)
 			SZ_Clear (&buf);
 
 			// Start on a new partial model list and continue.
-			MSG_WriteByte (&buf, svc_modellist);
-			MSG_WriteByte (&buf, n + 1);
+			if (n + 1 > 0xff) {
+				MSG_WriteByte (&buf, svc_fte_modellistshort);
+				MSG_WriteShort (&buf, n + 1);
+			} else {
+				MSG_WriteByte (&buf, svc_modellist);
+				MSG_WriteByte (&buf, n + 1);
+			}
 		}
 		n++;
-		s = cl.model_name[n + 1];
 	}
 
 	// Flush the buffer if it's not empty.
@@ -640,9 +831,6 @@ static void CL_WriteStartupData (void)
 		// Get the next static entity.
 		ent = cl_static_entities + i;
 
-		// Write ID for static entities.
-		MSG_WriteByte (&buf, svc_spawnstatic);
-
 		// Find if the model is precached or not.
 		for (j = 1; j < MAX_MODELS; j++)
 		{
@@ -650,23 +838,7 @@ static void CL_WriteStartupData (void)
 				break;
 		}
 
-		// Write if the model is precached.
-		if (j == MAX_MODELS)
-			MSG_WriteByte (&buf, 0);
-		else
-			MSG_WriteByte (&buf, j);
-
-		// Write the entities frame and skin number.
-		MSG_WriteByte (&buf, ent->frame);
-		MSG_WriteByte (&buf, 0);
-		MSG_WriteByte (&buf, ent->skinnum);
-
-		// Write the coordinate and angles.
-		for (j = 0; j < 3; j++)
-		{
-			MSG_WriteCoord (&buf, ent->origin[j]);
-			MSG_WriteAngle (&buf, ent->angles[j]);
-		}
+		CL_WriteDemoStaticEntity(&buf, ent, j == MAX_MODELS ? 0 : j, i);
 
 		// Flush the buffer if it's half full.
 		if (buf.cursize > MAX_MSGLEN / 2)
@@ -680,12 +852,7 @@ static void CL_WriteStartupData (void)
 	for (i = 0; i < cl.num_static_sounds; i++) 
 	{
 		static_sound_t *ss = &cl.static_sounds[i];
-		MSG_WriteByte (&buf, svc_spawnstaticsound);
-		for (j = 0; j < 3; j++)
-			MSG_WriteCoord (&buf, ss->org[j]);
-		MSG_WriteByte (&buf, ss->sound_num);
-		MSG_WriteByte (&buf, ss->vol);
-		MSG_WriteByte (&buf, ss->atten);
+		CL_WriteStaticSound(&buf, ss);
 
 		if (buf.cursize > MAX_MSGLEN/2) 
 		{
@@ -705,24 +872,9 @@ static void CL_WriteStartupData (void)
 		//
 		// If the entity state isn't blank write it to the buffer.
 		//
-		if (memcmp(es, &blankes, sizeof(blankes)))
+		if ((cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) ? CL_RD_Baseline(i) != NULL : memcmp(es, &blankes, sizeof(blankes)) != 0)
 		{
-			// Write ID.
-			MSG_WriteByte (&buf, svc_spawnbaseline);
-			MSG_WriteShort (&buf, i);
-
-			// Write model info.
-			MSG_WriteByte (&buf, es->modelindex);
-			MSG_WriteByte (&buf, es->frame);
-			MSG_WriteByte (&buf, es->colormap);
-			MSG_WriteByte (&buf, es->skinnum);
-
-			// Write coordinates and angles.
-			for (j = 0; j < 3; j++)
-			{
-				MSG_WriteCoord(&buf, es->origin[j]);
-				MSG_WriteAngle(&buf, es->angles[j]);
-			}
+			CL_WriteDemoBaseline(&buf, i, es);
 
 			// Flush to demo file if buffer is half full.
 			if (buf.cursize > MAX_MSGLEN / 2)
@@ -831,6 +983,9 @@ static void CL_WriteStartupData (void)
 	MSG_WriteString (&buf, va("skins\n"));
 
 	CL_WriteStartupDemoMessage (&buf, seq++);
+
+	if (cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)
+		seq = CL_WriteRDCurrentState(false, seq);
 
 	CL_WriteSetDemoMessage();
 
@@ -944,6 +1099,14 @@ void CL_WriteMVDStartupData(void)
 	}
 	#endif // PROTOCOL_VERSION_FTE2
 
+	#ifdef PROTOCOL_VERSION_MVD1
+	if (cls.mvdprotocolextensions1)
+	{
+		MSG_WriteLong (&buf, PROTOCOL_VERSION_MVD1);
+		MSG_WriteLong (&buf, cls.mvdprotocolextensions1);
+	}
+	#endif // PROTOCOL_VERSION_MVD1
+
 	MSG_WriteLong (&buf, PROTOCOL_VERSION);
 	MSG_WriteLong (&buf, cl.servercount);
 
@@ -989,34 +1152,12 @@ void CL_WriteMVDStartupData(void)
 	//
 	// Soundlist.
 	//
-	MSG_WriteByte (&buf, svc_soundlist);
-	MSG_WriteByte (&buf, 0);
-
 	n = 0;
-	s = cl.sound_name[n + 1];
-	while (*s)
-	{
-		MSG_WriteString (&buf, s);
-		if (buf.cursize > MAX_MSGLEN/2)
-		{
-			MSG_WriteByte (&buf, 0);
-			MSG_WriteByte (&buf, n);
-			CL_WriteRecordMVDMessage (&buf);
-			SZ_Clear (&buf);
-			MSG_WriteByte (&buf, svc_soundlist);
-			MSG_WriteByte (&buf, n + 1);
-		}
-		n++;
-		s = cl.sound_name[n + 1];
-	}
-
-	if (buf.cursize)
-	{
-		MSG_WriteByte (&buf, 0);
-		MSG_WriteByte (&buf, 0);
-		CL_WriteRecordMVDMessage (&buf);
-		SZ_Clear (&buf);
-	}
+	do {
+		n = CL_WriteSoundListChunk(&buf, n);
+		CL_WriteRecordMVDMessage(&buf);
+		SZ_Clear(&buf);
+	} while (n);
 
 	//
 	// Modellist.
@@ -1025,21 +1166,25 @@ void CL_WriteMVDStartupData(void)
 	MSG_WriteByte (&buf, 0);
 
 	n = 0;
-	s = cl.model_name[n+1];
-	while (*s)
+	while (n + 1 < MAX_MODELS && cl.model_name[n+1][0])
 	{
+		s = cl.model_name[n+1];
 		MSG_WriteString (&buf, s);
-		if (buf.cursize > MAX_MSGLEN/2)
+		if (buf.cursize > MAX_MSGLEN/2 && (n & 0xff))
 		{
 			MSG_WriteByte (&buf, 0);
 			MSG_WriteByte (&buf, n);
 			CL_WriteRecordMVDMessage (&buf);
 			SZ_Clear (&buf);
-			MSG_WriteByte (&buf, svc_modellist);
-			MSG_WriteByte (&buf, n + 1);
+			if (n + 1 > 0xff) {
+				MSG_WriteByte (&buf, svc_fte_modellistshort);
+				MSG_WriteShort (&buf, n + 1);
+			} else {
+				MSG_WriteByte (&buf, svc_modellist);
+				MSG_WriteByte (&buf, n + 1);
+			}
 		}
 		n++;
-		s = cl.model_name[n+1];
 	}
 
 	if (buf.cursize)
@@ -1058,9 +1203,6 @@ void CL_WriteMVDStartupData(void)
 		// Get the next static entity.
 		ent = cl_static_entities + i;
 
-		// Write ID for static entities.
-		MSG_WriteByte (&buf, svc_spawnstatic);
-
 		// Find if the model is precached or not.
 		for (j = 1; j < MAX_MODELS; j++)
 		{
@@ -1068,23 +1210,7 @@ void CL_WriteMVDStartupData(void)
 				break;
 		}
 
-		// Write if the model is precached.
-		if (j == MAX_MODELS)
-			MSG_WriteByte (&buf, 0);
-		else
-			MSG_WriteByte (&buf, j);
-
-		// Write the entities frame and skin number.
-		MSG_WriteByte (&buf, ent->frame);
-		MSG_WriteByte (&buf, 0);
-		MSG_WriteByte (&buf, ent->skinnum);
-
-		// Write the coordinate and angles.
-		for (j = 0; j < 3; j++)
-		{
-			MSG_WriteCoord (&buf, ent->origin[j]);
-			MSG_WriteAngle (&buf, ent->angles[j]);
-		}
+		CL_WriteDemoStaticEntity(&buf, ent, j == MAX_MODELS ? 0 : j, i);
 
 		// Flush the buffer if it's half full.
 		if (buf.cursize > MAX_MSGLEN / 2)
@@ -1106,15 +1232,7 @@ void CL_WriteMVDStartupData(void)
 	for (i = 0; i < cl.num_static_sounds; i++)
 	{
 		static_sound_t *ss = &cl.static_sounds[i];
-
-		MSG_WriteByte (&buf, svc_spawnstaticsound);
-
-		for (j = 0; j < 3; j++)
-			MSG_WriteCoord (&buf, ss->org[j]);
-
-		MSG_WriteByte (&buf, ss->sound_num);
-		MSG_WriteByte (&buf, ss->vol);
-		MSG_WriteByte (&buf, ss->atten);
+		CL_WriteStaticSound(&buf, ss);
 
 		if (buf.cursize > MAX_MSGLEN/2)
 		{
@@ -1141,24 +1259,9 @@ void CL_WriteMVDStartupData(void)
 		//
 		// If the entity state isn't blank write it to the buffer.
 		//
-		if (memcmp(es, &blankes, sizeof(blankes)))
+		if ((cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) ? CL_RD_Baseline(i) != NULL : memcmp(es, &blankes, sizeof(blankes)) != 0)
 		{
-			// Write ID.
-			MSG_WriteByte (&buf, svc_spawnbaseline);
-			MSG_WriteShort (&buf, i);
-
-			// Write model info.
-			MSG_WriteByte (&buf, es->modelindex);
-			MSG_WriteByte (&buf, es->frame);
-			MSG_WriteByte (&buf, es->colormap);
-			MSG_WriteByte (&buf, es->skinnum);
-
-			// Write coordinates and angles.
-			for (j = 0; j < 3; j++)
-			{
-				MSG_WriteCoord(&buf, es->origin[j]);
-				MSG_WriteAngle(&buf, es->angles[j]);
-			}
+			CL_WriteDemoBaseline(&buf, i, es);
 
 			// Flush to demo file if buffer is half full.
 			if (buf.cursize > MAX_MSGLEN / 2)
@@ -1263,7 +1366,7 @@ void CL_WriteMVDStartupData(void)
 	//
 	// This set proper model, origin, angles etc for players.
 	//
-	for (i = 0; i < MAX_CLIENTS; i++)
+	for (i = 0; !(cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) && i < MAX_CLIENTS; i++)
 	{
 		vec3_t origin, angles;
 		int j, flags;
@@ -1377,7 +1480,10 @@ void CL_WriteMVDStartupData(void)
 	// 
 	// Send packetentities.
 	//
-	{
+	if (cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) {
+		CL_WriteRDCurrentState(true, 0);
+	}
+	else {
 		int ent_index, ent_total;
 		entity_state_t *ent_state;
 
@@ -1570,11 +1676,6 @@ static int CL_StreamRead(void* buf, int size, qbool peek)
 		// We are not peeking, so move along buffer.
 		stream_buffer_cnt -= need;
 		memmove(stream_buffer, stream_buffer + need, stream_buffer_cnt);
-
-		// We get some data from playback file or qtv stream, dump it to file right now.
-		if (need > 0 && cls.mvdplayback && cls.mvdrecording) {
-			CL_MVD_DemoWrite(buf, need);
-		}
 	}
 
 	return need;
@@ -1610,6 +1711,11 @@ int CL_Demo_Read(void *buf, int size, qbool peek)
 
 	if (need != size) {
 		Host_Error("Unexpected end of demo");
+	}
+
+	/* Cuts copy consumed bytes from both mapped demos and buffered streams. */
+	if (!peek && need > 0 && cls.mvdplayback && cls.mvdrecording) {
+		CL_MVD_DemoWrite(buf, need);
 	}
 
 	return need;
@@ -2058,6 +2164,9 @@ qbool CL_GetDemoMessage (void)
 		if (cls.demoseeking && cls.demotime <= demotime && cls.state >= ca_active)
 		{
 			cls.demoseeking = DST_SEEKING_NONE;
+			// Temp entities were skipped while seeking, so scripted effects
+			// still alive, such as long-lived decals, are from before the jump.
+			PScript_ClearParticles();
 
 			if (cls.demorewinding)
 			{
@@ -2240,17 +2349,19 @@ static void OnChange_demo_format(cvar_t *var, char *string, qbool *cancel)
 //
 static void CL_WriteDemoPimpMessage(void)
 {
+	byte data[MAX_MSGLEN];
+	sizebuf_t msg;
 	if (cls.demoplayback) {
 		return;
 	}
 
-	SZ_Clear(&net_message);
-	MSG_WriteLong(&net_message, cls.netchan.incoming_sequence + 1);
-	MSG_WriteLong(&net_message, cls.netchan.incoming_acknowledged | (cls.netchan.incoming_reliable_acknowledged << 31));
-	MSG_WriteByte(&net_message, svc_print);
-	MSG_WriteByte(&net_message, PRINT_HIGH);
-	MSG_WriteString(&net_message, EZ_QWD_SIGNOFF);
-	CL_WriteDemoMessage(&net_message);
+	SZ_Init(&msg, data, sizeof(data));
+	MSG_WriteLong(&msg, cls.netchan.incoming_sequence + 1);
+	MSG_WriteLong(&msg, cls.netchan.incoming_acknowledged | (cls.netchan.incoming_reliable_acknowledged << 31));
+	MSG_WriteByte(&msg, svc_print);
+	MSG_WriteByte(&msg, PRINT_HIGH);
+	MSG_WriteString(&msg, EZ_QWD_SIGNOFF);
+	CL_WriteDemoMessage(&msg);
 }
 
 //
@@ -2258,6 +2369,8 @@ static void CL_WriteDemoPimpMessage(void)
 //
 static void CL_StopRecording (void)
 {
+	byte data[MAX_MSGLEN];
+	sizebuf_t msg;
 	// Nothing to stop.
 	if (!cls.demorecording)
 		return;
@@ -2266,11 +2379,11 @@ static void CL_StopRecording (void)
 	CL_WriteDemoPimpMessage();
 
 	// Write a disconnect message to the demo file.
-	SZ_Clear (&net_message);
-	MSG_WriteLong (&net_message, -1);	// -1 sequence means out of band
-	MSG_WriteByte (&net_message, svc_disconnect);
-	MSG_WriteString (&net_message, "EndOfDemo");
-	CL_WriteDemoMessage (&net_message);
+	SZ_Init(&msg, data, sizeof(data));
+	MSG_WriteLong (&msg, -1);	// -1 sequence means out of band
+	MSG_WriteByte (&msg, svc_disconnect);
+	MSG_WriteString (&msg, "EndOfDemo");
+	CL_WriteDemoMessage (&msg);
 
 	// Finish up by closing the demo file.
 	CL_Demo_Close();
@@ -2869,17 +2982,13 @@ static qbool Sys_LaunchExternalDemoProcess(const char* cmdline, const char* path
 	}
 
 	if (child == 0) {
-		// TODO: can we redirect stdout for the system() call?
-
 		// child process: change to qizmo dir so it can find compress.dat
 		if (chdir(path) != 0) {
 			_exit(EXIT_FAILURE);
 		}
 
-		// execute & terminate with success/failure
-		if (system(cmdline) == 0) {
-			_exit(EXIT_SUCCESS);
-		}
+		// Replace the child so close-on-exec sockets are released while the tool runs.
+		execl("/bin/sh", "sh", "-c", cmdline, (char *)NULL);
 		_exit(EXIT_FAILURE);
 	}
 
@@ -2909,6 +3018,10 @@ qizmo_status_t Sys_QizmoStatus(void)
 	}
 	else {
 		// status has changed
+		if (WIFSIGNALED(status)) {
+			qizmo_process_id = 0;
+			return qizmo_terminated_failure;
+		}
 		if (WIFEXITED(status)) {
 			qizmo_process_id = 0;
 			return WEXITSTATUS(status) == 0 ? qizmo_terminated_ok : qizmo_terminated_failure;
@@ -3083,7 +3196,7 @@ void CL_CheckQizmoCompletion(void)
 		Sys_remove(tempqwz_name);
 		tempqwz_name[0] = 0;
 
-		data = FS_LoadHeapFile(tempqwd_name, &length);
+		data = FS_LoadOSPathHeapFile(tempqwd_name, &length);
 		if (data == NULL) {
 			Com_Printf("Error: Couldn't open %s\n", tempqwd_name);
 			qwz_playback = false;
@@ -3435,7 +3548,7 @@ void CL_StopPlayback(void)
 			bin_ms[TIMEDEMO_BIN_COUNT - 1] = worst_ms * 10.0;
 
 			for (j = 0; j < TIMEDEMO_BIN_COUNT; ++j) {
-				Con_Printf("  %6.3f%: %4.1fms\n", bin_percentages[j], (bin_ms[j] / 10.0));
+				Con_Printf("  %7.3f%%: %4.1fms\n", bin_percentages[j] * 100.0, (bin_ms[j] / 10.0));
 			}
 		}
 		cls.timedemo = false;
@@ -3786,7 +3899,7 @@ static void CL_StartDemoCommand(void)
 	// Save the name the user specified.
 	real_name = Cmd_Argv(1);
 
-	// Quick check for buffer overrun on COM_StripExtension below...
+	// Leave room for the extension when trying alternate demo formats.
 	if (strlen (real_name) > MAX_OSPATH - 4) {
 		Com_Printf ("Path is too long (%d characters, max is %d)\n", strlen (real_name), MAX_OSPATH - 4);
 		key_dest = failure_dest;
@@ -3824,7 +3937,7 @@ static void CL_StartDemoCommand(void)
 			return;
 		}
 
-		data = FS_LoadHeapFile(tempqwd_name, &length);
+		data = FS_LoadOSPathHeapFile(tempqwd_name, &length);
 		if (data) {
 			playbackfile = FSMMAP_OpenVFS(data, length);
 		}
@@ -3849,9 +3962,11 @@ static void CL_StartDemoCommand(void)
 		}
 
 		for (i = 0; playbackfile == NULL && i < sizeof(demo_file_extensions) / sizeof(demo_file_extensions[0]); ++i) {
-			// Strip the extension from the specified filename and append
-			// the one we're currently checking for.
-			COM_StripExtension(name, name, sizeof(name));
+			// A dot in the directory (including "./") is part of the path.
+			char *dot = strrchr(COM_SkipPathWritable(name), '.');
+			if (dot) {
+				*dot = '\0';
+			}
 			strlcat(name, ".", sizeof(name));
 			strlcat(name, demo_file_extensions[i], sizeof(name));
 
@@ -3958,6 +4073,12 @@ static vfsfile_t* CL_Open_Demo_File(const char* name, qbool searchpaks, char** f
 	if (fullPath != NULL)
 		*fullPath = fullname;
 
+	// An explicit path selects the file even if demo_dir contains the same name.
+	if (COM_IsAbsolutePath(name) || (name[0] == '.' && IS_SLASH(name[1]))) {
+		strlcpy(fullname, name, sizeof(fullname));
+		return FS_OpenVFS(name, "rb", FS_NONE_OS);
+	}
+
 	// Look for the file in the above directory if it has ../ prepended to the filename.
 	if (!strncmp(name, "../", 3) || !strncmp(name, "..\\", 3))
 	{
@@ -3968,7 +4089,7 @@ static vfsfile_t* CL_Open_Demo_File(const char* name, qbool searchpaks, char** f
 	{
 		// Search demo on quake file system, even in paks.
 		strlcpy(fullname, name, sizeof(fullname));
-		file = FS_OpenVFS(name, "rb", FS_ANY);
+		file = FS_OpenVFS(name, "rb", FS_GAME);
 	}
 
 	// Look in the demo dir (user specified).
@@ -3978,7 +4099,7 @@ static vfsfile_t* CL_Open_Demo_File(const char* name, qbool searchpaks, char** f
 		file = FS_OpenVFS(fullname, "rb", FS_NONE_OS);
 	}
 
-	// Check the full system path (Run a demo anywhere on the file system).
+	// Keep loose paths relative to the current directory as a fallback.
 	if (!file)
 	{
 		strlcpy(fullname, name, sizeof(fullname));
@@ -4097,6 +4218,8 @@ void CL_QTVPoll (void)
 	need -= qtvrequestsize;			// We probably already have something, so don't re-read something we already read.
 	need = max(0, need);			// Don't cause a crash by trying to read a negative value.
 
+	// A read that completes BEGIN may also return MVD data for stream_buffer.
+	need = min(need, (int)sizeof(stream_buffer));
 	len = VFS_READ(qtvrequest, qtvrequestbuffer + qtvrequestsize, need, &err);
 
 	// EOF, end of polling.
@@ -4547,6 +4670,7 @@ void CL_QTVPlay_f (void)
 	// Show usage.
 	if (Cmd_Argc() < 2) {
 		Com_Printf("Usage: qtvplay [stream@]hostname[:port] [password]\n");
+		Com_Printf("Use [IPv6]:port for an IPv6 address.\n");
 		return;
 	}
 
@@ -4685,7 +4809,11 @@ void CL_QTVPlay_f (void)
 	// (QTV proxies can be chained, so we must get the last @)
 	// In other words split stream and host part
 
-	strlcpy(stream_host, connrequest, sizeof(stream_host));
+	// Chain through qtv_proxyaddr unless the address is already chained (has more than one @).
+	if (qtv_proxyaddr.string[0] && strncmp(connrequest, "tcp:", 4) && strchr(connrequest, '@') == strchrrev(connrequest, '@'))
+		snprintf(stream_host, sizeof(stream_host), "tcp:%s@%s", connrequest, qtv_proxyaddr.string);
+	else
+		strlcpy(stream_host, connrequest, sizeof(stream_host));
 
 	connrequest = strchrrev(stream_host, '@');
 	if (connrequest)

@@ -18,8 +18,8 @@ chmod -f +x appimagetool
 #unused but must exist
 DESKTOP_ENTRY='[Desktop Entry]
 Comment=A modern QuakeWorld client focused on competitive online play
-Name=ezQuake
-Exec=ezquake-linux-'$ARCH'
+Name=unezQuake
+Exec=unezquake-linux-'$ARCH'
 Icon=io.github.ezQuake
 Type=Application
 StartupNotify=true
@@ -36,21 +36,26 @@ int main(){
 '
 
 QUAKE_SCRIPT='#!/usr/bin/env bash
-export LD_LIBRARY_PATH="${APPIMAGE_LIBRARY_PATH}:${APPDIR}/usr/lib:${LD_LIBRARY_PATH}"
+appimage_library_path="${APPIMAGE_LIBRARY_PATH}:${APPDIR}/usr/lib:${LD_LIBRARY_PATH}"
+# Workers must repeat the chosen launch, since /proc/self/exe points to the
+# dynamic loader when AppRun invokes it explicitly.
+export UNEZQUAKE_SESSION_EXECUTABLE="${APPDIR}/usr/bin/unezquake-linux-'$ARCH'"
+unset UNEZQUAKE_SESSION_LOADER
 if [ ! -e "$OWD/id1" ];then
 	cd "$(dirname "$APPIMAGE")"
 else
 	cd "$OWD"
 fi
-"${APPDIR}/usr/bin/test"  >/dev/null 2>&1 |:
+LD_LIBRARY_PATH="$appimage_library_path" "${APPDIR}/usr/bin/test" >/dev/null 2>&1 |:
 FAIL=${PIPESTATUS[0]}
 if [ $FAIL -eq 0 ];then
 	echo "executing with native libc"
-	"${APPDIR}/usr/bin/ezquake-linux-'$ARCH'" $*
+	LD_LIBRARY_PATH="$appimage_library_path" "$UNEZQUAKE_SESSION_EXECUTABLE" "$@"
 else
 	echo "executing with appimage libc"
-	export LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${APPDIR}/usr/lib-override"
-	"${APPDIR}/usr/lib-override/ld-linux-'$ARCHDASH'.so.2" "${APPDIR}/usr/bin/ezquake-linux-'$ARCH'" $*
+	export UNEZQUAKE_SESSION_LOADER="${APPDIR}/usr/lib-override/ld-linux-'$ARCHDASH'.so.2"
+	LD_LIBRARY_PATH="${appimage_library_path}:${APPDIR}/usr/lib-override" \
+		"$UNEZQUAKE_SESSION_LOADER" "$UNEZQUAKE_SESSION_EXECUTABLE" "$@"
 fi
 exitstatus=$?
 if [ $exitstatus -eq 0 ];then
@@ -84,7 +89,7 @@ REVISION=$(git log -n 1|head -1|awk '{print $2}'|cut -c1-6)
 if ! [[ -x "$EXECUTABLE" ]]; then
 	export SKIP_DEPS
 	chmod +x ./build-linux.sh && nice ./build-linux.sh || exit 3
-	EXECUTABLE="build/ezquake-linux-$ARCH"
+	EXECUTABLE="build/unezquake-linux-$ARCH"
 fi
 
 #build test program
@@ -96,11 +101,11 @@ cp -f $EXECUTABLE "$DIR/AppDir/usr/bin/." || exit 4
 rm -f "$DIR/AppDir/AppRun"
 echo "$QUAKE_SCRIPT" > "$DIR/AppDir/AppRun" || exit 4
 chmod +x "$DIR/AppDir/AppRun" || exit 4
-echo "$DESKTOP_ENTRY" > "$DIR/AppDir/io.github.ezQuake.desktop" || exit 4
+echo "$DESKTOP_ENTRY" > "$DIR/AppDir/io.github.unezQuake.desktop" || exit 4
 cp "$DIR/dist/linux/io.github.ezQuake.128.png" "$DIR/AppDir/io.github.ezQuake.png"||true #copy over quake png if it exists
 mkdir -p "$DIR/AppDir/usr/share/metainfo"
-sed 's,EZQUAKE_VERSION,'$VERSION-$REVISION',g;s,EZQUAKE_DATE,'$(date +%F)',g' "$DIR/misc/appimage/ezquake.appdata.xml.template" > "$DIR/AppDir/usr/share/metainfo/ezquake.appdata.xml"
-ldd "$DIR/AppDir/usr/bin/ezquake-linux-$ARCH" | \
+sed 's,EZQUAKE_VERSION,'$VERSION-$REVISION',g;s,EZQUAKE_DATE,'$(date +%F)',g' "$DIR/misc/appimage/ezquake.appdata.xml.template" > "$DIR/AppDir/usr/share/metainfo/unezquake.appdata.xml"
+ldd "$DIR/AppDir/usr/bin/unezquake-linux-$ARCH" | \
 	grep --color=never -v libGL| \
 	grep --color=never -v libdrm.so | \
 	grep --color=never -v libgbm.so | \
@@ -127,4 +132,4 @@ cp -f "$(ldconfig -Np|grep --color=never libpthread.so.0$|grep --color=never $(u
 cp -Lf "/lib64/ld-linux-${ARCHDASH}.so.2" "$DIR/AppDir/usr/lib-override/." || exit 6
 
 cd "$DIR" || exit 5
-./appimagetool AppDir ezQuake-$ARCH.AppImage || exit 7
+./appimagetool AppDir unezQuake-$ARCH.AppImage || exit 7

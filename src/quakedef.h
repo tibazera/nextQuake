@@ -36,6 +36,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "fs.h"
 
 #include "client.h"
+#include "qtv.h"
 
 // particles
 typedef enum trail_type_s {
@@ -59,8 +60,11 @@ void R_ReadPointFile_f(void);
 void R_RunParticleEffect(vec3_t, vec3_t, int, int);
 void R_ParticleTrail(vec3_t start, vec3_t end, trail_type_t type);
 void R_EntityParticleTrail(centity_t* cent, trail_type_t type);
+void R_UserMissileTrail(centity_t *cent, qbool grenade);
 void R_BlobExplosion(vec3_t);
 void R_ParticleExplosion(vec3_t);
+// Explosion particles without the QuakeWorld sprite.
+void R_NQParticleExplosion(vec3_t org);
 void R_LavaSplash(vec3_t);
 void R_TeleportSplash(vec3_t);
 void Classic_InitParticles(void);
@@ -70,6 +74,8 @@ void Classic_ParticleTrail(vec3_t start, vec3_t end, vec3_t *, trail_type_t type
 void Classic_ParticleRailTrail(vec3_t start, vec3_t end, int color);
 void Classic_BlobExplosion(vec3_t org);
 void Classic_ParticleExplosion(vec3_t org);
+// A byte palette range, wrapping at palette index 255; zero length is empty.
+void Classic_ParticleExplosion2(vec3_t org, int color_start, int color_length);
 void Classic_LavaSplash(vec3_t org);
 void Classic_TeleportSplash(vec3_t org);
 
@@ -78,6 +84,7 @@ typedef enum {
 	texture_type_2d_array,
 	texture_type_cubemap,
 	texture_type_2d_multisampled,
+	texture_type_buffer,
 	texture_type_count
 } r_texture_type_id;
 

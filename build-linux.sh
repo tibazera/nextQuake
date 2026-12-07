@@ -11,10 +11,10 @@ BUILD_LOG=/tmp/ezquake-build.log
 
 SKIP_DEPS="${SKIP_DEPS:-0}"
 
-PKGS_DEB="git cmake build-essential libsdl2-2.0-0 libsdl2-dev libjansson-dev libexpat1-dev libcurl4-openssl-dev libpng-dev libjpeg-dev libspeex-dev libspeexdsp-dev libfreetype-dev libsndfile1-dev libpcre2-dev libminizip-dev"
-PKGS_RPM="pcre2-devel cmake mesa-libGL-devel SDL2-devel make gcc jansson-devel expat-devel libcurl-devel libpng-devel libjpeg-turbo-devel speex-devel speexdsp-devel freetype-devel libsndfile-devel libXxf86vm-devel minizip-devel"
-PKGS_ARCH="base-devel cmake libpng libjpeg-turbo sdl2 expat libcurl-compat freetype2 speex speexdsp jansson libsndfile minizip"
-PKGS_VOID="base-devel cmake SDL2-devel pcre2-devel jansson-devel expat-devel libcurl-devel libpng-devel libjpeg-turbo-devel speex-devel speexdsp-devel freetype-devel libsndfile-devel libXxf86vm-devel minizip"
+PKGS_DEB="git cmake build-essential libsdl2-2.0-0 libsdl2-dev libjansson-dev libexpat1-dev libcurl4-openssl-dev libpng-dev libjpeg-dev libspeex-dev libspeexdsp-dev libopus-dev libfreetype-dev libsndfile1-dev libpcre2-dev libminizip-dev"
+PKGS_RPM="pcre2-devel cmake mesa-libGL-devel SDL2-devel make gcc jansson-devel expat-devel libcurl-devel libpng-devel libjpeg-turbo-devel speex-devel speexdsp-devel opus-devel freetype-devel libsndfile-devel minizip-devel"
+PKGS_ARCH="base-devel cmake libpng libjpeg-turbo sdl2 expat libcurl-compat freetype2 speex speexdsp opus jansson libsndfile minizip"
+PKGS_VOID="base-devel cmake SDL2-devel pcre2-devel jansson-devel expat-devel libcurl-devel libpng-devel libjpeg-turbo-devel speex-devel speexdsp-devel opus-devel freetype-devel libsndfile-devel minizip"
 
 CPU=$(uname -m | sed -e s/i.86/i386/ -e s/amd64/x86_64/ -e s/sun4u/sparc64/ -e s/arm.*/arm/ -e s/sa110/arm/ -e s/alpha/axp/)
 
@@ -72,6 +72,30 @@ install_check_void() {
     sudo xbps-install -y $PKGS_VOID >>$BUILD_LOG 2>&1 || error "Failed to install required packages. Exiting."
 }
 
+# Fallback for unrecognized distros: let the user pick the distro family
+# whose package manager and package names are closest to their system.
+prompt_family() {
+	warn "Your dist '$ID' isn't explicitly supported by this script."
+	[ -t 0 ] || error "Cannot prompt for a distro family (not interactive). Exiting."
+
+	printf "Select the distro family closest to your system:\n"
+	printf "  1) arch  (pacman)\n"
+	printf "  2) deb   (apt)\n"
+	printf "  3) rpm   (yum)\n"
+	printf "  4) void  (xbps)\n"
+	printf "  q) quit\n"
+	printf "Choice [1-4/q]: "
+	read -r choice || error "No selection made. Exiting."
+
+	case $choice in
+		1|arch) install_check_arch ;;
+		2|deb) install_check_deb ;;
+		3|rpm) install_check_rpm ;;
+		4|void) install_check_void ;;
+		*) error "No valid distro family selected. Exiting." ;;
+	esac
+}
+
 if [ -f $BUILD_LOG ];then
 	rm -f $BUILD_LOG ||:
 fi
@@ -94,6 +118,12 @@ if [ $SKIP_DEPS -eq 0 ];then
 			install_check_arch
 			;;
 		manjaro)
+			install_check_arch
+			;;
+		archcraft)
+			install_check_arch
+			;;
+		cachyos)
 			install_check_arch
 			;;
 		void)
@@ -132,7 +162,7 @@ if [ $SKIP_DEPS -eq 0 ];then
 			install_check_rpm
 			;;
 		*)
-			error "Your dist '$ID' isn't supported by this script. Exiting."
+			prompt_family
 			;;
 	esac
 fi
@@ -157,4 +187,4 @@ step "Compiling sources (this might take a while, please wait)..."
 cmake --build build --parallel
 
 printf "\n${GREEN}Build completed successfully.${NC}\n"
-printf "Copy ${YELLOW}build/ezquake-linux-${CPU}${NC} into your quake directory.\n\n"
+printf "Copy ${YELLOW}build/unezquake-linux-${CPU}${NC} into your quake directory.\n\n"

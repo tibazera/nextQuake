@@ -28,6 +28,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "version.h"
 #include "gl_model.h"
 #include "vfs.h"
+#include "nick_override.h"
 
 char *Key_KeynumToString (int keynum);
 
@@ -58,19 +59,19 @@ extern qbool		sb_showscores, sb_showteamscores;
 extern cvar_t		cl_teamtopcolor, cl_teambottomcolor, cl_enemytopcolor, cl_enemybottomcolor;
 extern char		allskins[MAX_OSPATH];
 
-cvar_t	cfg_save_unchanged	=	{"cfg_save_unchanged", "0"};
-cvar_t	cfg_save_userinfo	=	{"cfg_save_userinfo", "2"};
-cvar_t	cfg_save_onquit		=	{"cfg_save_onquit", "0"};
-cvar_t	cfg_save_cvars		=	{"cfg_save_cvars", "1"};
-cvar_t	cfg_save_aliases	=	{"cfg_save_aliases", "1"};
-cvar_t	cfg_save_cmds		=	{"cfg_save_cmds", "1"};
-cvar_t	cfg_save_binds		=	{"cfg_save_binds", "1"};
-cvar_t	cfg_save_sysinfo	=	{"cfg_save_sysinfo", "0"};
-cvar_t	cfg_save_cmdline	=	{"cfg_save_cmdline", "1"};
-cvar_t	cfg_backup			=	{"cfg_backup", "0"};
-cvar_t	cfg_legacy_exec		=	{"cfg_legacy_exec", "1"};
-cvar_t  cfg_use_home		=	{"cfg_use_home", "0"};
-cvar_t  cfg_use_gamedir		=	{"cfg_use_gamedir", "0"};
+cvar_t	cfg_save_unchanged	=	{"cfg_save_unchanged", "0", CVAR_NOTFROMSERVER};
+cvar_t	cfg_save_userinfo	=	{"cfg_save_userinfo", "2", CVAR_NOTFROMSERVER};
+cvar_t	cfg_save_onquit		=	{"cfg_save_onquit", "0", CVAR_NOTFROMSERVER};
+cvar_t	cfg_save_cvars		=	{"cfg_save_cvars", "1", CVAR_NOTFROMSERVER};
+cvar_t	cfg_save_aliases	=	{"cfg_save_aliases", "1", CVAR_NOTFROMSERVER};
+cvar_t	cfg_save_cmds		=	{"cfg_save_cmds", "1", CVAR_NOTFROMSERVER};
+cvar_t	cfg_save_binds		=	{"cfg_save_binds", "1", CVAR_NOTFROMSERVER};
+cvar_t	cfg_save_sysinfo	=	{"cfg_save_sysinfo", "0", CVAR_NOTFROMSERVER};
+cvar_t	cfg_save_cmdline	=	{"cfg_save_cmdline", "1", CVAR_NOTFROMSERVER};
+cvar_t	cfg_backup			=	{"cfg_backup", "0", CVAR_NOTFROMSERVER};
+cvar_t	cfg_legacy_exec		=	{"cfg_legacy_exec", "1", CVAR_NOTFROMSERVER};
+cvar_t  cfg_use_home		=	{"cfg_use_home", "0", CVAR_NOTFROMSERVER};
+cvar_t  cfg_use_gamedir		=	{"cfg_use_gamedir", "0", CVAR_NOTFROMSERVER};
 
 /************************************ DUMP FUNCTIONS ************************************/
 
@@ -104,8 +105,7 @@ void DumpBindings (FILE *f)
 
 static qbool Config_Unsaved_Cvar(const char *name)
 {
-	return (!strcmp(name, "cl_delay_packet"))
-        || (!strcmp(name, "cl_proxyaddr"))
+	return (!strcmp(name, "cl_proxyaddr"))
         || (!strcmp(name, "hud_planmode"))
         || (!strcmp(name, "con_bindphysical"));
 }
@@ -470,6 +470,9 @@ void DumpMisc(FILE *f)
 	DumpSkyGroups(f);
 	fprintf(f, "\n");
 
+	Nick_WriteOverrides(f);
+	fprintf(f, "\n");
+
 #ifndef CLIENTONLY
 	DumpFloodProtSettings(f);
 	fprintf(f, "\n");
@@ -675,6 +678,8 @@ static void ResetMiscCommands(void)
 	Cbuf_AddText("mapgroup clear\n");
 	Cbuf_AddText("skygroup clear\n");
 
+	Nick_ClearOverrides();
+
 	MarkDefaultSources();
 
 	Info_RemoveKey(cls.userinfo, "ec");
@@ -754,22 +759,17 @@ static void Config_PrintPreamble(FILE *f)
 // Executes default.cfg as long as it isn't the one from pak0.pak or nQuake's default (which is executed from autoexec.cfg ...)
 void Cfg_ExecuteDefaultConfig(void)
 {
-	flocation_t loc;
+	const char *search_path;
+	vfsfile_t *file = FS_OpenGameConfig("default.cfg", &search_path);
 
-	if (FS_FLocateFile("default.cfg", FSLFRT_IFFOUND, &loc)) {
-		char pak0default[MAX_OSPATH];
-		char nquakedefault[MAX_OSPATH];
-
-		strlcpy(pak0default, com_basedir, sizeof(pak0default));
-		strlcat(pak0default, "/id1/pak0.pak/default.cfg", sizeof(pak0default));
-
-		strlcpy(nquakedefault, com_basedir, sizeof(nquakedefault));
-		strlcat(nquakedefault, "/qw/nquake.pk3", sizeof(nquakedefault));
-
-		if (strcasecmp(pak0default, loc.rawname) && strcasecmp(nquakedefault, loc.rawname)) {
-			Cbuf_AddText("exec default.cfg\n");
-		}
+	if (!file) {
+		return;
 	}
+	if (strcasecmp(search_path, va("%s/id1/pak0.pak", com_basedir)) &&
+	    strcasecmp(search_path, va("%s/qw/nquake.pk3", com_basedir))) {
+		Cbuf_AddText("exec default.cfg\n");
+	}
+	VFS_CLOSE(file);
 }
 
 static void ResetConfigs(qbool explicit_reset, qbool read_legacy_configs)
@@ -788,7 +788,7 @@ static void ResetConfigs(qbool explicit_reset, qbool read_legacy_configs)
 		Cbuf_AddText("cl_warncmd 0\n");
 		Cfg_ExecuteDefaultConfig();
 		Cbuf_Execute();
-		if ((v = FS_OpenVFS("autoexec.cfg", "rb", FS_ANY))) {
+		if ((v = FS_OpenGameConfig("autoexec.cfg", NULL))) {
 			Cbuf_AddText("exec autoexec.cfg\n");
 			VFS_CLOSE(v);
 		}
@@ -815,23 +815,9 @@ void Cfg_GetConfigPath(char* path, size_t max_length, const char* name)
 	strlcat(path, name, max_length);
 }
 
-void DumpConfig(char *name)
+static void Config_WriteConfig(FILE *f)
 {
-	char outfile[MAX_OSPATH];
-	FILE* f;
-	char* newlines = "\n";
-
-	Cfg_GetConfigPath(outfile, sizeof(outfile) / sizeof(outfile[0]), name);
-
-	if (!(f	= fopen(outfile, "w"))) {
-		FS_CreatePath(outfile);
-		if (!(f	= fopen	(outfile, "w"))) {
-			Com_Printf ("Couldn't write	%s.\n",	name);
-			return;
-		}
-	}
-
-	Com_Printf("Saving configuration to %s\n", outfile);
+	const char *newlines = "\n";
 
 	Config_PrintPreamble(f);
 
@@ -875,8 +861,68 @@ void DumpConfig(char *name)
 		Config_PrintHeading(f, "K E Y   B I N D I N G S");
 		DumpBindings(f);
 	}
+}
 
+void DumpConfig(char *name)
+{
+	char outfile[MAX_OSPATH];
+	FILE* f;
+
+	Cfg_GetConfigPath(outfile, sizeof(outfile) / sizeof(outfile[0]), name);
+
+	if (!(f	= fopen(outfile, "w"))) {
+		FS_CreatePath(outfile);
+		if (!(f	= fopen	(outfile, "w"))) {
+			Com_Printf ("Couldn't write	%s.\n",	name);
+			return;
+		}
+	}
+
+	Com_Printf("Saving configuration to %s\n", outfile);
+
+	Config_WriteConfig(f);
 	fclose(f);
+}
+
+// Return an owned, process-local backup without exposing a shared config filename.
+char *Config_CreateSnapshot(void)
+{
+	FILE *f;
+	char *snapshot = NULL;
+	long length;
+#ifdef _WIN32
+	char directory[MAX_PATH], filename[MAX_PATH];
+	// Windows tmpfile() can require access to the drive root. Use the user's
+	// temporary directory and the CRT's delete-on-close mode instead.
+	if (COM_GetTempDir(directory, sizeof(directory)) < 0 ||
+		!GetTempFileNameA(directory, "uqh", 0, filename)) {
+		return NULL;
+	}
+	f = fopen(filename, "w+bD");
+	if (!f) {
+		DeleteFileA(filename);
+		return NULL;
+	}
+#else
+	f = tmpfile();
+#endif
+
+	if (!f) {
+		return NULL;
+	}
+	Config_WriteConfig(f);
+	if (fflush(f) == 0 && !ferror(f) && (length = ftell(f)) >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+		snapshot = Q_malloc((size_t)length + 1);
+		if (fread(snapshot, 1, (size_t)length, f) == (size_t)length && !ferror(f)) {
+			snapshot[length] = '\0';
+		}
+		else {
+			Q_free(snapshot);
+			snapshot = NULL;
+		}
+	}
+	fclose(f);
+	return snapshot;
 }
 
 void DumpHUD(const char *name)

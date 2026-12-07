@@ -105,7 +105,7 @@ static void OnChange_menu_background_map(cvar_t *var, char *string, qbool *cance
 
 static qbool MenuScene_FileExists(const char *path)
 {
-	vfsfile_t *f = FS_OpenVFS(path, "rb", FS_ANY);
+	vfsfile_t *f = FS_OpenVFS(path, "rb", FS_GAME);
 
 	if (f) {
 		VFS_CLOSE(f);
@@ -424,7 +424,7 @@ static qbool MenuScene_Load(void)
 	// Same steps as connecting to a server and receiving its model list, minus the server.
 	CL_ClearState();
 
-	cl.clipmodels[1] = CM_LoadMap(path, true, NULL, &checksum2);
+	cl.clipmodels[1] = CM_LoadMap(path, true, CM_VIS_AUTO, NULL, &checksum2);
 	R_NewMapPreLoad();
 
 	// The map is only flagged as the world model if it matches the mapname a server would have

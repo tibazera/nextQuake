@@ -29,22 +29,23 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "rulesets.h"
 #include "r_matrix.h"
 #include "glm_vao.h"
+#include "glm_local.h"
 #include "r_texture.h"
 #include "r_brushmodel.h" // R_PointIsUnderwater only
 #include "r_buffers.h"
 #include "r_program.h"
 #include "r_renderer.h"
+#include "gl_texture_internal.h"
 
 void GLM_StateBeginAliasModelZPassBatch(void);
 void GLM_StateBeginAliasModelBatch(qbool translucent, qbool additive);
 void GLM_StateBeginAliasOutlineBatch(void);
 
-// MAX_STANDARD_ENTITIES used to be 512, so lets pretend like
-// there can't be more aliasmodel entities, as that will cause
-// the arrays sized according to this limit to become too big
-// for caches etc. Should there be more aliasmodels than this,
-// there will be an error printed.
-#define MAXIMUM_ALIASMODEL_DRAWCALLS 512   // ridiculous
+extern vec3_t r_origin;
+extern cvar_t gl_outline;
+
+// Retain complete CPU batches and upload disjoint GPU ranges once per view.
+#define MAXIMUM_ALIASMODEL_DRAWCALLS 512
 #define MAXIMUM_MATERIAL_SAMPLERS 32
 
 typedef enum aliasmodel_draw_type_s {
@@ -67,22 +68,26 @@ typedef struct DrawArraysIndirectCommand_s {
 	GLuint baseInstance;
 } DrawArraysIndirectCommand_t;
 
+// Material bindings for one draw call, allocated only for calls actually queued.
+typedef struct aliasmodel_material_call_s {
+	texture_ref textures[MAXIMUM_MATERIAL_SAMPLERS];
+	int num_textures;
+	int num_cmds;
+} aliasmodel_material_call_t;
+
 // Internal structure, filled in during initial pass over entities
 typedef struct aliasmodel_draw_data_s {
 	// Need to split standard & alpha model draws to cope with # of texture units available
 	//   Outlines & shells are easier as they have 0 & 1 textures respectively
 	DrawArraysIndirectCommand_t indirect_buffer[MAXIMUM_ALIASMODEL_DRAWCALLS];
-	texture_ref bound_textures[MAXIMUM_ALIASMODEL_DRAWCALLS][MAXIMUM_MATERIAL_SAMPLERS];
-	int num_textures[MAXIMUM_ALIASMODEL_DRAWCALLS];
-	int num_cmds[MAXIMUM_ALIASMODEL_DRAWCALLS];
+	aliasmodel_material_call_t* calls; // Retained sampler tables, independent of world capacity.
+	int call_capacity;
+	int total_cmds;
 	int num_calls;
 	int current_call;
 
 	unsigned int indirect_buffer_offset;
 } aliasmodel_draw_instructions_t;
-
-static aliasmodel_draw_instructions_t alias_draw_instructions[aliasmodel_draw_max];
-static int alias_draw_count;
 
 typedef struct uniform_block_aliasmodel_s {
 	float modelViewMatrix[16];
@@ -97,11 +102,11 @@ typedef struct uniform_block_aliasmodel_s {
 	int materialSamplerMapping;
 	float lerpFraction;
 	float minLumaMix;
-	float outline_normal_scale;
+	int pose2Offset;             // vertices from the drawn pose to the pose being lerped towards
 } uniform_block_aliasmodel_t;
 
 typedef struct block_aliasmodels_s {
-	uniform_block_aliasmodel_t models[MAX_STANDARD_ENTITIES];
+	uniform_block_aliasmodel_t models[MAXIMUM_ALIASMODEL_DRAWCALLS];
 } uniform_block_aliasmodels_t;
 
 extern float r_framelerp;
@@ -112,9 +117,46 @@ extern float r_framelerp;
 #define DRAW_FLAT_SHADING         (1 << 4)
 #define DRAW_INSTANCED            (1 << 5)
 
-static uniform_block_aliasmodels_t aliasdata;
+// CPU records survive until every render pass has consumed every batch.
+typedef struct aliasmodel_batch_s {
+	uniform_block_aliasmodels_t data;
+	texture_ref textures[MAXIMUM_ALIASMODEL_DRAWCALLS];
+	aliasmodel_draw_instructions_t instructions[aliasmodel_draw_max];
+	int count;
+	int model_buffer_offset; // Byte offset of this batch in the shared GPU model buffer.
+	struct aliasmodel_batch_s* next;
+} aliasmodel_batch_t;
+
+static aliasmodel_batch_t first_alias_batch;
+static aliasmodel_batch_t* alias_batch = &first_alias_batch;
+static aliasmodel_batch_t* bound_alias_batch; // Selected GPU range, invalidated at view/model reset.
+
+// Retained contiguous staging avoids replacing a batch while another pass still needs it.
+static byte* alias_model_upload;
+static int alias_model_upload_capacity;
+static byte* alias_indirect_upload;
+static int alias_indirect_upload_capacity;
 
 static int cached_mode;
+
+// Without SSBOs (OpenGL < 4.3) the model data is read through a uniform block holding a
+// section of MAX_ALIASMODEL_UNIFORM_BLOCK_MODELS models, and without base instance the
+// model is picked with a uniform, so each model is drawn on its own.
+static qbool GLM_AliasModelsDrawnIndividually(void)
+{
+	return !GL_ShaderBindingsSupported() || !GL_Supported(R_SUPPORT_INSTANCED_RENDERING);
+}
+
+// The section size (64 * 144 bytes) satisfies GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT.
+static int bound_model_section;
+
+static void GLM_BindAliasModelSection(int section)
+{
+	uintptr_t section_size = sizeof(alias_batch->data.models[0]) * MAX_ALIASMODEL_UNIFORM_BLOCK_MODELS;
+
+	buffers.BindRange(r_buffer_aliasmodel_model_data, EZQ_STORAGE_BLOCK_BINDING(EZQ_GL_BINDINGPOINT_ALIASMODEL_DRAWDATA), buffers.BufferOffset(r_buffer_aliasmodel_model_data) + alias_batch->model_buffer_offset + section * section_size, section_size);
+	bound_model_section = section;
+}
 
 #define GET_COLOR_VALUES(colr) (float[]){(float)gl_outline_color_##colr.color[0] / 255.0f,(float)gl_outline_color_##colr.color[1] / 255.0f,(float)gl_outline_color_##colr.color[2] / 255.0f}
 
@@ -143,8 +185,17 @@ static void R_SetAliasModelUniforms(int mode)
 #undef GET_COLOR_VALUES
 
 static int material_samplers_max;
+static int material_sampler_units; // material samplers declared in the shader
 static int TEXTURE_UNIT_MATERIAL;
 static int TEXTURE_UNIT_CAUSTICS;
+static const int TEXTURE_UNIT_POSES = 0;
+
+// Buffer texture over the vertex data, so the vertex shader can read any second pose
+texture_ref aliasmodel_pose_texture;
+
+#ifdef C_ASSERT
+C_ASSERT(sizeof(vbo_model_vert_t) == 16 * AM_VERTEX_TEXELS);
+#endif
 
 qbool GLM_CompileAliasModelProgram(void)
 {
@@ -154,29 +205,38 @@ qbool GLM_CompileAliasModelProgram(void)
 		(r_refdef2.drawCaustics ? DRAW_CAUSTIC_TEXTURES : 0) |
 		(r_lerpmuzzlehack.integer ? DRAW_LERP_MUZZLEHACK : 0) |
 		(gl_smoothmodels.integer ? 0 : DRAW_FLAT_SHADING) |
-		(GL_Supported(R_SUPPORT_INSTANCED_RENDERING) ? DRAW_INSTANCED : 0);
+		(GLM_AliasModelsDrawnIndividually() ? 0 : DRAW_INSTANCED);
 
 	if (R_ProgramRecompileNeeded(r_program_aliasmodel, drawAlias_desiredOptions)) {
 		static char included_definitions[1024];
 
 		included_definitions[0] = '\0';
+		strlcat(included_definitions, va("#define SAMPLER_POSE_TEXTURE %d\n", TEXTURE_UNIT_POSES), sizeof(included_definitions));
 		if (drawAlias_desiredOptions & DRAW_CAUSTIC_TEXTURES) {
-			material_samplers_max = glConfig.texture_units - 1;
-			TEXTURE_UNIT_CAUSTICS = 0;
-			TEXTURE_UNIT_MATERIAL = 1;
+			material_samplers_max = min(glConfig.texture_units - 2, MAXIMUM_MATERIAL_SAMPLERS);
+			TEXTURE_UNIT_CAUSTICS = 1;
+			TEXTURE_UNIT_MATERIAL = 2;
 
 			strlcat(included_definitions, "#define DRAW_CAUSTIC_TEXTURES\n", sizeof(included_definitions));
-			strlcat(included_definitions, "#define SAMPLER_CAUSTIC_TEXTURE 0\n", sizeof(included_definitions));
-			strlcat(included_definitions, "#define SAMPLER_MATERIAL_TEXTURE_START 1\n", sizeof(included_definitions));
+			strlcat(included_definitions, "#define SAMPLER_CAUSTIC_TEXTURE 1\n", sizeof(included_definitions));
+			strlcat(included_definitions, "#define SAMPLER_MATERIAL_TEXTURE_START 2\n", sizeof(included_definitions));
 		}
 		else {
-			material_samplers_max = glConfig.texture_units;
-			TEXTURE_UNIT_MATERIAL = 0;
+			material_samplers_max = min(glConfig.texture_units - 1, MAXIMUM_MATERIAL_SAMPLERS);
+			TEXTURE_UNIT_MATERIAL = 1;
 
-			strlcat(included_definitions, "#define SAMPLER_MATERIAL_TEXTURE_START 0\n", sizeof(included_definitions));
+			strlcat(included_definitions, "#define SAMPLER_MATERIAL_TEXTURE_START 1\n", sizeof(included_definitions));
 		}
 
-		strlcat(included_definitions, va("#define SAMPLER_COUNT %d\n", material_samplers_max), sizeof(included_definitions));
+		if (GLM_AliasModelsDrawnIndividually()) {
+			// Models are drawn one at a time with their texture bound, and the driver sets up
+			// every sampler the program declares for each draw, so declare just one
+			material_sampler_units = 1;
+		}
+		else {
+			material_sampler_units = material_samplers_max;
+		}
+		strlcat(included_definitions, va("#define SAMPLER_COUNT %d\n", material_sampler_units), sizeof(included_definitions));
 		if (drawAlias_desiredOptions & DRAW_LERP_MUZZLEHACK) {
 			strlcat(included_definitions, "#define EZQ_ALIASMODEL_MUZZLEHACK\n", sizeof(included_definitions));
 		}
@@ -187,13 +247,14 @@ qbool GLM_CompileAliasModelProgram(void)
 		// Initialise program for drawing image
 		R_ProgramCompileWithInclude(r_program_aliasmodel, included_definitions);
 
-		// Set sampler uniforms for GL < 4.2 (no layout(binding=N) support)
-		if (!GL_VersionAtLeast(4, 2) && R_ProgramReady(r_program_aliasmodel)) {
+		// Set sampler uniforms for GL < 4.3 (no layout(binding=N) support)
+		if (!GL_ShaderBindingsSupported() && R_ProgramReady(r_program_aliasmodel)) {
 			R_ProgramUse(r_program_aliasmodel);
+			R_ProgramUniform1i(r_program_uniform_aliasmodel_posetex, TEXTURE_UNIT_POSES);
 			if (drawAlias_desiredOptions & DRAW_CAUSTIC_TEXTURES) {
 				R_ProgramUniform1i(r_program_uniform_aliasmodel_causticstex, TEXTURE_UNIT_CAUSTICS);
 			}
-			R_ProgramUniform1iArrayBase(r_program_uniform_aliasmodel_samplers, material_samplers_max, TEXTURE_UNIT_MATERIAL);
+			R_ProgramUniform1iArrayBase(r_program_uniform_aliasmodel_samplers, material_sampler_units, TEXTURE_UNIT_MATERIAL);
 		}
 
 		R_ProgramSetCustomOptions(r_program_aliasmodel, drawAlias_desiredOptions);
@@ -201,11 +262,12 @@ qbool GLM_CompileAliasModelProgram(void)
 	cached_mode = R_ProgramUniformGet1i(r_program_uniform_aliasmodel_drawmode, 0);
 
 	if (!R_BufferReferenceIsValid(r_buffer_aliasmodel_drawcall_indirect)) {
-		buffers.Create(r_buffer_aliasmodel_drawcall_indirect, buffertype_indirect, "aliasmodel-indirect-draw", sizeof(alias_draw_instructions[0].indirect_buffer) * aliasmodel_draw_max, NULL, bufferusage_once_per_frame);
+		// Another view may replace data still used by earlier draws in the same frame.
+		buffers.Create(r_buffer_aliasmodel_drawcall_indirect, buffertype_indirect, "aliasmodel-indirect-draw", sizeof(alias_batch->instructions[0].indirect_buffer) * aliasmodel_draw_max, NULL, bufferusage_reuse_per_frame);
 	}
 
 	if (!R_BufferReferenceIsValid(r_buffer_aliasmodel_model_data)) {
-		buffers.Create(r_buffer_aliasmodel_model_data, buffertype_storage, "alias-data", sizeof(aliasdata), NULL, bufferusage_once_per_frame);
+		buffers.Create(r_buffer_aliasmodel_model_data, buffertype_storage, "alias-data", sizeof(alias_batch->data), NULL, bufferusage_reuse_per_frame);
 	}
 
 	return R_ProgramReady(r_program_aliasmodel);
@@ -213,16 +275,31 @@ qbool GLM_CompileAliasModelProgram(void)
 
 void GLM_CreateAliasModelVAO(void)
 {
+	GLM_FreeAliasModelBatches();
 	R_GenVertexArray(vao_aliasmodel);
 
 	GLM_ConfigureVertexAttribPointer(vao_aliasmodel, r_buffer_aliasmodel_vertex_data, 0, 3, GL_FLOAT, GL_FALSE, sizeof(vbo_model_vert_t), VBO_FIELDOFFSET(vbo_model_vert_t, position), 0);
 	GLM_ConfigureVertexAttribPointer(vao_aliasmodel, r_buffer_aliasmodel_vertex_data, 1, 2, GL_FLOAT, GL_FALSE, sizeof(vbo_model_vert_t), VBO_FIELDOFFSET(vbo_model_vert_t, texture_coords), 0);
 	GLM_ConfigureVertexAttribPointer(vao_aliasmodel, r_buffer_aliasmodel_vertex_data, 2, 3, GL_FLOAT, GL_FALSE, sizeof(vbo_model_vert_t), VBO_FIELDOFFSET(vbo_model_vert_t, normal), 0);
 	GLM_ConfigureVertexAttribIPointer(vao_aliasmodel, r_buffer_instance_number, 3, 1, GL_UNSIGNED_INT, sizeof(GLuint), 0, 1);
-	GLM_ConfigureVertexAttribPointer(vao_aliasmodel, r_buffer_aliasmodel_vertex_data, 4, 3, GL_FLOAT, GL_FALSE, sizeof(vbo_model_vert_t), VBO_FIELDOFFSET(vbo_model_vert_t, direction), 0);
-	GLM_ConfigureVertexAttribIPointer(vao_aliasmodel, r_buffer_aliasmodel_vertex_data, 5, 1, GL_UNSIGNED_INT, sizeof(vbo_model_vert_t), VBO_FIELDOFFSET(vbo_model_vert_t, flags), 0);
 
 	R_BindVertexArray(vao_none);
+
+	// The vertex data was (re)created, point the pose texture at it
+	{
+		GLint max_texels = 0;
+
+		if (!R_TextureReferenceIsValid(aliasmodel_pose_texture)) {
+			GL_CreateTexturesWithIdentifier(texture_type_buffer, 1, &aliasmodel_pose_texture, "aliasmodel-poses");
+			R_TextureSetFlag(aliasmodel_pose_texture, TEX_NO_TEXTUREMODE);
+		}
+
+		glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &max_texels);
+		if (buffers.Size(r_buffer_aliasmodel_vertex_data) / 16 > (size_t)max_texels ||!GL_TexBuffer(aliasmodel_pose_texture, GL_RGBA32F, r_buffer_aliasmodel_vertex_data)) {
+			Con_Printf("Alias model vertex data can't be read as a buffer texture, frames won't be interpolated\n");
+			R_DeleteTexture(&aliasmodel_pose_texture);
+		}
+	}
 }
 
 static int AssignSampler(aliasmodel_draw_instructions_t* instr, texture_ref texture)
@@ -233,58 +310,64 @@ static int AssignSampler(aliasmodel_draw_instructions_t* instr, texture_ref text
 	if (!R_TextureReferenceIsValid(texture)) {
 		return 0;
 	}
-	if (instr->current_call >= sizeof(instr->bound_textures) / sizeof(instr->bound_textures[0])) {
+	if (instr->current_call >= instr->num_calls) {
 		return -1;
 	}
 
-	allocated_samplers = instr->bound_textures[instr->current_call];
-	for (i = 0; i < instr->num_textures[instr->current_call]; ++i) {
+	allocated_samplers = instr->calls[instr->current_call].textures;
+	for (i = 0; i < instr->calls[instr->current_call].num_textures; ++i) {
 		if (R_TextureReferenceEqual(texture, allocated_samplers[i])) {
 			return i;
 		}
 	}
 
-	if (instr->num_textures[instr->current_call] < material_samplers_max) {
-		allocated_samplers[instr->num_textures[instr->current_call]] = texture;
-		return instr->num_textures[instr->current_call]++;
+	if (instr->calls[instr->current_call].num_textures < material_samplers_max) {
+		allocated_samplers[instr->calls[instr->current_call].num_textures] = texture;
+		return instr->calls[instr->current_call].num_textures++;
 	}
 
 	return -1;
 }
 
-static qbool GLM_NextAliasModelDrawCall(aliasmodel_draw_instructions_t* instr, qbool bind_default_textures)
+static void GLM_NextAliasModelDrawCall(aliasmodel_draw_instructions_t* instr, qbool bind_default_textures)
 {
-	if (instr->num_calls >= sizeof(instr->num_textures) / sizeof(instr->num_textures[0])) {
-		return false;
+	if (instr->num_calls == instr->call_capacity) {
+		int capacity = instr->call_capacity ? instr->call_capacity * 2 : 8;
+		if (capacity > MAXIMUM_ALIASMODEL_DRAWCALLS) {
+			Host_Error("Alias model material batch overflow");
+		}
+		instr->calls = Q_realloc(instr->calls, capacity * sizeof(instr->calls[0]));
+		instr->call_capacity = capacity;
 	}
 
 	instr->current_call = instr->num_calls;
 	instr->num_calls++;
-	instr->num_textures[instr->current_call] = 0;
+	memset(&instr->calls[instr->current_call], 0, sizeof(instr->calls[0]));
 	if (bind_default_textures) {
 		if (R_ProgramCustomOptions(r_program_aliasmodel) & DRAW_CAUSTIC_TEXTURES) {
-			instr->bound_textures[instr->current_call][0] = underwatertexture;
-			instr->num_textures[instr->current_call]++;
+			instr->calls[instr->current_call].textures[0] = underwatertexture;
+			instr->calls[instr->current_call].num_textures++;
 		}
 	}
-	return true;
 }
 
 static void GLM_QueueDrawCall(aliasmodel_draw_type_t type, int vbo_start, int vbo_count, int instance)
 {
 	int pos;
-	aliasmodel_draw_instructions_t* instr = &alias_draw_instructions[type];
+	aliasmodel_draw_instructions_t* instr = &alias_batch->instructions[type];
 	DrawArraysIndirectCommand_t* indirect;
 
 	if (!instr->num_calls) {
 		GLM_NextAliasModelDrawCall(instr, false);
 	}
 
-	if (instr->num_cmds[instr->current_call] >= sizeof(instr->indirect_buffer) / sizeof(instr->indirect_buffer[0])) {
-		return;
+	if (instr->total_cmds >= MAXIMUM_ALIASMODEL_DRAWCALLS) {
+		Host_Error("Alias model command batch overflow");
 	}
 
-	pos = instr->num_cmds[instr->current_call]++;
+	// Each call's commands follow the previous call's
+	pos = instr->total_cmds++;
+	instr->calls[instr->current_call].num_cmds++;
 	indirect = &instr->indirect_buffer[pos];
 	indirect->instanceCount = 1;
 	indirect->baseInstance = instance;
@@ -294,7 +377,7 @@ static void GLM_QueueDrawCall(aliasmodel_draw_type_t type, int vbo_start, int vb
 
 static void GLM_QueueAliasModelDrawImpl(
 	entity_t* ent, model_t* model, float* color, int vbo_start, int vbo_count, texture_ref texture,
-	int effects, float lerpFraction, int lerpFrameVertOffset, qbool outline, int render_effects
+	int effects, float lerpFraction, int poseVertIndex2, qbool outline, int render_effects
 )
 {
 	qbool shell = (effects & (EF_RED | EF_BLUE | EF_GREEN)) && R_TextureReferenceIsValid(shelltexture) && Ruleset_AllowPowerupShell(model);
@@ -326,30 +409,29 @@ static void GLM_QueueAliasModelDrawImpl(
 		outline = false;
 	}
 
-	instr = &alias_draw_instructions[type];
-
-	// Should never happen...
-	if (alias_draw_count >= sizeof(aliasdata.models) / sizeof(aliasdata.models[0])) {
-		return;
+	if (alias_batch->count == MAXIMUM_ALIASMODEL_DRAWCALLS) {
+		if (!alias_batch->next) {
+			alias_batch->next = Q_calloc(1, sizeof(*alias_batch));
+		}
+		alias_batch = alias_batch->next;
 	}
+	instr = &alias_batch->instructions[type];
 
 	if (!instr->num_calls) {
 		GLM_NextAliasModelDrawCall(instr, true);
 	}
 
-	// Assign samplers - if we're over limit, need to flush and try again
-	textureSampler = AssignSampler(instr, texture);
+	// Start another material call when the sampler table is full.
+	textureSampler = (GLM_AliasModelsDrawnIndividually() ? 0 : AssignSampler(instr, texture));
 	if (textureSampler < 0) {
-		if (!GLM_NextAliasModelDrawCall(instr, true)) {
-			return;
-		}
+		GLM_NextAliasModelDrawCall(instr, true);
 
 		textureSampler = AssignSampler(instr, texture);
 	}
 
 	// Store static data ready for upload
-	memset(&aliasdata.models[alias_draw_count], 0, sizeof(aliasdata.models[alias_draw_count]));
-	uniform = &aliasdata.models[alias_draw_count];
+	memset(&alias_batch->data.models[alias_batch->count], 0, sizeof(alias_batch->data.models[alias_batch->count]));
+	uniform = &alias_batch->data.models[alias_batch->count];
 	R_GetModelviewMatrix(uniform->modelViewMatrix);
 	uniform->amFlags =
 		(effects & EF_RED ? AMF_SHELLMODEL_RED : 0) |
@@ -361,18 +443,22 @@ static void GLM_QueueAliasModelDrawImpl(
 		(ent->scoreboard != NULL ? ent->scoreboard->teammate ? AMF_TEAMMATE : 0 : 0) |
 		(ent->renderfx & RF_BEHINDWALL ? AMF_BEHINDWALL : 0) |
 		(ent->renderfx & RF_PLAYERMODEL ? AMF_PLAYERMODEL : 0) |
-		(ent->renderfx & RF_VWEPMODEL ? AMF_VWEPMODEL : 0);
+		(ent->renderfx & RF_VWEPMODEL ? AMF_VWEPMODEL : 0) |
+		(model->renderfx & RF_LIMITLERP ? AMF_LIMITLERP : 0);
 	uniform->yaw_angle_rad = ent->angles[YAW] * M_PI / 180.0;
 	uniform->shadelight = ent->shadelight;
 	uniform->ambientlight = ent->ambientlight;
-	uniform->lerpFraction = lerpFraction;
+	if (R_TextureReferenceIsValid(aliasmodel_pose_texture)) {
+		uniform->lerpFraction = lerpFraction;
+		uniform->pose2Offset = poseVertIndex2 - vbo_start;
+	}
 	uniform->color[0] = color[0];
 	uniform->color[1] = color[1];
 	uniform->color[2] = color[2];
 	uniform->color[3] = color[3];
 	uniform->materialSamplerMapping = textureSampler;
+	alias_batch->textures[alias_batch->count] = texture;
 	uniform->minLumaMix = 1.0f - (ent->full_light ? bound(0, gl_fb_models.integer, 1) : 0);
-	uniform->outline_normal_scale = ent->outlineScale;
 	if(ent->scoreboard != NULL) {
 		int tc = 16 * (bound(0, ent->scoreboard->topcolor, 13)) + 8;
 		int bc = 16 * (bound(0, ent->scoreboard->bottomcolor, 13)) + 8;
@@ -383,20 +469,25 @@ static void GLM_QueueAliasModelDrawImpl(
 	}
 
 	// Add to queues
-	GLM_QueueDrawCall(type, vbo_start, vbo_count, alias_draw_count);
-	if (outline) {
-		GLM_QueueDrawCall(aliasmodel_draw_outlines, vbo_start, vbo_count, alias_draw_count);
+	GLM_QueueDrawCall(type, vbo_start, vbo_count, alias_batch->count);
+	if (outline && gl_outline.integer) {
+		// Don't hide outlines for player models
+		if (!strstr(model->name, "player.mdl") && R_PointInsideModelBounds(ent, r_origin)) {
+			// Skip outline - POV is inside model bounds
+		} else {
+			GLM_QueueDrawCall(aliasmodel_draw_outlines, vbo_start, vbo_count, alias_batch->count);
+		}
 	}
 	if (shell) {
-		GLM_QueueDrawCall(shelltype, vbo_start, vbo_count, alias_draw_count);
+		GLM_QueueDrawCall(shelltype, vbo_start, vbo_count, alias_batch->count);
 	}
 	if((render_effects & RF_PLAYERMODEL) && (render_effects & RF_BEHINDWALL) &&
 	   (cls.demoplayback || cls.mvdplayback) && gl_spec_xray.value)
 	{
-		GLM_QueueDrawCall(aliasmodel_draw_outlines_spec, vbo_start, vbo_count, alias_draw_count);
+		GLM_QueueDrawCall(aliasmodel_draw_outlines_spec, vbo_start, vbo_count, alias_batch->count);
 	}
 
-	alias_draw_count++;
+	alias_batch->count++;
 }
 
 // Called for .mdl & .md3
@@ -448,89 +539,213 @@ void GLM_DrawAliasFrame(
 	);
 }
 
+// Select a retained GPU range without uploading it again for another pass.
+static void GLM_SelectAliasModelBatch(aliasmodel_batch_t* batch)
+{
+	alias_batch = batch;
+	if (bound_alias_batch == batch) {
+		return;
+	}
+	bound_alias_batch = batch;
+
+	if (GL_ShaderBindingsSupported()) {
+		buffers.BindRange(r_buffer_aliasmodel_model_data, EZQ_STORAGE_BLOCK_BINDING(EZQ_GL_BINDINGPOINT_ALIASMODEL_DRAWDATA), buffers.BufferOffset(r_buffer_aliasmodel_model_data) + batch->model_buffer_offset, sizeof(batch->data.models[0]) * batch->count);
+	}
+	else {
+		GLM_BindAliasModelSection(0);
+	}
+}
+
 void GLM_PrepareAliasModelBatches(void)
 {
-	if (!GLM_CompileAliasModelProgram() || !alias_draw_count) {
+	aliasmodel_batch_t* batch;
+	int i, model_size = 0, model_used = 0, indirect_size = 0;
+	int model_stride = sizeof(first_alias_batch.data);
+	int alignment = GL_ShaderBindingsSupported() ? glConfig.shaderStorageBufferOffsetAlignment : glConfig.uniformBufferOffsetAlignment;
+	qbool individual = GLM_AliasModelsDrawnIndividually();
+
+	if (!first_alias_batch.count || !GLM_CompileAliasModelProgram()) {
 		return;
 	}
 
-	R_TraceEnterNamedRegion(__func__);
+	if (alignment > 1) {
+		model_stride = ((model_stride + alignment - 1) / alignment) * alignment;
+	}
 
-	// Update VBO with data about each entity
-	buffers.Update(r_buffer_aliasmodel_model_data, sizeof(aliasdata.models[0]) * alias_draw_count, aliasdata.models);
-	buffers.BindRange(r_buffer_aliasmodel_model_data, EZQ_STORAGE_BLOCK_BINDING(EZQ_GL_BINDINGPOINT_ALIASMODEL_DRAWDATA), buffers.BufferOffset(r_buffer_aliasmodel_model_data), sizeof(aliasdata.models[0]) * alias_draw_count);
+	// Assign ranges before resizing; commands keep batch-local model indices.
+	for (batch = &first_alias_batch; batch && batch->count; batch = batch->next) {
+		batch->model_buffer_offset = model_size;
+		model_used = model_size + sizeof(batch->data.models[0]) * batch->count;
+		model_size += model_stride;
+		if (!individual) {
+			for (i = 0; i < aliasmodel_draw_max; ++i) {
+				aliasmodel_draw_instructions_t* instr = &batch->instructions[i];
 
-	// Build & update list of indirect calls
-	{
-		int i, j;
-		int offset = 0;
-
-		for (i = 0; i < aliasmodel_draw_max; ++i) {
-			aliasmodel_draw_instructions_t* instr = &alias_draw_instructions[i];
-			int total_cmds = 0;
-			int size;
-
-			if (!instr->num_calls) {
-				continue;
+				instr->indirect_buffer_offset = indirect_size;
+				indirect_size += sizeof(instr->indirect_buffer[0]) * instr->total_cmds;
 			}
-
-			instr->indirect_buffer_offset = offset;
-			for (j = 0; j < instr->num_calls; ++j) {
-				total_cmds += instr->num_cmds[j];
-			}
-
-			size = sizeof(instr->indirect_buffer[0]) * total_cmds;
-			buffers.UpdateSection(r_buffer_aliasmodel_drawcall_indirect, offset, size, instr->indirect_buffer);
-			offset += size;
 		}
 	}
 
+	if (model_size > alias_model_upload_capacity) {
+		alias_model_upload = Q_realloc(alias_model_upload, model_size);
+		memset(alias_model_upload + alias_model_upload_capacity, 0, model_size - alias_model_upload_capacity);
+		alias_model_upload_capacity = model_size;
+	}
+	buffers.EnsureSize(r_buffer_aliasmodel_model_data, model_size);
+	if (indirect_size) {
+		if (indirect_size > alias_indirect_upload_capacity) {
+			alias_indirect_upload = Q_realloc(alias_indirect_upload, indirect_size);
+			alias_indirect_upload_capacity = indirect_size;
+		}
+		buffers.EnsureSize(r_buffer_aliasmodel_drawcall_indirect, indirect_size);
+	}
+
+	R_TraceEnterNamedRegion(__func__);
+	for (batch = &first_alias_batch; batch && batch->count; batch = batch->next) {
+		memcpy(alias_model_upload + batch->model_buffer_offset, batch->data.models, sizeof(batch->data.models[0]) * batch->count);
+		if (!individual) {
+			for (i = 0; i < aliasmodel_draw_max; ++i) {
+				aliasmodel_draw_instructions_t* instr = &batch->instructions[i];
+
+				if (instr->total_cmds) {
+					memcpy(alias_indirect_upload + instr->indirect_buffer_offset, instr->indirect_buffer, sizeof(instr->indirect_buffer[0]) * instr->total_cmds);
+				}
+			}
+		}
+	}
+
+	buffers.Update(r_buffer_aliasmodel_model_data, model_used, alias_model_upload);
+	if (indirect_size) {
+		buffers.Update(r_buffer_aliasmodel_drawcall_indirect, indirect_size, alias_indirect_upload);
+	}
+	bound_alias_batch = NULL;
 	R_TraceLeaveNamedRegion();
 }
 
-// GL 4.1 fallback: no baseInstance, so use instanceOffset uniform to index correct model
-static int GLM_DrawAliasModelsNoBaseInstance(aliasmodel_draw_instructions_t* instr, int cmd_start, int call_index)
+// Each command is drawn with the instanceOffset uniform picking its model, but consecutive
+// models drawn with the same pose & texture are drawn instanced, the _instanceId vertex
+// attribute counting up from 0 (there's no base instance) picking each model in the run.
+static int GLM_DrawAliasModelsIndividually(aliasmodel_draw_instructions_t* instr, int cmd_start, int call_index, qbool bind_materials)
 {
-	int j;
+	DrawArraysIndirectCommand_t* cmds = &instr->indirect_buffer[cmd_start];
+	int num_cmds = instr->calls[call_index].num_cmds;
+	qbool sections = !GL_ShaderBindingsSupported();
+	int j, run;
 
-	for (j = 0; j < instr->num_cmds[call_index]; ++j) {
-		DrawArraysIndirectCommand_t* cmd = &instr->indirect_buffer[cmd_start + j];
+	for (j = 0; j < num_cmds; j += run) {
+		DrawArraysIndirectCommand_t* cmd = &cmds[j];
+		int model = cmd->baseInstance;
+		int section = 0;
 
-		// Without baseInstance support, _instanceId vertex attribute is always 0.
-		// Use instanceOffset uniform so shader reads models[0 + baseInstance].
-		R_ProgramUniform1i(r_program_uniform_aliasmodel_instanceOffset, cmd->baseInstance);
+		if (sections) {
+			section = model / MAX_ALIASMODEL_UNIFORM_BLOCK_MODELS;
+			if (section != bound_model_section) {
+				GLM_BindAliasModelSection(section);
+			}
+			model -= section * MAX_ALIASMODEL_UNIFORM_BLOCK_MODELS;
+		}
 
-		GL_DrawArrays(GL_TRIANGLES, cmd->first, cmd->count);
+		for (run = 1; j + run < num_cmds && GL_DrawArraysInstancedAvailable(); ++run) {
+			DrawArraysIndirectCommand_t* next = &cmds[j + run];
+
+			if (next->first != cmd->first || next->count != cmd->count || next->baseInstance != cmd->baseInstance + run) {
+				break;
+			}
+			if (sections && next->baseInstance / MAX_ALIASMODEL_UNIFORM_BLOCK_MODELS != section) {
+				break;
+			}
+			if (bind_materials && !R_TextureReferenceEqual(alias_batch->textures[next->baseInstance], alias_batch->textures[cmd->baseInstance])) {
+				break;
+			}
+		}
+
+		if (bind_materials && R_TextureReferenceIsValid(alias_batch->textures[cmd->baseInstance])) {
+			renderer.TextureUnitBind(TEXTURE_UNIT_MATERIAL, alias_batch->textures[cmd->baseInstance]);
+		}
+		R_ProgramUniform1i(r_program_uniform_aliasmodel_instanceOffset, model);
+
+		if (run > 1) {
+			GL_DrawArraysInstanced(GL_TRIANGLES, cmd->first, cmd->count, run);
+		}
+		else {
+			GL_DrawArrays(GL_TRIANGLES, cmd->first, cmd->count);
+		}
 	}
 
-	// Reset for potential use with baseInstance path
-	R_ProgramUniform1i(r_program_uniform_aliasmodel_instanceOffset, 0);
+	return num_cmds;
+}
 
-	return instr->num_cmds[call_index];
+// Draws the models queued in one call, returns the number of commands drawn
+static int GLM_DrawAliasModelCall(aliasmodel_draw_instructions_t* instr, int cmd_start, int call_index, uintptr_t extra_offset, qbool bind_materials)
+{
+	if (GLM_AliasModelsDrawnIndividually()) {
+		return GLM_DrawAliasModelsIndividually(instr, cmd_start, call_index, bind_materials);
+	}
+
+	if (bind_materials && instr->calls[call_index].num_textures) {
+		renderer.TextureUnitMultiBind(TEXTURE_UNIT_MATERIAL, instr->calls[call_index].num_textures, instr->calls[call_index].textures);
+	}
+
+	GL_MultiDrawArraysIndirect(
+		GL_TRIANGLES,
+		(const void*)(uintptr_t)(instr->indirect_buffer_offset + extra_offset + cmd_start * sizeof(instr->indirect_buffer[0])),
+		instr->calls[call_index].num_cmds,
+		0
+	);
+	return instr->calls[call_index].num_cmds;
+}
+
+// Check the complete frame, rather than only the last batch selected for upload.
+static qbool GLM_HasAliasModelCalls(aliasmodel_draw_type_t type)
+{
+	aliasmodel_batch_t* batch;
+	for (batch = &first_alias_batch; batch && batch->count; batch = batch->next) {
+		if (batch->instructions[type].num_calls) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Consume every batch in one pass before starting outlines, alpha or the next pass.
+static void GLM_DrawPreparedAliasCalls(aliasmodel_draw_type_t type, qbool bind_materials)
+{
+	aliasmodel_batch_t* batch;
+	for (batch = &first_alias_batch; batch && batch->count; batch = batch->next) {
+		aliasmodel_draw_instructions_t* instr = &batch->instructions[type];
+		uintptr_t extra_offset = 0;
+		int i, call_start = 0;
+		if (!instr->num_calls) {
+			continue;
+		}
+		GLM_SelectAliasModelBatch(batch);
+		if (!GLM_AliasModelsDrawnIndividually()) {
+			buffers.Bind(r_buffer_aliasmodel_drawcall_indirect);
+			extra_offset = buffers.BufferOffset(r_buffer_aliasmodel_drawcall_indirect);
+		}
+		for (i = 0; i < instr->num_calls; ++i) {
+			call_start += GLM_DrawAliasModelCall(instr, call_start, i, extra_offset, bind_materials);
+		}
+	}
 }
 
 static void GLM_RenderPreparedEntities(aliasmodel_draw_type_t type)
 {
-	aliasmodel_draw_instructions_t* instr = &alias_draw_instructions[type];
 	GLint mode = (type == aliasmodel_draw_shells || type == aliasmodel_draw_postscene_shells ? EZQ_ALIAS_MODE_SHELLS : EZQ_ALIAS_MODE_NORMAL);
-	unsigned int extra_offset = 0;
-	int i, call_start;
 	qbool translucent = (type != aliasmodel_draw_std && type != aliasmodel_draw_postscene_additive);
 	qbool additive = (type == aliasmodel_draw_postscene_additive);
 	qbool shells = (type == aliasmodel_draw_shells || type == aliasmodel_draw_postscene_shells);
-	qbool no_base_instance = !GL_Supported(R_SUPPORT_INSTANCED_RENDERING);
 
-	if (!instr->num_calls || !GLM_CompileAliasModelProgram()) {
+	if (!GLM_HasAliasModelCalls(type) || !GLM_CompileAliasModelProgram()) {
 		return;
-	}
-
-	if (!no_base_instance) {
-		buffers.Bind(r_buffer_aliasmodel_drawcall_indirect);
-		extra_offset = buffers.BufferOffset(r_buffer_aliasmodel_drawcall_indirect);
 	}
 
 	R_ProgramUse(r_program_aliasmodel);
 	R_SetAliasModelUniforms(mode);
+	if (R_TextureReferenceIsValid(aliasmodel_pose_texture)) {
+		renderer.TextureUnitBind(TEXTURE_UNIT_POSES, aliasmodel_pose_texture);
+	}
 	// We have prepared the draw calls earlier in the frame so very trival logic here
 	if (r_refdef2.drawCaustics) {
 		renderer.TextureUnitBind(TEXTURE_UNIT_CAUSTICS, underwatertexture);
@@ -542,89 +757,29 @@ static void GLM_RenderPreparedEntities(aliasmodel_draw_type_t type)
 	// Depth pre-pass to make viewmodel look good.
 	if (type == aliasmodel_draw_postscene) {
 		GLM_StateBeginAliasModelZPassBatch();
-		call_start = 0;
-		for (i = 0; i < instr->num_calls; ++i) {
-			if (no_base_instance) {
-				call_start += GLM_DrawAliasModelsNoBaseInstance(instr, call_start, i);
-			}
-			else {
-				GL_MultiDrawArraysIndirect(
-					GL_TRIANGLES,
-					(const void*)(uintptr_t)(instr->indirect_buffer_offset + extra_offset),
-					instr->num_cmds[i],
-					0
-				);
-			}
-		}
+		GLM_DrawPreparedAliasCalls(type, false);
 	}
 
 	GLM_StateBeginAliasModelBatch(translucent, additive);
-	call_start = 0;
-	for (i = 0; i < instr->num_calls; ++i) {
-		if (!shells && instr->num_textures[i]) {
-			renderer.TextureUnitMultiBind(TEXTURE_UNIT_MATERIAL, instr->num_textures[i], instr->bound_textures[i]);
-		}
+	GLM_DrawPreparedAliasCalls(type, !shells);
 
-		if (no_base_instance) {
-			call_start += GLM_DrawAliasModelsNoBaseInstance(instr, call_start, i);
-		}
-		else {
-			GL_MultiDrawArraysIndirect(
-				GL_TRIANGLES,
-				(const void*)(uintptr_t)(instr->indirect_buffer_offset + extra_offset),
-				instr->num_cmds[i],
-				0
-			);
-		}
-	}
-
-	if (type == aliasmodel_draw_std && alias_draw_instructions[aliasmodel_draw_outlines_spec].num_calls) {
-		instr = &alias_draw_instructions[aliasmodel_draw_outlines_spec];
-
+	if (type == aliasmodel_draw_std && GLM_HasAliasModelCalls(aliasmodel_draw_outlines_spec)) {
 		R_TraceEnterNamedRegion("GLM_DrawOutlineBatch");
 		R_SetAliasModelUniforms(EZQ_ALIAS_MODE_OUTLINES_SPEC);
 
 		R_ApplyRenderingState(r_state_aliasmodel_outline_spec);
 
-		call_start = 0;
-		for (i = 0; i < instr->num_calls; ++i) {
-			if (no_base_instance) {
-				call_start += GLM_DrawAliasModelsNoBaseInstance(instr, call_start, i);
-			}
-			else {
-				GL_MultiDrawArraysIndirect(
-						GL_TRIANGLES,
-						(const void*)(uintptr_t)(instr->indirect_buffer_offset + extra_offset),
-						instr->num_cmds[i],
-						0
-				);
-			}
-		}
+		GLM_DrawPreparedAliasCalls(aliasmodel_draw_outlines_spec, false);
 		R_TraceLeaveNamedRegion();
 	}
 
-	if (type == aliasmodel_draw_std && alias_draw_instructions[aliasmodel_draw_outlines].num_calls) {
-		instr = &alias_draw_instructions[aliasmodel_draw_outlines];
-
+	if (type == aliasmodel_draw_std && GLM_HasAliasModelCalls(aliasmodel_draw_outlines)) {
 		R_TraceEnterNamedRegion("GLM_DrawOutlineBatch");
 		R_SetAliasModelUniforms(EZQ_ALIAS_MODE_OUTLINES);
 
 		GLM_StateBeginAliasOutlineBatch();
 
-		call_start = 0;
-		for (i = 0; i < instr->num_calls; ++i) {
-			if (no_base_instance) {
-				call_start += GLM_DrawAliasModelsNoBaseInstance(instr, call_start, i);
-			}
-			else {
-				GL_MultiDrawArraysIndirect(
-					GL_TRIANGLES,
-					(const void*)(uintptr_t)(instr->indirect_buffer_offset + extra_offset),
-					instr->num_cmds[i],
-					0
-				);
-			}
-		}
+		GLM_DrawPreparedAliasCalls(aliasmodel_draw_outlines, false);
 		R_TraceLeaveNamedRegion();
 	}
 }
@@ -645,8 +800,40 @@ void GLM_DrawAliasModelPostSceneBatches(void)
 
 void GLM_InitialiseAliasModelBatches(void)
 {
-	alias_draw_count = 0;
-	memset(alias_draw_instructions, 0, sizeof(alias_draw_instructions));
+	aliasmodel_batch_t* batch;
+	int i;
+	for (batch = &first_alias_batch; batch; batch = batch->next) {
+		batch->count = 0;
+		for (i = 0; i < aliasmodel_draw_max; ++i) {
+			aliasmodel_draw_instructions_t* instr = &batch->instructions[i];
+			instr->num_calls = instr->current_call = instr->total_cmds = 0;
+		}
+	}
+	alias_batch = &first_alias_batch;
+	bound_alias_batch = NULL;
+}
+
+// Release retained CPU batches at map/model recreation and renderer shutdown.
+void GLM_FreeAliasModelBatches(void)
+{
+	aliasmodel_batch_t* batch = &first_alias_batch;
+	while (batch) {
+		aliasmodel_batch_t* next = batch->next;
+		int i;
+		for (i = 0; i < aliasmodel_draw_max; ++i) {
+			Q_free(batch->instructions[i].calls);
+		}
+		if (batch != &first_alias_batch) {
+			Q_free(batch);
+		}
+		batch = next;
+	}
+	Q_free(alias_model_upload);
+	Q_free(alias_indirect_upload);
+	alias_model_upload_capacity = alias_indirect_upload_capacity = 0;
+	memset(&first_alias_batch, 0, sizeof(first_alias_batch));
+	alias_batch = &first_alias_batch;
+	bound_alias_batch = NULL;
 }
 
 void GLM_AliasModelShadow(entity_t* ent)

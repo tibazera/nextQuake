@@ -130,6 +130,8 @@ void R_TexturesInvalidateAllReferences(void)
 {
 	int i;
 
+	CL_SpraysInvalidateRendererTextures();
+
 	for (i = 1; i < MAX_MODELS; ++i) {
 		R_ClearModelTextureReferences(cl.model_precache[i], true);
 	}
@@ -339,7 +341,9 @@ void R_DeleteTextures(void)
 #ifdef RENDERER_OPTION_MODERN_OPENGL
 	{
 		extern texture_ref particletexture_array;
+		extern texture_ref aliasmodel_pose_texture;
 		R_TextureReferenceInvalidate(particletexture_array);
+		R_TextureReferenceInvalidate(aliasmodel_pose_texture);
 	}
 #endif
 

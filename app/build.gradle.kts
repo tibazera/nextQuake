@@ -50,6 +50,7 @@ android {
                     "-DRENDERER_CLASSIC_OPENGL=OFF",
                     "-DRENDERER_MODERN_OPENGL=OFF",
                     "-DRENDERER_VULKAN=ON",
+                    "-DENABLE_SPEEX=ON",
                     // check_ipo_supported() fails for this NDK/Clang toolchain under
                     // AGP's externalNativeBuild (CMakeLists.txt's ENABLE_LTO default is
                     // ON and turns that failure into a hard configure-time

@@ -89,9 +89,9 @@ cvar_t  sv_showdrop    = {"sv_showdrop", "0"};
 
 #ifdef SERVERONLY
 #define CHAN_IDENTIFIER(sockType) " [s]"
-#define ShowPacket(src,packet_type) (showpackets.integer == 1 || showpackets.integer == packet_type)
-#define ShowDrop(src) (showdrop.integer)
-#elif CLIENTONLY
+#define ShowPacket(src,packet_type) (showpackets.value == 1 || showpackets.value == packet_type)
+#define ShowDrop(src) (showdrop.value)
+#elif defined(CLIENTONLY)
 #define CHAN_IDENTIFIER(sockType) " [c]"
 #define ShowPacket(src,packet_type) (showpackets.integer == 1 || showpackets.integer == packet_type)
 #define ShowDrop(src) (showdrop.integer)
@@ -122,6 +122,17 @@ static qbool ShowDrop(netsrc_t src)
 
 #define PACKET_SENDING 2
 #define PACKET_RECEIVING 3
+
+static double Netchan_PacketLogTime(void)
+{
+#ifdef SERVERONLY
+	return curtime;
+#else
+	// Keep packet diagnostics out of client print triggers.
+	Print_flags[Print_current] |= PR_TR_SKIP;
+	return cls.demopackettime;
+#endif
+}
 
 /*
 ===============
@@ -274,13 +285,14 @@ tries to send an unreliable message to a connection, and handles the
 transmition / retransmition of the reliable messages.
 
 A 0 length will still generate a packet and deal with the reliable messages.
+Returns whether the unreliable payload was included alongside reliable data.
 ================
 */
-void Netchan_Transmit (netchan_t *chan, int length, byte *data)
+qbool Netchan_Transmit (netchan_t *chan, int length, byte *data)
 {
 	sizebuf_t send;
 	byte send_buf[MAX_MSGLEN + PACKET_HEADER];
-	qbool send_reliable;
+	qbool send_reliable, included;
 	unsigned w1, w2;
 	int i;
 	static double last_error_time = 0;
@@ -292,7 +304,7 @@ void Netchan_Transmit (netchan_t *chan, int length, byte *data)
 			Con_Printf ("%s:Outgoing message overflow\n", NET_AdrToString (chan->remote_address));
 			last_error_time = curtime;
 		}
-		return;
+		return false;
 	}
 
 	// if the remote side dropped the last reliable message, resend it
@@ -313,8 +325,8 @@ void Netchan_Transmit (netchan_t *chan, int length, byte *data)
 	// write the packet header
 	SZ_Init (&send, send_buf, min(chan->message.maxsize + PACKET_HEADER, (int)sizeof(send_buf)));
 
-	w1 = chan->outgoing_sequence | (send_reliable<<31);
-	w2 = chan->incoming_sequence | (chan->incoming_reliable_sequence<<31);
+	w1 = chan->outgoing_sequence | ((unsigned)send_reliable << 31);
+	w2 = chan->incoming_sequence | ((unsigned)chan->incoming_reliable_sequence << 31);
 
 	chan->outgoing_sequence++;
 
@@ -334,7 +346,8 @@ void Netchan_Transmit (netchan_t *chan, int length, byte *data)
 	}
 
 	// add the unreliable part if space is available
-	if (send.maxsize - send.cursize >= length) {
+	included = send.maxsize - send.cursize >= length;
+	if (included) {
 		SZ_Write(&send, data, length);
 	}
 
@@ -366,11 +379,8 @@ void Netchan_Transmit (netchan_t *chan, int length, byte *data)
 #endif
 
 	if (ShowPacket(chan->sock, PACKET_SENDING)) {
-#ifndef SERVERONLY
-		Print_flags[Print_current] |= PR_TR_SKIP;
-#endif
 		Con_Printf ("%.1f --> s=%i(%i) a=%i(%i) %i%s\n"
-		            , cls.demopackettime * 1000, chan->outgoing_sequence
+		            , Netchan_PacketLogTime() * 1000, chan->outgoing_sequence
 		            , send_reliable
 		            , chan->incoming_sequence
 		            , chan->incoming_reliable_sequence
@@ -378,6 +388,7 @@ void Netchan_Transmit (netchan_t *chan, int length, byte *data)
 		);
 	}
 
+	return included;
 }
 
 /*
@@ -410,15 +421,12 @@ qbool Netchan_Process (netchan_t *chan)
 	reliable_message = sequence >> 31;
 	reliable_ack = sequence_ack >> 31;
 
-	sequence &= ~(1 << 31);
-	sequence_ack &= ~(1 << 31);
+	sequence &= ~(1u << 31);
+	sequence_ack &= ~(1u << 31);
 
 	if (ShowPacket(chan->sock, PACKET_RECEIVING)) {
-#ifndef SERVERONLY
-		Print_flags[Print_current] |= PR_TR_SKIP;
-#endif
 		Con_Printf ("%.1f <-- s=%i(%i) a=%i(%i) %i%s\n"
-		            , cls.demopackettime * 1000, sequence
+		            , Netchan_PacketLogTime() * 1000, sequence
 		            , reliable_message
 		            , sequence_ack
 		            , reliable_ack

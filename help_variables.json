@@ -868,6 +868,32 @@
       "group-id": "9",
       "type": "float"
     },
+    "cl_autohop": {
+      "default": "0",
+      "desc": "When enabled, player will hop automatically when holding down jump button.",
+      "group-id": "8",
+      "type": "boolean"
+    },
+    "cl_autoshownick": {
+      "default": "0",
+      "desc": "Enable / disable automatically triggering shownick on teammates if they are in your crosshairs. Needs 'teammate' in tp_point list.",
+      "group-id": "8",
+      "type": "integer",
+      "values": [
+        {
+          "description": "No auto shownick.",
+          "name": "0"
+        },
+        {
+          "description": "Trigger `/shownick` when teammate is in crosshairs.",
+          "name": "1"
+        },
+        {
+          "description": "Trigger `/shownick 1` when teammate is in crosshairs.",
+          "name": "2"
+        }
+      ]
+    },
     "cl_backpackfilter": {
       "default": "0",
       "group-id": "8",
@@ -1223,25 +1249,12 @@
       "group-id": "0",
       "type": "boolean"
     },
-    "cl_delay_packet": {
+    "cl_delay_input": {
       "default": "0",
-      "desc": "Client will delay incoming and outgoing packets, allowing user to increase his ping in the game.",
-      "group-id": "21",
-      "remarks": "Specified in ms. If delay is 20ms, incoming packets will be delayed by 10ms, outgoing packets too. It's preferred to use the least value that gives the desired ping.",
-      "type": "integer"
-    },
-    "cl_delay_packet_deviation": {
-      "default": "0",
-      "desc": "Allows random deviation to be added to /cl_delay_packet delay.",
-      "group-id": "21",
-      "remarks": "Specified in ms.  Makes /cl_delay_packet better simulate high-ping connections.",
-      "type": "integer"
-    },
-    "cl_delay_packet_target": {
-      "default": "0",
-      "desc": "Targets a particular ping, rather than specifying the additional delay.\nAdds half the ping to the outgoing packet and the remainder to incoming.",
-      "group-id": "21",
-      "type": "integer"
+      "desc": "Delays mouse input (look position and button presses) by the specified number of milliseconds.\nUseful for simulating input lag.",
+      "group-id": "11",
+      "remarks": "Specified in ms. Maximum delay is 1000ms. Mouse wheel events are also delayed.",
+      "type": "float"
     },
     "cl_demoPingInterval": {
       "default": "5",
@@ -1410,6 +1423,13 @@
       "remarks": "Sign of the value is ignored.",
       "type": "float"
     },
+    "cl_easyaircontrol": {
+      "default": "0",
+      "desc": "When greater than 0, this modifies your input keys held\nto make air control beeline to your held direction.",
+      "group-id": "9",
+      "remarks": "Only useful at values of 0 or [45-90], recommend 62.5 if not 0.\nOnly works during prewar.",
+      "type": "float"
+    },
     "cl_fp_messages": {
       "default": "4",
       "desc": "This variable is used in conjunction with the variable \"cl_fp_persecond\" to define when the floodprot protection should be triggered (if \"cl_floodprot\" is set to \"1\").",
@@ -1560,20 +1580,28 @@
         }
       ]
     },
-    "cl_iDrive": {
-      "default": "0",
-      "desc": "Emulates \"strafe script\". When turned on, you will always change direction instead of stopping when holding opposing movement keys +moveleft and +moveright, or +forward and +back.",
+    "cl_socd": {
+      "default": "1",
+      "desc": "Determines movement behavior when holding opposing directional keys.",
       "group-id": "9",
-      "remarks": "Reported in your f_ruleset reply with the '+i' flag.\nCan not be changed during a match.",
-      "type": "boolean",
+      "remarks": "",
+      "type": "integer",
       "values": [
         {
-          "description": "Pressing keys for both directions will stop movement on that axis.",
-          "name": "false"
+          "description": "Legacy behavior (no priority)",
+          "name": "0"
         },
         {
-          "description": "Auto-releases one of the keys when both directions are pressed.",
-          "name": "true"
+          "description": "Last Input Priority",
+          "name": "1"
+        },
+        {
+          "description": "Absolute Priority: moveleft",
+          "name": "2"
+        },
+        {
+          "description": "Absolute Priority: moveright",
+          "name": "3"
         }
       ]
     },
@@ -1682,6 +1710,12 @@
       "desc": "Rotating models bob up and down like in Quake3.",
       "group-id": "8",
       "type": "boolean"
+    },
+    "cl_model_height": {
+      "default": "0",
+      "desc": "Sets height of models. Values from 0 to 10 accepted.",
+      "group-id": "8",
+      "type": "integer"
     },
     "cl_movespeedkey": {
       "default": "2.0",
@@ -2069,9 +2103,19 @@
     },
     "cl_nopred_weapon": {
       "default": "0",
-      "desc": "Disables the antilag 1 client-side weapon prediction (predicted weapon firing, sounds, projectiles and beams) even when the server supports it.",
+      "desc": "Disables weapon prediction for your character",
       "group-id": "21",
-      "type": "boolean"
+      "type": "boolean",
+      "values": [
+        {
+          "description": "Predict weapons",
+          "name": "false"
+        },
+        {
+          "description": "Don't predict weapons",
+          "name": "true"
+        }
+      ]
     },
     "cl_novweps": {
       "default": "0",
@@ -2225,6 +2269,23 @@
       "group-id": "21",
       "type": "boolean"
     },
+    "cl_pext_ezcsqc": {
+      "default": "1",
+      "desc": "Enables the native CSQC/EZCSQC protocol path for server-authored weapon and projectile prediction. Supported servers negotiate the MVD EZCSQC extension before the client enables the FTE CSQC transport for weapon definitions, weapon timing, sounds, and projectile state.",
+      "group-id": "21",
+      "remarks": "You must reconnect to the server for changes to take effect.",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "Use legacy prediction extensions or normal server projectiles.",
+          "name": "0"
+        },
+        {
+          "description": "Advertise native EZCSQC support and use it only when the server negotiates the EZCSQC payload contract.",
+          "name": "1"
+        }
+      ]
+    },
     "cl_pext_floatcoords": {
       "default": "1",
       "desc": "If set, enable support for FTE's floating point coordinate protocol extension.",
@@ -2280,6 +2341,19 @@
         }
       ]
     },
+    "cl_pext_replacementdeltas": {
+      "default": "1",
+      "desc": "Request FTE replacement deltas when connecting to a server.",
+      "group-id": "21",
+      "remarks": "Applies to new connections. Disabling this does not change an already negotiated connection.",
+      "type": "boolean"
+    },
+    "cl_pext_scale": {
+      "default": "1",
+      "desc": "If set, enable support for FTE's entity scale protocol extension.\nAllows the server to scale models.",
+      "group-id": "21",
+      "type": "boolean"
+    },
     "cl_pext_serversideweapon": {
       "default": "0",
       "desc": "When 1, requests the MVD PEXT1 server-side weapon selection extension during connect; if the server does not support it, weapon scripts fall back to client-side execution.",
@@ -2315,6 +2389,19 @@
       "desc": "Amount of updates the client will send/receive while being spectator.\nLower values make the client smooth-out the field of view movement greatly.",
       "group-id": "8",
       "remarks": "This can increase your ping (only) when you are a spectator.",
+      "type": "integer"
+    },
+    "cl_ping": {
+      "default": "0",
+      "desc": "Targets a particular ping.\nSplits the required artificial delay between outgoing and incoming packets.",
+      "group-id": "21",
+      "type": "integer"
+    },
+    "cl_ping_dev": {
+      "default": "0",
+      "desc": "Allows random deviation to be added to cl_ping delay.",
+      "group-id": "21",
+      "remarks": "Specified in ms.  Makes cl_ping better simulate unstable high-ping connections.",
       "type": "integer"
     },
     "cl_pitchspeed": {
@@ -2397,11 +2484,33 @@
         }
       ]
     },
-    "cl_predict_jump": {
-      "default": "1",
-      "desc": "With weapon prediction active, plays your own jump sound immediately and ignores the server-sent one.",
+    "_cl_predict_interp": {
+      "default": "0",
+      "desc": "Draws other players gliding smoothly towards a predicted position on each server update, instead of jumping to a new prediction every update.",
       "group-id": "21",
-      "type": "boolean"
+      "type": "boolean",
+      "remarks": "Needs cl_predict_players 1. Overrides cl_predict_lerp and cl_predict_scale. Only affects other players, not your own movement. Movement collision prediction still uses normal prediction."
+    },
+    "cl_predict_lerp": {
+      "default": "1",
+      "desc": "Enables smoothing of prediction corrections for remote players.",
+      "group-id": "21",
+      "type": "integer",
+      "remarks": "Only affects other players, not your own movement.",
+      "values": [
+        {
+          "description": "Disabled",
+          "name": "0"
+        },
+        {
+          "description": "Linear decay (faster)",
+          "name": "1"
+        },
+        {
+          "description": "Exponential decay (smoother)",
+          "name": "2"
+        }
+      ]
     },
     "cl_predict_players": {
       "default": "1",
@@ -2419,23 +2528,134 @@
         }
       ]
     },
+    "cl_debug_remote_prediction_errors": {
+      "default": "0",
+      "desc": "Prints prediction errors for other players when the error distance exceeds this threshold. Set to 0 to disable, or any positive value to set the threshold in units.",
+      "group-id": "21",
+      "type": "float",
+      "min-value": 0,
+      "remarks": "Useful for debugging player prediction issues. Shows player name and error distance."
+    },
+    "cl_debug_local_prediction_errors": {
+      "default": "0",
+      "desc": "Prints local client prediction errors when the error distance exceeds this threshold. Set to 0 to disable, or any positive value to set the threshold in units.",
+      "group-id": "21",
+      "type": "float",
+      "min-value": 0,
+      "remarks": "Useful for debugging local prediction smoothing issues. Shows local prediction error distance."
+    },
+    "cl_predict_scale": {
+      "default": "1",
+      "desc": "Scales player prediction based on velocity to reduce jitter during rapid direction changes. At speeds below the server maxspeed, prediction time is reduced to minimize overcorrection when players quickly change direction.",
+      "group-id": "21",
+      "type": "integer",
+      "values": [
+        {
+          "description": "Disabled - full prediction at all speeds",
+          "name": "0"
+        },
+        {
+          "description": "Enabled",
+          "name": "1"
+        }
+      ]
+    },
+    "cl_predict_buffer": {
+      "default": "1",
+      "desc": "This variable controls how many frames will be buffered before weapon and sound prediction is used.\n\nHigher values will result in larger latency before seeing/hearing your weapon fire,\nbut with less prediction errors.",
+      "group-id": "21",
+      "type": "integer"
+    },
+    "cl_predict_sound": {
+      "default": "1",
+      "desc": "This variable controls prediction of local movement feedback sounds, including jump, landing, and water transition sounds.",
+      "group-id": "21",
+      "type": "boolean"
+    },
+    "cl_predict_beam": {
+      "default": "1",
+      "desc": "This variable controls EZCSQC shaft beam prediction, which can misbehave in water.",
+      "group-id": "21",
+      "type": "boolean"
+    },
+    "cl_predict_legacy": {
+      "default": "0",
+      "desc": "When using the native CSQC/EZCSQC prediction path with sv_antilag 1, delay predicted weapon effects only by the local latency that exceeds the matching server rewind horizon. Instant/hitscan effects use the hitscan horizon; projectile effects use the projectile horizon. This mimics legacy antilag prediction timing for high-latency clients.",
+      "group-id": "21",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "Predict CSQC weapon sounds and projectiles immediately.",
+          "name": "0"
+        },
+        {
+          "description": "Use legacy-style delayed CSQC prediction beyond the compensation horizon.",
+          "name": "1"
+        }
+      ]
+    },
     "cl_predict_projectiles": {
       "default": "1",
-      "desc": "With weapon prediction active, spawns your own nails, grenades and rockets immediately as locally simulated projectiles, which are merged with the server's projectiles when they arrive.",
+      "desc": "This variable controls EZCSQC projectile prediction, which can cause confusion if you die at the same time you shoot.",
       "group-id": "21",
+      "type": "integer",
+      "values": [
+        {
+          "description": "Disable projectile prediction.",
+          "name": "0"
+        },
+        {
+          "description": "Predict projectiles only when server projectile compensation is active (sv_antilag 1).",
+          "name": "1"
+        },
+        {
+          "description": "Force EZCSQC projectile prediction on regardless of the server antilag mode.",
+          "name": "2"
+        }
+      ]
+    },
+    "cl_predict_explosions": {
+      "default": "1",
+      "desc": "This variable controls client prediction of local own-rocket explosion effects, audio, and movement kick.",
+      "group-id": "21",
+      "remarks": "Depends on cl_predict_projectiles to be enabled for full functionality.",
       "type": "boolean"
     },
     "cl_predict_smoothview": {
       "default": "1",
-      "desc": "With weapon prediction active, smooths out prediction error corrections of your view position instead of snapping. Values towards 2 decay the error faster, values towards 0.1 slower; 0 disables smoothing.",
+      "desc": "This variable determines how smoothly predicted and true positions will be blended when desynchronized from knockback or packet-loss.",
       "group-id": "21",
-      "type": "float"
+      "type": "float",
+      "values": [
+        {
+          "description": "disables smoothing (behavior prior to EzQuake 3.6)",
+          "name": "0"
+        },
+        {
+          "description": "enables smoothing, higher is smoother, lower is closer to true position on the server.",
+          "name": "0.1 to 2"
+        }
+      ]
     },
     "cl_predict_weaponsound": {
       "default": "1",
-      "desc": "With weapon prediction active, plays your own weapon sounds immediately and ignores the server-sent ones. 0 disables, 1 predicts all weapon sounds, higher values are a bitmask excluding specific weapons from prediction: 2 axe, 4 shotgun/coilgun, 8 super shotgun, 16 nailgun, 32 super nailgun, 64 grenade launcher, 128 rocket launcher, 256 lightning gun.",
+      "desc": "This variable controls when EZCSQC weapon sounds will be predicted.",
       "group-id": "21",
-      "type": "integer"
+      "type": "integer",
+      "values": [
+        {
+          "description": "Disable weapon sound prediction.",
+          "name": "0"
+        },
+        {
+          "description": "(default) Predict weapon sounds when sv_antilag is 1.",
+          "name": "1"
+        },
+        {
+          "description": "Force weapon sound prediction on regardless of sv_antilag mode.",
+          "name": "2"
+        }
+      ]
     },
     "cl_proxyaddr": {
       "default": "",
@@ -2460,7 +2680,7 @@
       ]
     },
     "cl_remote_capabilities": {
-      "default": "+attack,-attack,alias,bf,changing,cmd,color,download,exec,fullserverinfo,impulse,infoset,ktx_infoset,ktx_sinfoset,nextul,on_admin,on_connect,on_connect_ctf,on_connect_ffa,on_enter,on_enter_ctf,on_enter_ffa,on_matchend,on_matchstart,on_observe,on_observe_ctf,on_observe_ffa,on_spec_enter,on_spec_enter_ctf,on_spec_enter_ffa,on_spec_matchend,on_spec_matchstart,on_unadmin,packet,play,rate,reconnect,say,sinfoset,skin,skins,team,tempalias,track,wait",
+      "default": "+attack,-attack,alias,bf,changing,cmd,color,download,exec,fullserverinfo,impulse,infoset,ktx_infoset,ktx_sinfoset,nextul,on_admin,on_connect,on_connect_ctf,on_connect_ffa,on_enter,on_enter_ctf,on_enter_ffa,on_matchend,on_matchstart,on_observe,on_observe_ctf,on_observe_ffa,on_spec_enter,on_spec_enter_ctf,on_spec_enter_ffa,on_spec_matchend,on_spec_matchstart,on_unadmin,packet,play,rate,reconnect,say,sinfoset,skin,skins,team,tempalias,track,v_cshift,wait",
       "desc": "This variable controls which commands and variables a server is allowed to execute or set on the client. Input a comma-separated list of commands and variables to toggle access. The default values are adapted for KTX use.",
       "group-id": "9",
       "type": "string"
@@ -2501,6 +2721,76 @@
       "group-id": "53",
       "type": "float"
     },
+    "cl_spray_show": {
+      "default": "0.5",
+      "desc": "Controls the local display opacity of spray decals.",
+      "group-id": "50",
+      "remarks": "Set to 0 to hide all sprays, or use partial values to control opacity.",
+      "type": "float"
+    },
+    "cl_spray_debug": {
+      "default": "0",
+      "desc": "Prints spray network debug information when spray data is sent to or received from the server.",
+      "group-id": "50",
+      "remarks": "Includes image hash, ids, dimensions, cache hits, and whether a spray used metadata only or a full pixel payload.",
+      "type": "integer"
+    },
+    "cl_spray_colorize": {
+      "default": "",
+      "desc": "Colorizes all spray decals to the specified RGB color. Does not affect how others see the image.",
+      "group-id": "50",
+      "remarks": "Example: \"100 200 100\" gives sprays a green tint.",
+      "type": "string"
+    },
+    "cl_spray_distance": {
+      "default": "512",
+      "desc": "Maximum distance, in map units, that the spray command traces from your view before placing a spray.",
+      "group-id": "50",
+      "remarks": "",
+      "type": "float"
+    },
+    "cl_spray_image": {
+      "default": "spray",
+      "desc": "Filename of image to be used for spray, with extension omitted.",
+      "group-id": "50",
+      "remarks": "",
+      "type": "string"
+    },
+    "cl_spray_image_path": {
+      "default": "sprays",
+      "desc": "Directory, relative to the game folder, where spray images are loaded from.",
+      "group-id": "50",
+      "remarks": "The default value loads images from qw/sprays.",
+      "type": "string"
+    },
+    "cl_spray_preview_alpha": {
+      "default": "0.125",
+      "desc": "Opacity used for the +spray preview.",
+      "group-id": "50",
+      "remarks": "",
+      "type": "float"
+    },
+    "cl_spray_reject_sound": {
+      "default": "builtin/reject.flac",
+      "desc": "Sound played locally when a spray command is rejected.",
+      "group-id": "50",
+      "remarks": "Set to an empty string to disable the reject sound.",
+      "type": "string"
+    },
+    "cl_spray_sound": {
+      "default": "builtin/spray.flac",
+      "desc": "Sound played from the spray location when a spray decal is placed.",
+      "group-id": "50",
+      "remarks": "Set to an empty string to disable the placement sound.",
+      "type": "string"
+    },
+    "cl_spray_size": {
+      "default": "64",
+      "desc": "Maximum displayed axis size, in map units, of newly placed spray decals.",
+      "group-id": "50",
+      "remarks": "This affects the displayed decal size on the map, not the source image dimensions. Aspect ratio is preserved.",
+      "type": "float"
+    },
     "cl_safestrafe": {
       "default": "0",
       "desc": "Enables safestrafe mode in client regardless of server enforcement.",
@@ -2521,6 +2811,50 @@
           "name": "2+"
         }
       ]
+    },
+    "cl_safestrafe_print": {
+      "default": "0",
+      "desc": "Prints the number of frames between left/right direction changes.",
+      "group-id": "9",
+      "type": "integer",
+      "values": [
+        {
+          "description": "Disabled",
+          "name": "0 "
+        },
+        {
+          "description": "Enabled",
+          "name": "1 "
+        }
+      ]
+    },
+    "cl_safeswitch": {
+      "default": "0",
+      "desc": "Switch away from LG when entering water. Mostly useful in CA/Wipeout modes where discharging has no effect on enemy.",
+      "group-id": "49",
+      "remarks": "Will select weapons according to your specified weapon order. You can also set a custom order using cl_safeswitch_order.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "Disabled",
+          "name": "0"
+        },
+        {
+          "description": "Enabled",
+          "name": "1"
+        },
+        {
+          "description": "Enabled only during CA/Wipeout",
+          "name": "2"
+        }
+      ]
+    },
+    "cl_safeswitch_order": {
+      "default": "",
+      "desc": "Sets a custom weapon order for cl_safeswitch (e.g., \"5 3 2 1\").",
+      "group-id": "49",
+      "remarks": "Leave blank to use the order from your previous weapon selection.",
+      "type": "string"
     },
     "cl_savehistory": {
       "default": "1",
@@ -2591,6 +2925,23 @@
         }
       ]
     },
+    "cl_sessions": {
+      "default": "1",
+      "desc": "Enables sessions (several server connections in one window). Read at startup, restart the client after changing it. With 0 the client runs as a single process; on Windows this lets capture tools that hook the game process, such as OBS Game Capture, see the game.",
+      "group-id": "9",
+      "type": "boolean",
+      "values": [
+        { "description": "single process, no sessions", "name": "false" },
+        { "description": "sessions enabled", "name": "true" }
+      ]
+    },
+    "cl_session_hotkeys": {
+      "default": "1",
+      "desc": "Enable Ctrl+1 through Ctrl+9 on the top-row number keys to create or select sessions.",
+      "group-id": "9",
+      "remarks": "Does not change vid_grab_keyboard; operating-system shortcuts may take precedence. Additional Alt, Shift, or Windows modifiers bypass these shortcuts.",
+      "type": "boolean"
+    },
     "cl_shownet": {
       "default": "0",
       "desc": "This variable toggles the display of current net info.",
@@ -2623,6 +2974,23 @@
       "desc": "Will convert +jump commands to +moveup commands when in liquid (water, lava, slime) and in spectator mode.",
       "group-id": "9",
       "type": "boolean"
+    },
+    "cl_smartspawn": {
+      "default": "0",
+      "desc": "When dead, +attack will spawn and immediately -attack to prevent weapon firing when spawning.",
+      "group-id": "9",
+      "remarks": "Spawning by jumping is preferred. This helps prevent unintentional +attack spawns.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "+attack will spawn and potentially fire weapon",
+          "name": "0"
+        },
+        {
+          "description": "+attack will spawn and not fire weapon",
+          "name": "1"
+        }
+      ]
     },
     "cl_solid_players": {
       "default": "1",
@@ -2667,7 +3035,7 @@
       "default": "1",
       "desc": "Determines if internal server should process packets as soon as received from client.",
       "group-id": "43",
-      "remarks": "Should only affect playing on local server, when cl_delay_packet is enabled.\nRecommend to disable for older mods which fake players (frogbots) and leave enabled for KTX.",
+      "remarks": "Should only affect playing on local server, when cl_ping is enabled.\nRecommend to disable for older mods which fake players (frogbots) and leave enabled for KTX.",
       "type": "boolean"
     },
     "cl_textencoding": {
@@ -2763,11 +3131,34 @@
         }
       ]
     },
+    "cl_voip_bitrate": {
+      "default": "24000",
+      "desc": "Bitrate of your voice in bits per second when sending with Opus (6000 - 64000).",
+      "group-id": "32",
+      "type": "integer"
+    },
     "cl_voip_capturingvol": {
-      "default": "0.5",
+      "default": "1",
       "desc": "Volume multiplier applied while capturing, to avoid your audio from being heard by others.",
       "group-id": "32",
       "type": "integer"
+    },
+    "cl_voip_codec": {
+      "default": "1",
+      "desc": "Codec your voice is sent with. Voice from others is played back in either codec.",
+      "group-id": "32",
+      "remarks": "Clients older than Opus support don't hear Opus voice.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "Speex",
+          "name": "0"
+        },
+        {
+          "description": "Opus",
+          "name": "1"
+        }
+      ]
     },
     "cl_voip_demorecord": {
       "default": "1",
@@ -2850,6 +3241,23 @@
       "group-id": "32",
       "remarks": "See cl_voip_showmeter.",
       "type": "integer"
+    },
+    "cl_voip_test": {
+      "default": "0",
+      "desc": "Plays your own voice back to you as others would hear it, without the network delay, to check your microphone level and noise.",
+      "group-id": "32",
+      "remarks": "Works connected or not. Talk with +voip or cl_voip_send as usual; when connected your voice is still sent.",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "",
+          "name": "false"
+        },
+        {
+          "description": "",
+          "name": "true"
+        }
+      ]
     },
     "cl_voip_vad_delay": {
       "default": "0.3",
@@ -3301,11 +3709,42 @@
         }
       ]
     },
-    "con_margin_left": {
+    "con_highlight_broadcast": {
       "default": "0",
-      "desc": "If set, messages are padded on the left by the number of spaces defined in the variable",
-      "group-id": "47",
-      "type": "integer"
+      "desc": "Console highlighting mode. Will highlight a line in the console which contains a broadcast message.",
+      "group-id": "5",
+      "remarks": "See con_highlight_broadcast_mark.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "No highlighting",
+          "name": "0"
+        },
+        {
+          "description": "Highlighted line will be all white.",
+          "name": "1"
+        },
+        {
+          "description": "Highlighted line will start with the text given in con_highlight_broadcast_mark",
+          "name": "2"
+        },
+        {
+          "description": "Both 1 and 2: highlighted line will be white and start with special text",
+          "name": "3"
+        }
+      ]
+    },
+    "con_highlight_broadcast_mark": {
+      "default": "",
+      "desc": "Specifies the text that will be used to highlight lines with con_highlight_broadcast 2 and 3.",
+      "group-id": "5",
+      "type": "string",
+      "values": [
+        {
+          "description": "This text will be used on the beginning of the highlighted line",
+          "name": "*"
+        }
+      ]
     },
     "con_mm2_only": {
       "default": "0",
@@ -3573,6 +4012,102 @@
       "group-id": "6",
       "remarks": "Maximum value 20. For example, /crosshairsize 0.5 halves the size, and /crosshair 2 doubles it.",
       "type": "float"
+    },
+    "crosshairvec": {
+      "default": "0",
+      "desc": "Use the custom crosshair drawn from the crosshair* shape cvars (lines, gap, rings, dot, outline) instead of a built-in number or a PNG image.",
+      "group-id": "6",
+      "type": "boolean"
+    },
+    "crosshairvec_up": {
+      "default": "0.25",
+      "desc": "Length of the top line of the custom crosshair, as a fraction of the crosshair size. 0 hides the top line. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_down": {
+      "default": "0.25",
+      "desc": "Length of the bottom line of the custom crosshair, as a fraction of the crosshair size. 0 hides the bottom line. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_left": {
+      "default": "0.25",
+      "desc": "Length of the left line of the custom crosshair, as a fraction of the crosshair size. 0 hides the left line. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_right": {
+      "default": "0.25",
+      "desc": "Length of the right line of the custom crosshair, as a fraction of the crosshair size. 0 hides the right line. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_gap": {
+      "default": "0.5",
+      "desc": "Size of the empty gap in the middle of the custom crosshair, before the lines begin, as a fraction of the crosshair size.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_thickness": {
+      "default": "0.125",
+      "desc": "Thickness of the custom crosshair's lines and rings, as a fraction of the crosshair size.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_dot": {
+      "default": "0",
+      "desc": "Diameter of a filled dot in the centre of the custom crosshair, as a fraction of the crosshair size. 0 means no dot. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_ring": {
+      "default": "0.75",
+      "desc": "Radius of a circle drawn around the centre of the custom crosshair, as a fraction of the crosshair size. 0 means no ring. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_innerring": {
+      "default": "0",
+      "desc": "Radius of a second, smaller circle inside the custom crosshair, as a fraction of the crosshair size. 0 means no inner ring. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_rotate": {
+      "default": "0",
+      "desc": "Rotate the custom crosshair's lines clockwise by this many degrees; 45 turns a plus into an X. Full rings and the centre dot are circular, so rotation does not change them, and the ring brackets are aimed separately with crosshairvec_segmentrotate. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_segments": {
+      "default": "0",
+      "desc": "Cut both rings into this many evenly spaced arc segments (brackets) instead of full circles. 0 means full rings. With crosshairvec_segmentrotate 0, 4 places the brackets on the top, bottom, left and right; use crosshairvec_segmentrotate 45 to move them onto the corners, and crosshairvec_segmentgap to size the gaps. A very high count, or a small ring, can leave no room to draw distinct brackets and falls back to a solid ring. Requires crosshairvec 1 and a ring.",
+      "group-id": "6",
+      "type": "integer"
+    },
+    "crosshairvec_segmentgap": {
+      "default": "0.4",
+      "desc": "When crosshairvec_segments is on, the fraction of each segment's slot left empty between brackets, from 0 (brackets touch) to nearly 1 (short ticks). At 0 the brackets meet with only a faint one-pixel join; for a perfectly solid ring use crosshairvec_segments 0 instead. Has no effect when crosshairvec_segments is 0. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_segmentrotate": {
+      "default": "0",
+      "desc": "Rotate the ring brackets clockwise by this many degrees, independently of the lines. With crosshairvec_segments 4, 0 puts the brackets on the top, bottom, left and right and 45 puts them on the corners. Has no effect when crosshairvec_segments is 0. Requires crosshairvec 1.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_outline": {
+      "default": "0.0625",
+      "desc": "Width of an outline drawn around the whole custom crosshair so it stays visible on any background, as a fraction of the crosshair size. 0 means no outline. Its colour is set by crosshairvec_outline_color.",
+      "group-id": "6",
+      "type": "float"
+    },
+    "crosshairvec_outline_color": {
+      "default": "0 0 0 255",
+      "desc": "Colour and opacity of the custom crosshair's outline, given as four numbers R G B A (each 0-255). The default 0 0 0 255 is opaque black; 255 255 255 127 is a white outline at about 50% opacity. Requires crosshairvec 1 and crosshairvec_outline greater than 0.",
+      "group-id": "6",
+      "type": "string"
     },
     "cvar_viewdefault": {
       "default": "1",
@@ -4734,7 +5269,7 @@
     },
     "gl_gamma": {
       "default": "1.0",
-      "desc": "Change gamma.",
+      "desc": "Change gamma. Only applied when vid_software_palette is 1.",
       "group-id": "40",
       "type": "float",
       "values": [
@@ -4743,13 +5278,6 @@
           "name": "*"
         }
       ]
-    },
-    "gl_hwblend": {
-      "default": "0",
-      "desc": "Toggles between OpenGL and Hardware palette changing.",
-      "group-id": "39",
-      "remarks": "1 can be slow on WinNT/2K.",
-      "type": "boolean"
     },
     "gl_inferno_speed": {
       "default": "1000",
@@ -5074,7 +5602,7 @@
     },
     "gl_outline_scale_model": {
       "default": "1",
-      "desc": "Determines the scale of model outlines. Allows values 0 to 1 for rulesets smackdown, smackdrive and qcon, and 0 to 5 for other rulesets.",
+      "desc": "Determines the scale of model outlines. Allows values 0 to 1.",
       "group-id": "35",
       "remarks": "Requires vid_renderer 1",
       "type": "float"
@@ -6464,6 +6992,41 @@
       "desc": "Switches graphical style of armor level.",
       "group-id": "19",
       "type": "float"
+    },
+    "hud_armor_text_color_none": {
+      "desc": "Text color when no armor is equipped (only used with style 1 or 3, format: 0-255 0-255 0-255)",
+      "group-id": "19",
+      "type": "string"
+    },
+    "hud_armor_text_color_ga_low": {
+      "desc": "Text color when low on ga (only used with style 1 or 3, format: 0-255 0-255 0-255)",
+      "group-id": "19",
+      "type": "string"
+    },
+    "hud_armor_text_color_ga_normal": {
+      "desc": "Text color for ga (only used with style 1 or 3, format: 0-255 0-255 0-255)",
+      "group-id": "19",
+      "type": "string"
+    },
+    "hud_armor_text_color_ya_low": {
+      "desc": "Text color when low on ya (only used with style 1 or 3, format: 0-255 0-255 0-255)",
+      "group-id": "19",
+      "type": "string"
+    },
+    "hud_armor_text_color_ya_normal": {
+      "desc": "Text color for ya (only used with style 1 or 3, format: 0-255 0-255 0-255)",
+      "group-id": "19",
+      "type": "string"
+    },
+    "hud_armor_text_color_ra_low": {
+      "desc": "Text color when low on ra (only used with style 1 or 3, format: 0-255 0-255 0-255)",
+      "group-id": "19",
+      "type": "string"
+    },
+    "hud_armor_text_color_ra_normal": {
+      "desc": "Text color for ra (only used with style 1 or 3, format: 0-255 0-255 0-255)",
+      "group-id": "19",
+      "type": "string"
     },
     "hud_armordamage_align": {
       "desc": "Sets armordamage HUD element alignment.",
@@ -12881,7 +13444,7 @@
       ]
     },
     "hud_teaminfo_show_countdown": {
-      "desc": "Shows respawn time instead of powerups during wipeout mode.",
+      "desc": "Shows respawn time instead of powerups during wipeout mode, or a flag indicator for a living flag carrier.",
       "group-id": "19",
       "remarks": "If disabled, countdown can still be displayed by adding %r to /hud_teaminfo_layout",
       "type": "boolean",
@@ -13650,7 +14213,7 @@
     },
     "m_accel_offset": {
       "default": "0",
-      "desc": "Acceleration will not be active until the mouse movement exceeds this speed (counts per millisecond).\nNegative values are supported, which has the effect of causing higher rates of acceleration to happen at lower velocities.",
+      "desc": "Acceleration will not be active until the mouse movement exceeds this speed (counts per millisecond). Only affects Classic curve (m_accel_type 0) for backward compatibility.\nEach curve type has its own offset parameter (e.g., m_accel_linear_offset, m_accel_natural_offset).\nNegative values are supported, which has the effect of causing higher rates of acceleration to happen at lower velocities.",
       "group-id": "11",
       "type": "float"
     },
@@ -13662,7 +14225,193 @@
     },
     "m_accel_senscap": {
       "default": "0",
-      "desc": "Sets an upper limit on the amplified mouse movement. Great for tuning acceleration around lower velocities while still remaining in control of fast motion such as flicking.",
+      "desc": "Global cap on the effective mouse sensitivity that applies after any curve-specific caps. Great for tuning acceleration around lower velocities while still remaining in control of fast motion such as flicking.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_type": {
+      "default": "0",
+      "desc": "Selects the mouse acceleration curve type.\n0 = None (use legacy m_accel calculations)\n1 = Classic (Raw Accel compatible power curve)\n2 = Linear (simple linear acceleration)\n3 = Natural (logarithmic curve with asymptotic limit)\n4 = Jump (step function with optional smoothing)\n5 = Motivity (synchronous/motivity curve)\n6 = Power (simplified power curve)\n7 = Custom (user-defined curve points)",
+      "group-id": "11",
+      "type": "integer"
+    },
+    "m_accel_legacy": {
+      "default": "0",
+      "desc": "When set to 1, uses Raw Accel's legacy calculation for acceleration curves instead of the newer \"gain\" method which calculates acceleration based on accumulated sensitivity changes",
+      "group-id": "11",
+      "type": "boolean"
+    },
+    "m_accel_classic_offset": {
+      "default": "0",
+      "desc": "Speed threshold for Classic curve acceleration to begin (counts per millisecond). Mouse speeds below this value will have no acceleration applied. Takes precedence over m_accel_offset when set.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_classic_accel": {
+      "default": "0.5",
+      "desc": "Acceleration multiplier for Classic curve. Higher values increase the acceleration effect. When set, takes precedence over m_accel for the Classic curve type.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_classic_exponent": {
+      "default": "2.0",
+      "desc": "Power exponent for Classic curve. Values below 2 provide sublinear acceleration, 2 is linear, and above 2 provides exponential acceleration. Takes precedence over m_accel_power when set.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_classic_cap": {
+      "default": "0",
+      "desc": "Maximum multiplier cap for Classic curve. Limits the maximum acceleration applied. Takes precedence over m_accel_senscap when set.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_linear_offset": {
+      "default": "0",
+      "desc": "Speed threshold for Linear curve acceleration to begin (counts per millisecond). Mouse speeds below this value will have no acceleration applied.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_linear_accel": {
+      "default": "0.5",
+      "desc": "Acceleration rate for Linear curve. Determines how much the multiplier increases per unit of speed above the offset.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_linear_cap": {
+      "default": "0",
+      "desc": "Maximum multiplier cap for Linear curve. Limits the maximum acceleration applied.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_natural_offset": {
+      "default": "0",
+      "desc": "Speed threshold for Natural curve acceleration to begin (counts per millisecond). Mouse speeds below this value will have no acceleration applied.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_natural_accel": {
+      "default": "0.5",
+      "desc": "Decay rate for Natural curve. Controls how quickly the acceleration approaches its limit. Higher values reach the limit faster.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_natural_limit": {
+      "default": "2.0",
+      "desc": "Maximum multiplier limit for Natural curve. The acceleration asymptotically approaches this value.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_jump_input": {
+      "default": "5.0",
+      "desc": "Speed threshold for Jump curve (counts per millisecond). When mouse speed exceeds this value, the sensitivity jumps to the output multiplier.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_jump_output": {
+      "default": "2.0",
+      "desc": "Target multiplier for Jump curve. The sensitivity multiplier applied when speed exceeds the input threshold.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_jump_smooth": {
+      "default": "0",
+      "desc": "Smoothing factor for Jump curve transition. When 0, the jump is instantaneous. Higher values create a smoother transition between base and target multiplier.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_sync_speed": {
+      "default": "6.0",
+      "desc": "Synchronous speed for Motivity curve (counts per millisecond). The speed at which the multiplier equals 1.0. Speeds above and below are adjusted based on motivity.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_sync_motivity": {
+      "default": "1.5",
+      "desc": "Motivity factor for synchronous curve. Values above 1 increase sensitivity at high speeds and decrease at low speeds. Values below 1 do the opposite.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_sync_smooth": {
+      "default": "0.5",
+      "desc": "Smoothing factor for Motivity curve transitions. Higher values create smoother transitions around the synchronous speed point.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_sync_gamma": {
+      "default": "1.0",
+      "desc": "Gamma correction for Motivity curve. Adjusts the curve shape, with values above 1 making it more aggressive and below 1 making it gentler.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_sync_min": {
+      "default": "0.1",
+      "desc": "Minimum multiplier limit for Motivity curve. Prevents sensitivity from dropping below this value at low speeds.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_sync_max": {
+      "default": "5.0",
+      "desc": "Maximum multiplier limit for Motivity curve. Caps the maximum sensitivity at high speeds. 0 means no limit.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_power_scale": {
+      "default": "1.0",
+      "desc": "Scale factor for Power curve. Multiplies the final acceleration value.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_power_exponent": {
+      "default": "0.05",
+      "desc": "Power exponent for simplified Power curve. Similar to m_accel_classic_exponent but for the Power curve type.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_power_offset": {
+      "default": "0",
+      "desc": "Speed offset for Power curve (counts per millisecond). Speeds below this value have no acceleration.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_power_cap": {
+      "default": "0",
+      "desc": "Maximum multiplier cap for Power curve. Limits the maximum acceleration applied.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_custom_points": {
+      "default": "",
+      "desc": "Custom curve control points in format 'x1,y1;x2,y2;...'. X values are speeds (counts/ms), Y values are multipliers. The curve interpolates between these points.",
+      "group-id": "11",
+      "type": "string"
+    },
+    "m_accel_smooth": {
+      "default": "0",
+      "desc": "Global input speed smoothing applied before acceleration curves using exp. moving average.\nAffects ALL acceleration types.\n0 = No smoothing (raw input)\n0.1-0.3 = Light smoothing (recommended for jittery mice)\n0.5-0.8 = Heavy smoothing (adds noticeable delay)\n1.0 = Maximum smoothing\nNote: Higher values mean LESS smoothing (more weight to current speed).\nIgnored if m_accel_smooth_halflife is set.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_smooth_halflife": {
+      "default": "0",
+      "desc": "Time-based smoothing using exponential decay (milliseconds).\nOverrides m_accel_smooth when set.\n0 = Disabled (use m_accel_smooth instead)\n5-10 = Light smoothing\n10-20 = Moderate smoothing\n20+ = Heavy smoothing\nProvides framerate-independent smoothing.\nLower values = faster response, higher values = more smoothing.",
+      "group-id": "11",
+      "type": "float"
+    },
+    "m_accel_cap_type": {
+      "default": "0",
+      "desc": "Capping mode for acceleration limits.\n0 = Output cap (limits final multiplier)\n1 = Input cap (limits speed before curve calculation)",
+      "group-id": "11",
+      "type": "integer"
+    },
+    "m_accel_distance_mode": {
+      "default": "0",
+      "desc": "Method for calculating mouse speed from X/Y components.\n0 = Euclidean (most accurate) - diagonal movements are faster\n1 = Separate (NOT IMPLEMENTED - acts same as Euclidean)\n2 = Maximum (most uniform) - all directions same speed",
+      "group-id": "11",
+      "type": "integer"
+    },
+    "m_showspeed": {
+      "default": "0",
+      "desc": "Display real-time mouse speed and acceleration multiplier in the console.\nValues greater than \"0\" act as the speed threshold for reporting.\nUseful for tuning acceleration curve parameters.",
       "group-id": "11",
       "type": "float"
     },
@@ -14099,6 +14848,28 @@
         }
       ]
     },
+    "menu_background": {
+      "default": "1",
+      "desc": "Shows a map in the background of the main menu while disconnected (see menu_background_map), instead of the console.",
+      "group-id": "17",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "console background",
+          "name": "false"
+        },
+        {
+          "description": "map in the background",
+          "name": "true"
+        }
+      ]
+    },
+    "menu_background_map": {
+      "default": "aerowalk ztndm3 dm4 dm6 dm2 dm3 schloss bravado",
+      "desc": "Space separated list of maps for the main menu background, one of those available is picked at random each time the background is loaded. Doors, items and spawn points are taken from the map, the camera tours its spawn points.",
+      "group-id": "17",
+      "type": "string"
+    },
     "menu_botmatch_gamedir": {
       "default": "fbca",
       "desc": "The gamedir that ezQuake will switch to when starting a botmatch through the multiplayer menu.",
@@ -14110,6 +14881,22 @@
       "desc": "If set, starting a botmatch through multiplayer menu will disable features that cause problems for older mods that spawn bots as non-clients.",
       "group-id": "17",
       "type": "boolean"
+    },
+    "menu_classic": {
+      "default": "0",
+      "desc": "Use the classic Quake style menus instead of the new menus. Takes effect after restarting the client.",
+      "group-id": "17",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "new menus",
+          "name": "false"
+        },
+        {
+          "description": "classic menus",
+          "name": "true"
+        }
+      ]
     },
     "menu_ingame": {
       "default": "1",
@@ -14127,6 +14914,56 @@
         }
       ]
     },
+    "menu_news": {
+      "default": "1",
+      "desc": "Shows the What's new card on the main menu home page.",
+      "group-id": "17",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "card hidden",
+          "name": "false"
+        },
+        {
+          "description": "card shown",
+          "name": "true"
+        }
+      ]
+    },
+    "menu_font": {
+      "default": "0",
+      "desc": "Font used by the new menus (Settings > System > Menu Font). All fonts are embedded and licensed under the SIL Open Font License 1.1.",
+      "group-id": "17",
+      "type": "integer",
+      "values": [
+        { "description": "unezQuake (default)", "name": "0" },
+        { "description": "Oxanium", "name": "1" },
+        { "description": "Orbitron", "name": "2" },
+        { "description": "Rajdhani", "name": "3" },
+        { "description": "Chakra Petch", "name": "4" },
+        { "description": "Exo 2", "name": "5" },
+        { "description": "Saira", "name": "6" },
+        { "description": "Titillium Web", "name": "7" },
+        { "description": "Russo One", "name": "8" },
+        { "description": "Share Tech Mono", "name": "9" }
+      ]
+    },
+    "menu_logo": {
+      "default": "1",
+      "desc": "Draws textures/menu/logo (png/tga) as the logo in the menu top bar. Without the image, or with 0, the text logo is used.",
+      "group-id": "17",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "text logo",
+          "name": "false"
+        },
+        {
+          "description": "image logo if available",
+          "name": "true"
+        }
+      ]
+    },
     "menu_marked_bgcolor": {
       "default": "20 20 20 128",
       "desc": "The color of the selected entry in options menu.",
@@ -14136,6 +14973,12 @@
     "menu_marked_fade": {
       "default": "4",
       "desc": "Speed of menu entry highlight flashing. Zero disables the flashing effect.",
+      "group-id": "17",
+      "type": "float"
+    },
+    "menu_scale": {
+      "default": "1",
+      "desc": "Size of the new menus. They scale with the window height, this is applied on top of that (0.5 to 3).",
       "group-id": "17",
       "type": "float"
     },
@@ -15023,6 +15866,13 @@
         }
       ]
     },
+    "qtv_proxyaddr": {
+      "default": "",
+      "desc": "Relay QTV (host:port) to route /qtvplay through.",
+      "group-id": "38",
+      "remarks": "Like cl_proxyaddr but for QTV. Not applied to tcp: or already chained addresses.",
+      "type": "string"
+    },
     "qtv_say_team": {
       "default": "0",
       "group-id": "38",
@@ -15057,6 +15907,13 @@
           "name": "true"
         }
       ]
+    },
+    "qtv_stream_max_queue_size": {
+      "default": "16384",
+      "desc": "Maximum queued data per server-side QTV stream, in KiB.",
+      "group-id": "43",
+      "remarks": "Positive integer from 1 to 2097151; 16384 means 16 MiB. Storage grows on demand. Changes apply immediately; lowering below queued data disconnects only the affected streams. Startup admission also includes a conservative initial-state allowance. File recording and the stream timeout are unchanged.",
+      "type": "integer"
     },
     "qtv_streamport": {
       "default": "0",
@@ -15148,7 +16005,7 @@
       "system-generated": true
     },
     "qws_version": {
-      "default": "0.34-beta",
+      "default": "0.34-beta-RekiFork",
       "group-id": "0",
       "system-generated": true
     },
@@ -15230,6 +16087,12 @@
       "group-id": "8",
       "type": "integer"
     },
+    "r_bouncysparks": {
+      "default": "1",
+      "desc": "Lets scripted particles collide with the world, so effects that ask for it bounce, splash or leave decals. 0 lets particles pass through walls.",
+      "group-id": "36",
+      "type": "boolean"
+    },
     "r_chaticons_alpha": {
       "default": "0.8",
       "desc": "Opacity of chaticons.",
@@ -15252,6 +16115,12 @@
       "desc": "Displays the amount of damage taken recently on the screen above your armour and health.",
       "group-id": "47",
       "type": "float"
+    },
+    "r_decal_noperpendicular": {
+      "default": "1",
+      "desc": "Keeps scripted decals off surfaces at a steep angle to the decal, so a decal on a floor does not run up the adjacent walls.",
+      "group-id": "36",
+      "type": "boolean"
     },
     "r_drawdisc": {
       "default": "1",
@@ -15567,6 +16436,48 @@
         {
           "description": "None",
           "name": "10"
+        }
+      ]
+    },
+    "r_explosion_sparks": {
+      "default": "1",
+      "desc": "Controls whether sparks are displayed in blob explosions (r_explosionType 6).",
+      "group-id": "8",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "Sparks disabled",
+          "name": "0"
+        },
+        {
+          "description": "Sparks enabled",
+          "name": "1"
+        }
+      ]
+    },
+    "r_explosion_scale": {
+      "default": "1",
+      "desc": "Controls the scale/size of blob explosions (r_explosionType 6).",
+      "group-id": "8",
+      "type": "float"
+    },
+    "r_explosion_color": {
+      "default": "90 47 207",
+      "desc": "Sets the RGB color of blob explosions (r_explosionType 6). Format: \"R G B\" where each value is 0-255.",
+      "group-id": "8",
+      "type": "string",
+      "values": [
+        {
+          "description": "Default purple-blue",
+          "name": "90 47 207"
+        },
+        {
+          "description": "Classic blue",
+          "name": "60 100 240"
+        },
+        {
+          "description": "Orange",
+          "name": "255 128 0"
         }
       ]
     },
@@ -16137,6 +17048,92 @@
         }
       ]
     },
+    "r_part_beams": {
+      "default": "1",
+      "desc": "Draws scripted beam effects. 0 hides them.",
+      "group-id": "36",
+      "remarks": "Takes effect when the particle sets are next loaded, for example on map change.",
+      "type": "boolean"
+    },
+    "r_part_contentswitch": {
+      "default": "1",
+      "desc": "Lets scripted effects change, or not spawn, depending on whether they are in water, slime or lava, as the effect defines.",
+      "group-id": "36",
+      "type": "boolean"
+    },
+    "r_part_density": {
+      "default": "1",
+      "desc": "Scales the number of particles that scripted effects spawn.",
+      "group-id": "36",
+      "type": "float"
+    },
+    "r_part_maxdecals": {
+      "default": "8192",
+      "desc": "Maximum number of scripted decal triangles alive at once, from 1 to 65536.",
+      "group-id": "36",
+      "remarks": "Takes effect when the particle pools are next set up: on map change, on demo seek or when scripted effects are switched on.",
+      "type": "integer"
+    },
+    "r_part_maxparticles": {
+      "default": "65536",
+      "desc": "Maximum number of scripted particles alive at once, from 1 to 65536.",
+      "group-id": "36",
+      "remarks": "Takes effect when the particle pools are next set up: on map change, on demo seek or when scripted effects are switched on.",
+      "type": "integer"
+    },
+    "r_part_rain": {
+      "default": "1",
+      "desc": "Lets surfaces emit the scripted particle effect named after their texture, tex_<texture name>, or the effect the map assigns to the texture, for weather such as rain or snow falling from the sky. Needs a particle set that defines such effects.",
+      "group-id": "36",
+      "remarks": "Under rulesets that restrict particles, the surfaces of the world and of the map's own brush entities, such as doors and plats, still emit; those of brush entities that use a separate .bsp model do not.",
+      "type": "boolean"
+    },
+    "r_part_rain_prewarm": {
+      "default": "1",
+      "desc": "Fills a part of the map with the particles its surfaces would have emitted while it was out of view, when it comes into view, so that weather such as rain or snow is already falling there. Only the world's surfaces are prewarmed, not those of brush entities.",
+      "group-id": "36",
+      "type": "boolean"
+    },
+    "r_part_rain_quantity": {
+      "default": "1",
+      "desc": "Scales how many particles surfaces emit when r_part_rain is enabled.",
+      "group-id": "36",
+      "type": "float"
+    },
+    "r_part_sparks": {
+      "default": "1",
+      "desc": "Draws the line sparks of scripted effects. 0 hides them, along with the fan and textured sparks that r_part_sparks_trifan and r_part_sparks_textured turn into line sparks.",
+      "group-id": "36",
+      "remarks": "Takes effect when the particle sets are next loaded, for example on map change.",
+      "type": "boolean"
+    },
+    "r_part_sparks_textured": {
+      "default": "1",
+      "desc": "Draws textured scripted sparks with their texture. 0 draws them as line sparks.",
+      "group-id": "36",
+      "remarks": "Takes effect when the particle sets are next loaded, for example on map change.",
+      "type": "boolean"
+    },
+    "r_part_sparks_trifan": {
+      "default": "1",
+      "desc": "Draws fan-shaped scripted sparks as fans. 0 draws them as line sparks.",
+      "group-id": "36",
+      "remarks": "Takes effect when the particle sets are next loaded, for example on map change.",
+      "type": "boolean"
+    },
+    "r_particle_tracelimit": {
+      "default": "65536",
+      "desc": "Maximum number of collision tests that scripted particles may make per frame. Particles beyond the limit move without colliding in that frame.",
+      "group-id": "36",
+      "type": "integer"
+    },
+    "r_particledesc": {
+      "default": "",
+      "desc": "Space-separated list of scripted particle sets to load, in FTE's r_part format. Each name loads particles/<name>.cfg; a name starting with ./ loads <name>.cfg from the game directory instead, and a name containing / falls back to <name>.cfg. Without such a .cfg, the names effectinfo and effectinfo_<suffix> import DarkPlaces' effectinfo.txt and effectinfo_<suffix>.txt. The set particles/map_<map name>.cfg is also loaded for the current map when it exists. Events that a loaded set defines an effect for, such as TE_EXPLOSION or TR_ROCKET, use it instead of the classic or QMB particles.",
+      "group-id": "36",
+      "remarks": "There are no built-in sets: with no set loaded, particles look as before. Under rulesets that restrict particles, only effects on the world, on static entities such as torches and on the map's own brush entities such as doors and plats run; events and other entities keep the classic or QMB particles. r_drawparticles 0 turns scripted effects off. The server cannot change this variable.",
+      "type": "string"
+    },
     "r_particles_count": {
       "default": "2048",
       "desc": "Maximum ammount of particles displayed.",
@@ -16599,6 +17596,65 @@
       "remarks": "See r_skincolormode for more info.",
       "type": "string"
     },
+    "r_teammateskincolors_enable": {
+      "default": "0",
+      "desc": "Enables teammate-specific skin colors based on player name matching.",
+      "group-id": "44",
+      "remarks": "When enabled, allows r_teammateskincolor1-6 to override r_teamskincolor for specific players.",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "Disabled",
+          "name": "0"
+        },
+        {
+          "description": "Enabled",
+          "name": "1"
+        }
+      ]
+    },
+    "r_teammateskincolor1": {
+      "default": "",
+      "desc": "Sets skin color for teammates whose names match specified substrings.",
+      "group-id": "44",
+      "remarks": "Format: \"R G B substring1 substring2 ...\". Example: \"0 255 0 bob alice\" colors Bob and Alice green. Use {name} for exact match. Case-insensitive matching.",
+      "type": "string"
+    },
+    "r_teammateskincolor2": {
+      "default": "",
+      "desc": "Sets skin color for teammates whose names match specified substrings.",
+      "group-id": "44",
+      "remarks": "Format: \"R G B substring1 substring2 ...\". Lower priority than r_teammateskincolor1.",
+      "type": "string"
+    },
+    "r_teammateskincolor3": {
+      "default": "",
+      "desc": "Sets skin color for teammates whose names match specified substrings.",
+      "group-id": "44",
+      "remarks": "Format: \"R G B substring1 substring2 ...\". Lower priority than r_teammateskincolor1-2.",
+      "type": "string"
+    },
+    "r_teammateskincolor4": {
+      "default": "",
+      "desc": "Sets skin color for teammates whose names match specified substrings.",
+      "group-id": "44",
+      "remarks": "Format: \"R G B substring1 substring2 ...\". Lower priority than r_teammateskincolor1-3.",
+      "type": "string"
+    },
+    "r_teammateskincolor5": {
+      "default": "",
+      "desc": "Sets skin color for teammates whose names match specified substrings.",
+      "group-id": "44",
+      "remarks": "Format: \"R G B substring1 substring2 ...\". Lower priority than r_teammateskincolor1-4.",
+      "type": "string"
+    },
+    "r_teammateskincolor6": {
+      "default": "",
+      "desc": "Sets skin color for teammates whose names match specified substrings.",
+      "group-id": "44",
+      "remarks": "Format: \"R G B substring1 substring2 ...\". Lower priority than r_teammateskincolor1-5.",
+      "type": "string"
+    },
     "r_telecolor": {
       "default": "255 60 60",
       "desc": "Changes color of teleport when r_fastturb set to 1.",
@@ -16783,6 +17839,22 @@
         {
           "description": "Range 0.1 to 10.",
           "name": "*"
+        }
+      ]
+    },
+    "r_tracker_iconoverlay": {
+      "default": "0",
+      "desc": "When enabled, powerup icons are drawn on top of the weapon icon in the tracker (images only).",
+      "group-id": "40",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "Keep separate icons in the tracker.",
+          "name": "0"
+        },
+        {
+          "description": "Draw powerup icon over the weapon icon in the tracker.",
+          "name": "1"
         }
       ]
     },
@@ -17188,12 +18260,16 @@
       "group-id": "0",
       "system-generated": true
     },
-    "ruleset": {
+    "s_alsa_device": {
       "default": "default",
-      "desc": "Enforces a set of restrictions on the client features.",
-      "group-id": "37",
-      "remarks": "Most commonly used is \"smackdown\"",
+      "desc": "Sets which device ALSA will be trying to open (when s_driver is set to alsa).\nIf \"default\" fails it will try \"hw\" and if that fails too, \"plug:hw\" will be tried.",
+      "group-id": "26",
       "type": "string"
+    },
+    "s_alsa_latency": {
+      "desc": "Specifies latency for ALSA.\nIf you got distortion in sound, upper the value a bit.\nIf you experience delays, try lowering this value.",
+      "group-id": "26",
+      "type": "float"
     },
     "s_alsa_noworkaround": {
       "desc": "If you are having problems with ALSA you can try to set this var to 1 before you try legacy drivers.",
@@ -17380,6 +18456,20 @@
           "name": "true"
         }
       ]
+    },
+    "s_qizmo_enhanced_stereo": {
+      "default": "0",
+      "desc": "Uses Qizmo 2.91's volume panning and enhanced stereo timing effect for positional game sounds.",
+      "group-id": "45",
+      "remarks": "Offsets the right channel according to sound direction. Sounds directly ahead or behind have no timing offset. The default offset is -4, 0 or +4 samples at every sound rate. See s_qizmo_enhanced_stereo_offset to adjust it. Voice and local player sounds are unaffected.",
+      "type": "boolean"
+    },
+    "s_qizmo_enhanced_stereo_offset": {
+      "default": "4",
+      "desc": "Sets the right-channel timing offset in samples when s_qizmo_enhanced_stereo is enabled.",
+      "group-id": "45",
+      "remarks": "Clamped to 0-1024 samples. The default 4 matches Qizmo 2.91. Larger values exaggerate the effect for testing, but can cut off the beginning or end of the sound in the right channel or introduce gaps when sounds loop. Set 0 to disable the timing offset while keeping Qizmo's volume panning. The direction threshold is unchanged. The offset is not scaled with sound rate.",
+      "type": "integer"
     },
     "s_raw_volume": {
       "default": "1",
@@ -17681,7 +18771,7 @@
     },
     "sb_nosockraw": {
       "default": "0",
-      "desc": "Disable ICMP pinging in server browser and use UDP QW Ping packet to query servers for their ping (multithreaded).",
+      "desc": "Legacy IPv4 ping setting. The server browser uses QuakeWorld UDP ping for both IPv4 and IPv6.",
       "group-id": "42",
       "type": "boolean",
       "values": [
@@ -18032,6 +19122,30 @@
       "group-id": "40",
       "type": "string"
     },
+    "scr_autoid_ingame": {
+      "default": "0",
+      "desc": "Enable in-game autoID of teammates.",
+      "group-id": "40",
+      "type": "integer"
+    },
+    "scr_autoid_ingame_namelength": {
+      "default": "6",
+      "desc": "Maximum name length for in-game autoID.",
+      "group-id": "40",
+      "type": "integer"
+    },
+    "scr_autoid_ingame_weapon": {
+      "default": "1",
+      "desc": "Show best weapon in in-game teammate autoID.",
+      "group-id": "40",
+      "type": "integer"
+    },
+    "scr_autoid_ingame_armor_health": {
+      "default": "1",
+      "desc": "Show armor and health in in-game teammate autoID.",
+      "group-id": "40",
+      "type": "integer"
+    },
     "scr_autoid_namelength": {
       "default": "0",
       "desc": "Maximum number of characters for autoID player names.",
@@ -18102,6 +19216,12 @@
           "name": "64"
         }
       ]
+    },
+    "scr_autoid_yoffset": {
+      "default": "0",
+      "desc": "Adjusts the vertical offset of autoID.",
+      "group-id": "40",
+      "type": "integer"
     },
     "scr_centerMenu": {
       "default": "1",
@@ -18912,6 +20032,18 @@
       "desc": "Shows the QuakeWorld.nu login-name column on the scoreboard for authenticated players. Default 1. See scr_scoreboard_login_color for the name tint.",
       "group-id": "0"
     },
+    "scr_scoreboard_nick_names": {
+      "default": "1",
+      "desc": "When enabled, scoreboard entries honor /nick overrides. Disable to show actual player names in the scoreboard.",
+      "group-id": "0",
+      "type": "boolean"
+    },
+    "scr_scoreboard_nick_color": {
+      "default": "191 255 255",
+      "desc": "Text color used for scoreboard names that are displayed via /nick overrides.",
+      "group-id": "0",
+      "type": "color"
+    },
     "scr_scoreboard_posx": {
       "default": "0",
       "desc": "Controls the X-offset of the scoreboard.",
@@ -18941,6 +20073,12 @@
       "desc": "Enable TrueType fonts on the scoreboard.",
       "group-id": "5",
       "type": "boolean"
+    },
+    "scr_scoreboard_scale": {
+      "default": "1",
+      "desc": "Adjusts the size of the scoreboard.",
+      "group-id": "40",
+      "type": "float"
     },
     "scr_scoreboard_qtv_name": {
       "desc": "This variable will change what qtv users are called in the scoreboard.\nWhen teamplay is not on, this variable is cut to 4 characters.\n&cRGB values are not accepted.",
@@ -19016,6 +20154,22 @@
         }
       ]
     },
+    "scr_scoreboard_showtracking": {
+      "default": "1",
+      "desc": "Will show names of players spectators are tracking in the scoreboard.",
+      "group-id": "47",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "Do not show who spectators are tracking.",
+          "name": "false"
+        },
+        {
+          "description": "Show who spectators are tracking.",
+          "name": "true"
+        }
+      ]
+    },
     "scr_scoreboard_showqtvusers": {
       "default": "1",
       "group-id": "47",
@@ -19053,6 +20207,7 @@
     },
     "scr_scoreboard_wipeout": {
       "default": "1",
+      "desc": "In wipeout mode, replaces time played with respawn countdowns for dead players or flag icons for living flag carriers.",
       "group-id": "47",
       "type": "boolean",
       "values": [
@@ -19254,6 +20409,12 @@
         }
       ]
     },
+    "scr_teaminfo_mega_color": {
+      "default": "9cf",
+      "desc": "Sets the color of teammate health when greater than 100.",
+      "group-id": "40",
+      "type": "string"
+    },
     "scr_teaminfo_name_width": {
       "default": "6",
       "desc": "Sets name width in scr_teaminfo.",
@@ -19336,7 +20497,7 @@
     },
     "scr_teaminfo_show_countdown": {
       "default": "1",
-      "desc": "Shows respawn time instead of powerups during wipeout mode.",
+      "desc": "Shows respawn time instead of powerups during wipeout mode, or a flag indicator for a living flag carrier.",
       "group-id": "40",
       "remarks": "If disabled, countdown can still be displayed by adding %r to /scr_teaminfo_order",
       "type": "boolean",
@@ -19787,6 +20948,27 @@
       "group-id": "43",
       "type": "string"
     },
+    "sv_calcphs": {
+      "default": "2",
+      "desc": "Controls server PVS (potentially visible set) storage and PHS (potentially hearable set) calculation.",
+      "group-id": "43",
+      "remarks": "Applies when a new server map is loaded. Changing this variable does not rebuild the current map. External clients always use automatic PVS storage. Without PHS, PHS multicast uses the existing broadcast fallback.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "Expand PVS matrices smaller than 1 MiB; decode larger ones on demand. Do not calculate PHS.",
+          "name": "0"
+        },
+        {
+          "description": "Always expand PVS and calculate PHS, subject to available hunk memory.",
+          "name": "1"
+        },
+        {
+          "description": "Expand PVS and calculate PHS only for matrices smaller than 1 MiB; otherwise decode PVS on demand without PHS.",
+          "name": "2"
+        }
+      ]
+    },
     "sv_cheats": {
       "group-id": "43",
       "type": "boolean",
@@ -19857,6 +21039,34 @@
       "group-id": "43",
       "type": ""
     },
+    "sv_demo_format": {
+      "default": "auto",
+      "desc": "Select the MVD file and QTV stream format for the next map.",
+      "group-id": "43",
+      "remarks": "Latched per map, including new recording destinations. Selection uses supported map capacity, not the number of occupied slots. RD playback and QTV forwarding require compatible consumers.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "Use legacy at capacities up to 2048, otherwise RD.",
+          "name": "auto"
+        },
+        {
+          "description": "Use legacy; unsupported when map capacity exceeds 2048.",
+          "name": "legacy"
+        },
+        {
+          "description": "Use RD even at legacy map capacities.",
+          "name": "rd"
+        }
+      ]
+    },
+    "sv_demo_rd_predinfo": {
+      "default": "0",
+      "desc": "Record full player movement prediction payloads in RD MVD files and QTV streams.",
+      "group-id": "43",
+      "remarks": "Latched per map. Zero uses compact player data without movement commands, velocity or msec; one retains the full payload. Movement mode, precise player angles and weapon animation remain available. This does not change live UDP prediction.",
+      "type": "boolean"
+    },
     "sv_demofps": {
       "group-id": "43",
       "type": ""
@@ -19887,6 +21097,27 @@
       "group-id": "43",
       "type": ""
     },
+    "sv_extlimits": {
+      "default": "2",
+      "desc": "Select which maps may use more than 512 entity slots.",
+      "group-id": "43",
+      "remarks": "Applied when a map starts. A NetQuake progs.dat gets at least 8192 slots unless this is 0. Capacities above 2048 require replacement deltas.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "Limit every map and game to 512 slots, for clients without replacement deltas.",
+          "name": "0"
+        },
+        {
+          "description": "Allow up to sv_maxedicts slots on every map; a NetQuake progs.dat gets at least 8192.",
+          "name": "1"
+        },
+        {
+          "description": "QW game code gets up to sv_maxedicts slots on BSP2 and 2PSB maps and 512 on BSP29 and Half-Life maps; a NetQuake progs.dat gets at least 8192 on any map.",
+          "name": "2"
+        }
+      ]
+    },
     "sv_forcenick": {
       "group-id": "43",
       "type": ""
@@ -19916,6 +21147,7 @@
       "type": "float"
     },
     "sv_getrealip": {
+      "desc": "Controls the direct UDP address check during signon. 0 disables the check, 1 attempts it, and 2 rejects clients when a required check fails.",
       "group-id": "43",
       "type": ""
     },
@@ -19984,6 +21216,13 @@
     "sv_maxdownloadrate": {
       "group-id": "43",
       "type": ""
+    },
+    "sv_maxedicts": {
+      "default": "2048",
+      "desc": "Upper limit for entity slots, including the world, from 512 to 32768.",
+      "group-id": "43",
+      "remarks": "Applied when a map starts; the game and sv_extlimits can further limit capacity. A NetQuake progs.dat gets at least 8192 unless sv_extlimits is 0. A finalized capacity above 2048 requires replacement deltas and rejects clients without the paired RD and PEXT_TE_BULLET profile, regardless of sv_pext_replacementdeltas.",
+      "type": "integer"
     },
     "sv_maxlogsize": {
       "group-id": "43",
@@ -20096,6 +21335,13 @@
         }
       ]
     },
+    "sv_pext_replacementdeltas": {
+      "default": "0",
+      "desc": "Allow replacement deltas for new client connections.",
+      "group-id": "43",
+      "remarks": "Existing connections retain their negotiated protocol. At finalized map capacities above 2048, RD is required even when this option is zero.",
+      "type": "boolean"
+    },
     "sv_phs": {
       "group-id": "43",
       "remarks": "of the map.",
@@ -20140,6 +21386,11 @@
       "type": ""
     },
     "sv_serverip": {
+      "group-id": "43",
+      "type": "string"
+    },
+    "sv_serverip6": {
+      "desc": "IPv6 address clients use to answer the realip check, with an optional port in [address]:port form. Defaults to the bound IPv6 game address when usable. Set this when binding to :: and requiring realip checks.",
       "group-id": "43",
       "type": "string"
     },
@@ -20313,6 +21564,12 @@
           "name": "true"
         }
       ]
+    },
+    "sys_nostdout": {
+      "default": "0",
+      "desc": "Suppresses terminal output on standalone servers and POSIX debug clients. The in-game console and log files remain available.",
+      "group-id": "48",
+      "type": "boolean"
     },
     "sys_restart_on_error": {
       "default": "0",
@@ -21466,7 +22723,7 @@
       "type": "float"
     },
     "vid_framebuffer": {
-      "default": "0",
+      "default": "2",
       "desc": "Enables rendering to custom Framebuffer Objects. ezQuake uses these FBOs for improved color, \"render scale\" control, and other post-processing effects.",
       "group-id": "52",
       "type": "enum",
@@ -21731,6 +22988,13 @@
         }
       ]
     },
+    "vid_postprocess_text": {
+      "default": "1",
+      "desc": "Controls whether charset text is affected by gamma/contrast postprocessing.",
+      "group-id": "40",
+      "remarks": "0 keeps text neutral; 1 allows text to be affected by gl_gamma/gl_contrast.",
+      "type": "boolean"
+    },
     "vid_gl_core_profile": {
       "default": "0",
       "desc": "Controls the level of backwards compatibility of the Classic Renderer with legacy OpenGL features.",
@@ -21759,46 +23023,6 @@
       "group-id": "52",
       "remarks": "This value is ignored if vid_usedesktopres is set.",
       "type": "integer"
-    },
-    "vid_hwgamma_fps": {
-      "default": "60",
-      "desc": "Controls the frequency of hardware gamma updates per second. These updates have a performance cost, so it is preferred to not update every frame when playing at thousands of FPS.",
-      "group-id": "52",
-      "remarks": "This can really hurt performance on screen flashing effects, i.e when taking damage - the worst moment to suffer framerate dips!",
-      "type": "integer",
-      "values": [
-        {
-          "description": "Update hardware gamma every frame.",
-          "name": "0"
-        },
-        {
-          "description": "Update hardware gamma at the specified frame rate.",
-          "name": "*"
-        }
-      ]
-    },
-    "vid_hwgammacontrol": {
-      "default": "0",
-      "group-id": "52",
-      "type": "enum",
-      "values": [
-        {
-          "description": "Disables hwgamma control.",
-          "name": "0"
-        },
-        {
-          "description": "Enables hwgamma control for fullscreen mode.",
-          "name": "1"
-        },
-        {
-          "description": "Enables hwgamma control for fullscreen and windowed mode.",
-          "name": "2"
-        },
-        {
-          "description": "Enables hwgamma even when window focus is lost but not minimized (Xorg only).",
-          "name": "3"
-        }
-      ]
     },
     "vid_minimize_on_focus_loss": {
       "default": "1",
@@ -21841,16 +23065,16 @@
     },
     "vid_software_palette": {
       "default": "1",
-      "desc": "Controls whether to adjust gamma at the display level, or as a color correction rendering effect.",
+      "desc": "Controls whether gamma and contrast are applied as a post-processing color-correction effect.",
       "group-id": "52",
       "type": "boolean",
       "values": [
         {
-          "description": "Use hardware gamma (classic style).",
+          "description": "gl_gamma is not applied, and gl_contrast is applied by drawing over the screen.",
           "name": "false"
         },
         {
-          "description": "Adjust gamma in post-processing.",
+          "description": "Apply gl_gamma and gl_contrast in post-processing.",
           "name": "true"
         }
       ]

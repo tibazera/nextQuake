@@ -159,6 +159,9 @@ void VK_WorldResourcesShutdown(void);
 void VK_PrepareModelRendering(qbool vid_restart);
 void VK_PreRenderView(void);
 void VK_DrawWorld(void);
+// FTE particle script scene triangles (unezQuake): no Vulkan path yet, classic particles are used
+qbool VK_SceneTrisSupported(void);
+void VK_DrawSceneTrisInline(void);
 void VK_ChainBrushModelSurfaces(struct model_s* model, struct entity_s* ent);
 void VK_DrawBrushModel(struct entity_s* ent, qbool polygonOffset, qbool caustics);
 void VK_RenderView(void);

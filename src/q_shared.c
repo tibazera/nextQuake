@@ -799,7 +799,7 @@ float FloatSwapPDP2Lit (float f)
 // Extract integers from buffers
 unsigned int BuffBigLong (const unsigned char *buffer)
 {
-	return (buffer[0] << 24) | (buffer[1] << 16) | (buffer[2] << 8) | buffer[3];
+	return ((unsigned int)buffer[0] << 24) | (buffer[1] << 16) | (buffer[2] << 8) | buffer[3];
 }
 
 unsigned short BuffBigShort (const unsigned char *buffer)
@@ -809,83 +809,12 @@ unsigned short BuffBigShort (const unsigned char *buffer)
 
 unsigned int BuffLittleLong (const unsigned char *buffer)
 {
-	return (buffer[3] << 24) | (buffer[2] << 16) | (buffer[1] << 8) | buffer[0];
+	return ((unsigned int)buffer[3] << 24) | (buffer[2] << 16) | (buffer[1] << 8) | buffer[0];
 }
 
 unsigned short BuffLittleShort (const unsigned char *buffer)
 {
 	return (buffer[1] << 8) | buffer[0];
-}
-
-//===========================================================================
-
-void SZ_InitEx2(sizebuf_t* buf, byte* data, int length, qbool allowoverflow, sizebuf_overflow_handler_func_t overflow_handler)
-{
-	memset(buf, 0, sizeof(*buf));
-	buf->data = data;
-	buf->maxsize = length;
-	buf->allowoverflow = allowoverflow;
-	buf->overflow_handler = overflow_handler;
-}
-
-void SZ_InitEx (sizebuf_t *buf, byte *data, int length, qbool allowoverflow)
-{
-	SZ_InitEx2(buf, data, length, allowoverflow, NULL);
-}
-
-void SZ_Init (sizebuf_t *buf, byte *data, int length)
-{
-	SZ_InitEx (buf, data, length, false);
-}
-
-void SZ_Clear (sizebuf_t *buf) {
-	buf->cursize = 0;
-	buf->overflowed = false;
-}
-
-void *SZ_GetSpace(sizebuf_t *buf, int length)
-{
-	void *data;
-
-	if (buf->cursize + length > buf->maxsize && buf->overflow_handler) {
-		buf->overflow_handler(buf, length);
-	}
-
-	if (buf->cursize + length > buf->maxsize) {
-		if (!buf->allowoverflow)
-			Sys_Error ("SZ_GetSpace: overflow without allowoverflow set (%i/%i/%i)", buf->cursize, length, buf->maxsize);
-
-		if (length > buf->maxsize)
-			Sys_Error ("SZ_GetSpace: %i/%i is > full buffer size", length, buf->maxsize);
-
-		Sys_Printf ("SZ_GetSpace: overflow\n");	// because Com_Printf may be redirected
-		SZ_Clear (buf);
-		buf->overflowed = true;
-	}
-
-	data = buf->data + buf->cursize;
-	buf->cursize += length;
-
-	return data;
-}
-
-void SZ_Write(sizebuf_t *buf, const void *data, int length)
-{
-	byte* dest = SZ_GetSpace(buf, length);
-
-	memcpy(dest, data, length);
-}
-
-void SZ_Print(sizebuf_t *buf, char *data)
-{
-	int len = strlen(data) + 1;
-
-	// Remove trailing '\0'
-	if (buf->cursize && !buf->data[buf->cursize - 1]) {
-		--buf->cursize;
-	}
-
-	SZ_Write(buf, data, len);
 }
 
 //============================================================================
@@ -989,36 +918,27 @@ void *Q_calloc(size_t n, size_t size)
 }
 
 #ifdef DEBUG_MEMORY_ALLOCATIONS
-#define EZQUAKE_SAFE_REALLOC
-void* Q_realloc_debug(void* p, size_t newsize, const char* file, int line, const char* label)
+/* Return allocation failures to callers which can recover without stopping the game. */
+void* Q_tryrealloc_debug(void* p, size_t newsize, const char* file, int line, const char* label)
 {
 	ezquake_memory_block_t* block = NULL;
-	size_t old_size = 0;
+	qbool had_block = p != NULL;
 
-#ifdef EZQUAKE_SAFE_REALLOC
-	if (p && old_size)
-	{
-		void* new_buffer;
-
-		// To be sure we're not assuming the memory block is extended, allocate and re-allocate (can catch some bugs)
-		block = MEMORY_BLOCK_FOR_PTR(p);
-		new_buffer = Q_malloc_debug(newsize + sizeof(ezquake_memory_block_t), file, line, label);
-		if (!new_buffer) {
-			return NULL;
-		}
-		memcpy(new_buffer, p, block->size);
-		Q_free_debug(p, file, line);
-		return new_buffer;
+	if (!newsize || newsize > (size_t)-1 - sizeof(*block)) {
+		return NULL;
 	}
-#endif
-
 	if (p) {
 		block = MEMORY_BLOCK_FOR_PTR(p);
+	}
+	block = realloc(block, newsize + sizeof(*block));
+	if (!block) {
+		return NULL;
+	}
+
+	if (had_block) {
 		Sys_Printf("\nmemory,free(realloc),%u,%s,%d,%u,%s,%d\n", block->allocation_number, block->filename, block->line_number, block->size, file, line);
 	}
 	Sys_Printf("\nmemory,alloc(realloc),%u,%s,%d,%u,%s\n", allocation_number, file, line, newsize, label ? label : "");
-
-	block = p = realloc(block, newsize + sizeof(ezquake_memory_block_t));
 
 	strlcpy(block->filename, file, sizeof(block->filename));
 	block->line_number = line;
@@ -1027,18 +947,40 @@ void* Q_realloc_debug(void* p, size_t newsize, const char* file, int line, const
 	if (label) {
 		strlcpy(block->label, label, sizeof(block->label));
 	}
+	else if (!had_block) {
+		block->label[0] = '\0';
+	}
 	Q_malloc_register(file, line);
 
-	return (void*)(((intptr_t)p) + sizeof(ezquake_memory_block_t));
+	return PTR_FOR_MEMORY_BLOCK(block);
 }
-#else
-void *Q_realloc(void *p, size_t newsize)
+
+void* Q_realloc_debug(void* p, size_t newsize, const char* file, int line, const char* label)
 {
-	if (!(p = realloc(p, newsize))) {
+	void *resized = Q_tryrealloc_debug(p, newsize, file, line, label);
+
+	if (!resized) {
 		Sys_Error("Q_realloc: Not enough memory free; check disk space\n");
 	}
+	return resized;
+}
+#else
+void *Q_tryrealloc(void *p, size_t newsize)
+{
+	if (!newsize) {
+		return NULL;
+	}
+	return realloc(p, newsize);
+}
 
-	return p;
+void *Q_realloc(void *p, size_t newsize)
+{
+	void *resized = Q_tryrealloc(p, newsize);
+
+	if (!resized) {
+		Sys_Error("Q_realloc: Not enough memory free; check disk space\n");
+	}
+	return resized;
 }
 #endif // !DEBUG_MEMORY_ALLOCATIONS
 
@@ -1085,6 +1027,25 @@ char *Q_strdup(const char *src)
 	return NULL;
 }
 #endif
+
+char *Q_strdup_printf(const char *format, ...)
+{
+	va_list args;
+	char *text;
+	int length;
+
+	va_start(args, format);
+	length = vsnprintf(NULL, 0, format, args);
+	va_end(args);
+	if (length < 0) {
+		Sys_Error("Q_strdup_printf: invalid format");
+	}
+	text = Q_malloc((size_t)length + 1);
+	va_start(args, format);
+	vsnprintf(text, (size_t)length + 1, format, args);
+	va_end(args);
+	return text;
+}
 
 // PLZ free returned string after it no longer need!!!
 #ifdef DEBUG_MEMORY_ALLOCATIONS

@@ -2538,3 +2538,9 @@ int VID_RenderHeight2D(void)
 	}
 	return glheight;
 }
+
+// cl_sessions (several game windows driven by one process) is desktop-only;
+// a session coordinator never runs here.
+void VID_CoordinatorFrame(void)
+{
+}

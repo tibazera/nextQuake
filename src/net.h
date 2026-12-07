@@ -69,6 +69,9 @@ typedef SOCKET socket_t;
 #ifdef EAFNOSUPPORT
 #undef EAFNOSUPPORT
 #endif
+#ifdef ENOBUFS
+#undef ENOBUFS
+#endif
 
 #define EWOULDBLOCK     WSAEWOULDBLOCK
 #define EMSGSIZE        WSAEMSGSIZE
@@ -77,6 +80,7 @@ typedef SOCKET socket_t;
 #define ECONNREFUSED    WSAECONNREFUSED
 #define EADDRNOTAVAIL   WSAEADDRNOTAVAIL
 #define EAFNOSUPPORT    WSAEAFNOSUPPORT
+#define ENOBUFS         WSAENOBUFS
 #define qerrno          WSAGetLastError()
 #else //_WIN32
 
@@ -125,12 +129,6 @@ typedef int socket_t;
 // common definitions.
 //
 
-// winsock2.h defines INVALID_SOCKET as (SOCKET)(~0)
-// SOCKET is 64 bits on x86_64 while int may still be 32 bit wide
-#if defined _WIN32 && defined INVALID_SOCKET
-#undef INVALID_SOCKET
-#endif
-
 #ifndef INVALID_SOCKET
 #define INVALID_SOCKET  -1
 #endif
@@ -141,7 +139,7 @@ typedef int socket_t;
 
 #define PORT_ANY ((unsigned short int)0xFFFF)
 
-typedef enum {NA_INVALID, NA_LOOPBACK, NA_IP} netadrtype_t;
+typedef enum {NA_INVALID, NA_LOOPBACK, NA_IP, NA_IPV6} netadrtype_t;
 
 typedef enum {NS_CLIENT, NS_SERVER} netsrc_t;
 
@@ -151,10 +149,15 @@ typedef struct {
 	byte            ip[4];
 
 	unsigned short  port;
+	byte            ip6[16];
+	unsigned int    scope_id;
+
+	// Local source for replies to a received server UDP packet. Ignored for address comparisons.
+	struct in6_addr reply_ip6;
+	unsigned int    reply_ifindex;
 } netadr_t;
 
 extern	netadr_t	net_local_sv_ipadr;
-extern	netadr_t	net_local_sv_tcpipadr;
 extern	netadr_t	net_local_cl_ipadr;
 
 extern	netadr_t	net_from; // address of who sent the packet
@@ -163,30 +166,44 @@ extern	sizebuf_t	net_message;
 #define MAX_UDP_PACKET (MAX_MSGLEN*2) // one more than msg + header
 
 // convert netadrt_t to sockaddr_storage.
-void	NetadrToSockadr (const netadr_t *a, struct sockaddr_storage *s);
+socklen_t NetadrToSockadr (const netadr_t *a, struct sockaddr_storage *s);
 // convert sockaddr_storage to netadrt_t.
 void	SockadrToNetadr (const struct sockaddr_storage *s, netadr_t *a);
 
 // compare netart_t.
 qbool	NET_CompareAdr (const netadr_t a, const netadr_t b);
+qbool	NET_AdrInList(netadr_t adr, const netadr_t *list, int count);
 // compare netart_t, ignore port.
 qbool	NET_CompareBaseAdr (const netadr_t a, const netadr_t b);
-// print netadr_t as string, xxx.xxx.xxx.xxx:xxxxx notation.
+// Both formatters return temporary strings in per-thread rings.
+// Format an address with its port.
 char	*NET_AdrToString (const netadr_t a);
-// print netadr_t as string, port skipped, xxx.xxx.xxx.xxx notation.
+// Format an address without its port.
 char	*NET_BaseAdrToString (const netadr_t a);
 // convert/resolve IP/DNS to netadr_t.
 qbool	NET_StringToAdr (const char *s, netadr_t *a);
+int	NET_StringToAdrList(const char *s, netadr_t *out, int capacity);
+qbool	NET_StringToTCPAdr (const char *s, netadr_t *a);
+// Parse a numeric IP address with an optional port, without DNS.
+qbool	NET_ParseNumericAdr(const char *s, netadr_t *a);
+#ifndef SERVERONLY
+qbool	NET_StringToGameAdr (const char *s, netadr_t *a);
+#endif
 
 void	NET_Init (void);
 void	NET_Shutdown (void);
+#ifndef SERVERONLY
 void	NET_InitClient (void);
+void	NET_CloseClient (void);
+#endif
 void	NET_InitServer (void);
 void	NET_CloseServer (void);
+qbool	NET_GetServerIPv6Endpoint(const char *configured, netadr_t peer, netadr_t *endpoint);
 qbool	NET_GetPacket (netsrc_t sock);
+qbool	NET_SendUDPPacket(netsrc_t sock, int length, void *data, netadr_t to);
 void	NET_SendPacket (netsrc_t sock, int length, void *data, netadr_t to);
 
-void	NET_GetLocalAddress (int socket, netadr_t *out);
+void	NET_GetLocalAddress (socket_t socket, netadr_t *out);
 
 void	NET_ClearLoopback (void);
 qbool	NET_Sleep(int msec, qbool stdinissocket);
@@ -194,20 +211,24 @@ qbool	NET_Sleep(int msec, qbool stdinissocket);
 // GETER: return port of UDP server socket.
 int		NET_UDPSVPort (void);
 
-// GETER: return client/server UDP/TCP socket.
-int		NET_GetSocket(netsrc_t netsrc, qbool tcp);
-
-// open server TCP socket.
-void	NET_InitServer_TCP(unsigned short int port);
+#ifndef CLIENTONLY
+#define NET_TCP_LISTENERS 2
+socket_t NET_GetTCPListenSocket(int index);
+qbool NET_HasTCPListenSocket(void);
+qbool NET_TCPListenSocketMissing(void);
+void NET_OpenServer_TCP(unsigned short port);
+void NET_InitServer_TCP(unsigned short port);
+#endif
 
 // UTILITY: set KEEPALIVE option on TCP socket (useful for faster timeout detection).
-qbool 	TCP_Set_KEEPALIVE(int sock);
+qbool 	TCP_Set_KEEPALIVE(socket_t sock);
 // UTILITY: open TCP socket for remove address (useful for client connection).
-int		TCP_OpenStream (netadr_t remoteaddr);
-// UTILITY: open TCP listen socket (useful for server).
-int		TCP_OpenListenSocket (unsigned short int port);
+socket_t	TCP_OpenStream (netadr_t remoteaddr);
 // UTILITY: open UDP listen socket (useful for server).
-int		UDP_OpenSocket (unsigned short int port);
+socket_t	UDP_OpenSocket (unsigned short int port);
+#ifndef SERVERONLY
+socket_t UDP_OpenSocketForFamily(int family, unsigned short port);
+#endif
 //============================================================================
 
 //
@@ -268,7 +289,7 @@ typedef struct {
 } netchan_t;
 
 void Netchan_Init (void);
-void Netchan_Transmit (netchan_t *chan, int length, byte *data);
+qbool Netchan_Transmit (netchan_t *chan, int length, byte *data);
 void Netchan_OutOfBand (netsrc_t sock, netadr_t adr, int length, byte *data);
 void Netchan_OutOfBandPrint (netsrc_t sock, netadr_t adr, char *format, ...);
 qbool Netchan_Process (netchan_t *chan);
@@ -277,6 +298,7 @@ void Netchan_Setup (netsrc_t sock, netchan_t *chan, netadr_t adr, int qport, int
 qbool Netchan_CanPacket (netchan_t *chan);
 qbool Netchan_CanReliable (netchan_t *chan);
 
+#ifndef SERVERONLY
 typedef enum {
 	PORTPINGPROBE_READY,
 	PORTPINGPROBE_PROBING,
@@ -289,5 +311,6 @@ void NET_PortPingProbe(const char *target_addr, const char *original_addr);
 void NET_SetPortPingProbeStatus(const portpingprobe_status_t status);
 portpingprobe_status_t NET_GetPortPingProbeStatus(void);
 int NET_GetPortPingProbeProgress(void);
+#endif
 
 #endif /* !__NET_H__ */

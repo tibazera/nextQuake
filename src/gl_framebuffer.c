@@ -30,10 +30,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "gl_texture_internal.h"
 #include "r_renderer.h"
 #include "rulesets.h"
+#include "sbar.h"
 
 extern cvar_t vid_framebuffer;
-extern cvar_t vid_framebuffer_depthformat;
 extern cvar_t vid_software_palette;
+extern cvar_t vid_framebuffer_depthformat;
 extern cvar_t vid_framebuffer_hdr;
 extern cvar_t vid_framebuffer_blit;
 extern cvar_t vid_framebuffer_smooth;
@@ -804,7 +805,7 @@ static void VID_FramebufferFlip(void)
 		// Screen-wide framebuffer without any processing required, so we can just blit
 		qbool should_blit = (
 			//vid_framebuffer_multisample.integer == 0 &&
-			vid_software_palette.integer == 0 &&
+			!vid_software_palette.integer &&
 			vid_framebuffer.integer != USE_FRAMEBUFFER_3DONLY &&
 			vid_framebuffer_blit.integer &&
 			(glConfig.supported_features & R_SUPPORT_FRAMEBUFFERS_BLIT)
@@ -902,6 +903,8 @@ qbool GL_Framebuffer2DSwitch(void)
 			R_Viewport(0, 0, glConfig.vidWidth, glConfig.vidHeight);
 			R_ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
 			glClear(GL_COLOR_BUFFER_BIT);
+			// The cleared HUD target no longer contains the cached status bar.
+			Sbar_Changed();
 			return true;
 		}
 	}

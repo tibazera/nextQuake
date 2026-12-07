@@ -65,6 +65,17 @@
   "+speed": {
     "description": "When active the player will run."
   },
+  "+spray": {
+    "arguments": [
+      {
+        "description": "Optional spray image filename. A single numeric filename of 32 or higher cannot be used with +spray because button binds append key codes in that range.",
+        "name": "image"
+      }
+    ],
+    "description": "Shows a live spray preview while the key is held. The spray is placed upon release.",
+    "remarks": "The preview opacity is controlled by cl_spray_preview_alpha.",
+    "syntax": "[image]"
+  },
   "+strafe": {
     "description": "When active, \"+left\" and \"+right\" function like \"+moveleft\" and \"+moveright\", strafing in that direction."
   },
@@ -143,6 +154,9 @@
   "-speed": {
     "description": "When used the player will walk."
   },
+  "-spray": {
+    "description": "Places the current spray at the preview position if +spray is active."
+  },
   "-strafe": {
     "description": "When used the turn left and turn right keys will once again perform their original functions."
   },
@@ -159,7 +173,8 @@
     "system-generated": true
   },
   "acc_create": {
-    "system-generated": true
+    "description": "Creates a local password account or an IP account. An IPv6 account matches the verified realip and accepts an exact address or a CIDR prefix from /1 to /128. The most specific matching IPv6 account takes precedence. IPv6 entries are saved in canonical form. Keep a copy of the accounts file before adding IPv6 entries if you may need to run an older server.",
+    "syntax": "<login> [<password>] | <address[/prefix]> <username>"
   },
   "acc_list": {
     "system-generated": true
@@ -358,6 +373,9 @@
   },
   "clipboard": {
     "description": "Copies all the following arguments to the system clipboard"
+  },
+  "close": {
+    "description": "Closes the current session without saving its config. Session 1 cannot be closed."
   },
   "cmd": {
     "description": "Sends a command directly to the server."
@@ -606,7 +624,8 @@
     "syntax": "<expression>"
   },
   "exec": {
-    "description": "Executes a config file from \\qw, \\id1 or \\ezquake. The companion command `serverexec` runs the same script routed to the server command buffer (`cbuf_server`) instead of the main client buffer -- useful for sending commands that should execute on the server side in listen-server builds."
+    "description": "Executes a config file. Names such as `match.cfg` or `configs/match.cfg` are looked up in mounted game directories and archives. If the file is missing and the name has no extension, `exec` tries again with `.cfg` appended. In the client, paths starting with `./` or `../` are relative to the working directory, normally `basedir`. Use `exec ./match.cfg` for a file in the base directory or `exec ./qw/match.cfg` to select the copy in its `qw` subdirectory. `exec qw/match.cfg` searches for `qw/match.cfg` inside the mounted game paths. An absolute path opens the named file directly. Move a root-level `autoexec.cfg` into a mounted game directory such as `qw` to keep loading it automatically. The standalone server searches mounted directories and archives only. On a listen server, `serverexec` sends the script to the server command buffer. Files with an extension listed in `cl_allow_downloads` and temporary download files ending in `.tmp` are blocked.",
+    "syntax": "<filename>"
   },
   "f_modified": {
     "description": "All the usual dm models, sounds, palettes etc are included in the check.\nIn Team Fortress the TF flag, dispensers and sentry guns are also checked. There is also an f_modified command which will print your f_modified response.",
@@ -676,6 +695,9 @@
   "fs_dir": {
     "description": "Lists files in the VFS under a given directory, with optional filtering and display options. Usage: `fs_dir <directory> [file_suffix] [hidedir] [hideext] [hidesize]`. `<directory>` is a path within the VFS search path; an optional `<file_suffix>` filters results to files with that extension. Display flags: hidedir removes the directory prefix from each filename; hideext strips the file extension; hidesize suppresses the file size column. Each matching entry is printed with its size in bytes unless hidesize is set. Legacy alias: `dir`."
   },
+  "fs_flush": {
+    "description": "Marks the game file index for rebuilding on the next cached lookup. Use this after adding or removing files in a mounted directory."
+  },
   "fs_loadpak": {
     "description": "Attempts to load one or more .pak files into the virtual filesystem search path. Usage: `fs_loadpak <pakname> [<pakname> ...]`. Each `<pakname>` is tried first as a bare path, then under ezquake/, qw/, and id1/ with a .pak extension appended. Note: the add operation is currently stubbed out (VFS-FIXME in source) and will always report failure; only fs_removepak reliably changes the active pak set. Cannot be used while connected to a server. Legacy alias: `loadpak`."
   },
@@ -689,7 +711,7 @@
     "description": "Removes one or more .pak files from the virtual filesystem search path. Usage: `fs_removepak <pakname> [<pakname> ...]`. Each `<pakname>` is tried under ezquake/, qw/, and id1/ with a .pak extension; bare paths are NOT accepted for removal (to prevent accidental removal of generic names like 'pak'). The first successful match is removed and the file cache is flushed. Cannot be used while connected to a server. Legacy alias: `removepak`."
   },
   "fs_restart": {
-    "description": "Reloads all pack files in the current search path, rebuilding the VFS from scratch. Usage: `fs_restart [flags]`. With no argument (or 0), reloads all pack types (pak, pk3, pk4, doomwad, paklst). An optional numeric flags argument selects a subset of pack types to reload (bitmask: 2=pak, 4=pk3, 8=pk4, 16=doomwad, 32=paklst). If connected to a server, the client disconnects and reconnects automatically. Prints the resulting search path after reload (equivalent to fs_path)."
+    "description": "Reloads all pack files in the current search path, rebuilding the VFS from scratch. Usage: `fs_restart [flags]`. With no argument (or 0), reloads all pack types (pak, pk3, pk4, doomwad, paklst). An optional numeric flags argument selects a subset of pack types to reload (bitmask: 2=pak, 4=pk3, 8=pk4, 16=doomwad, 32=paklst). If connected to a server, the client disconnects and reconnects automatically; in a local game, the game ends and its map is started again. Prints the resulting search path after reload (equivalent to fs_path)."
   },
   "fs_search": {
     "description": "Search the filesystem cache by suffix."
@@ -703,8 +725,7 @@
     "remarks": "This command can be specified while a game is in progress, after the current map ends this command will take effect."
   },
   "gamma": {
-    "description": "You can edit brightness.",
-    "remarks": "This is a shortcut for sw_gamma in vga and gl_gamma in gl."
+    "description": "Legacy alias for the cvar `gl_gamma`. Gamma applied to the rendered framebuffer (range 0.3 to 3) when `vid_software_palette` is 1. Prefer `gl_gamma` in new configs."
   },
   "give": {
     "description": "Give user a certain amount of an item.\nItems:\n1 - Axe\n2 - Shotgun\n3 - Double-Barrelled Shotgun\n4 - Nailgun\n5 - Super Nailgun\n6 - Grenade Launcher\n7 - Rocket Launcher\n8 - ThunderBolt\nC - Cells\nH - Health\nN - Nails\nR - Rockets\nS - Shells\n\nExamples:\ngive 1234 R 99\n - gives 99 rockets to user 1234\ngive 1234 7\n - gives the rocket launcher to user 1234",
@@ -1134,6 +1155,9 @@
   "menu_quit": {
     "description": "This command will display the quit menu."
   },
+  "menu_quickplay": {
+    "description": "Opens the Quick Play page of the menu: servers with people playing, closest first."
+  },
   "menu_save": {
     "description": "This command will display the singleplayer save menu."
   },
@@ -1212,6 +1236,24 @@
   },
   "netproblem": {
     "description": "HUD element - icon displayed when network traffic is experiencing problems like lost packets, large delay, etc."
+  },
+  "nick": {
+    "description": "Overrides how specific player names appear in the scoreboard and HUD. Provide an alias followed by one or more comma separated names or userids.\nNumbers are treated as userids automatically. Wrapping a name in curly braces forces an exact name match (for example `{43}` matches the literal player named \"43\").\nExample:\nnick \"bob\" \"rob, robert, bobby, 43\"",
+    "syntax": "<alias> \"name[, ...]\""
+  },
+  "nick_clearall": {
+    "description": "Removes every nickname override entry."
+  },
+  "nick_clear": {
+    "description": "Deletes one or more nickname override entries.",
+    "syntax": "<alias> [alias2 ...]"
+  },
+  "nickedit": {
+    "description": "Opens the console input pre-filled with the selected nickname override so it can be edited.",
+    "syntax": "<alias>"
+  },
+  "nicklist": {
+    "description": "Lists all defined nickname overrides."
   },
   "noclip": {
     "description": "You can fly and go thru objects free mode as spectator",
@@ -1324,10 +1366,17 @@
     "description": "Lists all viewers currently watching the QTV stream you are connected to. Prints a table of numeric user IDs and display names, one per line, with a total count at the end. Only works during an active QTV playback session; if you are connected to a server but not watching QTV, the request is forwarded to the server instead."
   },
   "quit": {
-    "description": "Exit - disconnects from the server and closes the client."
+    "description": "Exit - disconnects from the server and closes the client and all sessions."
   },
   "qwurl": {
     "description": "Connects to a server or QTV stream using a qw:// URL. Usage: `qwurl <qw://host[:port][/command]>`. The URL must start with qw://. The optional path component selects the action: omitted or \"join\" or \"connect\" joins as a player; \"spectate\" or \"observe\" joins as a spectator; \"qtv[/password]\" connects to a QTV proxy. A challenge response path (\"challenge?...\") is also handled internally. Semicolons in the URL are rejected to prevent command injection. Example: `qwurl qw://qw.server.se:27500/spectate`."
+  },
+  "r_partinfo": {
+    "description": "Lists the loaded scripted particle sets, marking those that were not found, and the number of effect types they define, then each effect with live particles, beams or decals, marking those whose particles test for collisions with (+traceline), and finally the number of live and free particles, beam segments and decals."
+  },
+  "r_partredirect": {
+    "description": "Makes a scripted particle effect name use another effect, for example r_partredirect TE_EXPLOSION TE_TAREXPLOSION. Without arguments, lists the redirects; with one, shows where that name is redirected. An empty or identical <to> removes the redirect. A redirect may lead to another, up to 5 in a row. Particle sets can add redirects too; theirs last until the sets reload, and a redirect made with this command replaces a set's and is never replaced by one.",
+    "syntax": "[<from> [<to>]]"
   },
   "radar": {
     "description": "HUD element showing a map overview.",
@@ -1503,6 +1552,17 @@
   "say_team": {
     "description": "Broadcasts a string to teammates.\n\nExample:\nsay_team stop boring!"
   },
+  "spray": {
+    "arguments": [
+      {
+        "description": "Optional spray image filename to be used instead of cl_spray_image.",
+        "name": "image"
+      }
+    ],
+    "description": "Places a spray decal on the flat map surface under the crosshair.",
+    "remarks": "The source image is loaded from cl_spray_image_path. Images larger than the protocol limit are scaled down by the client before upload.",
+    "syntax": "[image]"
+  },
   "sb_buildpingtree": {
     "description": "Builds the ping tree used by the server browser to determine optimal routes to game servers via QW proxies. Runs a two-phase background process: Phase 1 initialises the tree and reads data from the server browser immediately; Phase 2 queries proxies for their ping data and runs Dijkstra's algorithm to compute shortest paths. Prints progress messages to the console. If a build is already in progress, prints \"Ping Tree is still being built...\" and returns without restarting."
   },
@@ -1589,6 +1649,15 @@
   "serverinfo": {
     "description": "Reports the current server info."
   },
+  "session": {
+    "description": "Select session 1 through 9, creating a fresh console if needed. Ctrl+1 through Ctrl+9 are shortcuts. Sessions retain independent connections and consoles in one application window."
+  },
+  "session_close": {
+    "description": "Closes a session: session_close [number]. Defaults to the current session."
+  },
+  "session_list": {
+    "description": "List allocated sessions with server address, map name, and player count. An asterisk marks the selected session."
+  },
   "set": {
     "arguments": [
       {
@@ -1657,7 +1726,7 @@
     "description": "Sets information about your FuhWorld user.\nUsed without a key it will list all of your current settings. Specifying a non-existent key and a value will create the new key."
   },
   "setmaster": {
-    "description": "Lists the server with up to eight masters.\nWhen a server is listed with a master, the master is aware of the server's IP address and port and it is added to the list of current server connected to a master. A heartbeat is sent to the master from the server to indicated that the server is still running and alive.\n\nExamples:\nsetmaster 192.246.40.12:27002\nsetmaster 192.246.40.12:27002 192.246.40.12:27004"
+    "description": "Sets the QuakeWorld masters that receive server heartbeats. Accepts up to 16 distinct IPv4 and IPv6 endpoints. A hostname can supply addresses of both families. The default port is 27000. Use `setmaster none` to clear the list. Example: `setmaster master.example.org [2001:db8::1]:27002`."
   },
   "show": {
     "description": "`show <element>` -- makes the named HUD element visible by setting its show cvar to 1. Use `show all` to make every registered HUD element visible at once. Running `show` with no argument prints usage and lists the current visibility status of all elements. Example: `show teaminfo`, `show clock`, `show all`."
@@ -2055,7 +2124,7 @@
     "description": "Lists all SDL2 display outputs available to the system, printing each one as an index and display name (e.g. \"0: Generic PnP Monitor\"). Useful when configuring multi-monitor setups to identify the correct display index for vid_displayindex or similar cvars."
   },
   "vid_framebuffer_palette": {
-    "description": "Legacy alias for the cvar `vid_software_palette`. Set to 0 to use hardware gamma (classic style), 1 to adjust gamma in post-processing. Prefer `vid_software_palette` in new configs."
+    "description": "Legacy alias for the cvar `vid_software_palette`. Set to 0 to leave `gl_gamma` unapplied and apply `gl_contrast` by drawing over the screen, 1 to apply both in post-processing. Prefer `vid_software_palette` in new configs."
   },
   "vid_fullscreen": {
     "description": "This command will switch to a fullscreen video mode specified in the \"vid_fullscreen_mode\" variable."
@@ -2070,7 +2139,7 @@
     "description": "Performs a soft video reload without a full renderer restart. Reloads the palette and colormap, re-runs video startup, and clears any pending reload flag. Lighter-weight than `vid_restart`, which tears down and fully reinitialises the renderer. Used for `CVAR_RELOAD_GFX`-flagged cvars (texture/GFX settings such as `gl_picmip`, `gl_lerpimages`) that take effect as textures are reloaded. Distinct from `CVAR_LATCH_GFX`-flagged cvars, which require a full `vid_restart` (window recreation)."
   },
   "vid_restart": {
-    "description": "Will restart your video renderer. Needed for some changes to take affect."
+    "description": "Will restart your video renderer for all sessions. Needed for some changes to take effect."
   },
   "viewalias": {
     "description": "Example:\nviewalias mystatus\n - prints mystatus alias."
@@ -2089,6 +2158,9 @@
   },
   "vminfo": {
     "description": "Prints diagnostic information about all registered PR2 virtual machines to the server console. For each VM slot with a loaded module it reports the module name and execution type (native, compiled-on-load, or interpreted), followed by the code segment length, instruction table length, and data segment size in bytes. Useful for confirming which game VM is active and whether it was JIT-compiled or run in bytecode mode."
+  },
+  "voip_volume": {
+    "description": "Sets how loud a player's voice chat plays (`voip_volume <name|userid> [0-2]`): 0 silences them, 1 is normal, 2 is twice as loud. With no volume, prints the current one. The setting follows the player's name in that slot and is not saved across sessions."
   },
   "wait": {
     "description": "Adds one wait frame."

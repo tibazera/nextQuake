@@ -23,6 +23,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <string.h>
 #include <limits.h>
 #include "quakedef.h"
+#include "sbar.h"
 #include "ignore.h"
 #include "gl_model.h"
 #include "teamplay.h"
@@ -134,6 +135,8 @@ cvar_t	tp_need_rockets = {"tp_need_rockets", "5"};
 cvar_t	tp_need_cells = {"tp_need_cells", "13"};
 cvar_t	tp_need_nails = {"tp_need_nails", "0"}; // not so important, so let's not have it spam msg need
 cvar_t	tp_need_shells = {"tp_need_shells", "0"}; // not so important, so let's not have it spam msg need
+
+cvar_t cl_autoshownick = {"cl_autoshownick", "0"}; // automatically shownick when team in crosshairs
 
 static qbool suppress;
 
@@ -824,6 +827,84 @@ done:
 void TP_GetNeed(void)
 {
 	Macro_Need();
+}
+
+static qbool TP_AutoShowNickPointHasPlayer(void)
+{
+	// Teammate is always good to shownick.
+	if (vars.pointflag & it_teammate)
+		return true;
+
+	// Only shownick enemies when not in game.
+	if (cl.standby && (vars.pointflag & it_enemy))
+		return true;
+
+	return false;
+}
+
+void TP_AutoShowNick(void)
+{
+	// Do not auto shownick if the feature is disabled.
+	if (!cl_autoshownick.integer)
+		return;
+
+	// Update a bunch of times a second but not every frame.
+	static double auto_show_nick_last_update_time = 0;
+	static const double frequency = 1.0 / 20.0;
+	if (curtime < (auto_show_nick_last_update_time + frequency))
+		return;
+	auto_show_nick_last_update_time = curtime;
+
+	// Check if the shownick server alias exists. If not, then make checks less frequently.
+	if (!Cmd_FindAlias("shownick")) {
+		auto_show_nick_last_update_time += 5.0;
+		return;
+	}
+
+	// Do not auto shownick if we are not connected to a server.
+	if (cls.state != ca_active)
+		return;
+
+	// Do not auto shownick if we are playing a demo.
+	if (cls.demoplayback)
+		return;
+
+	// Do not auto shownick if we are a spectator.
+	if (cl.spectator)
+		return;
+
+	// Do not auto shownick if we have been flashed.
+	if (flashed)
+		return;
+
+	// If cl_autoshownick is enabled, temporarily ensure teammate detection is enabled
+	extern unsigned int pointflags;
+	unsigned int saved_pointflags = pointflags;
+	if (cl_autoshownick.integer > 0 && !(pointflags & it_teammate)) {
+		// Temporarily add teammate flag to ensure we can detect teammates
+		pointflags |= it_teammate;
+	}
+	
+	// Check for a player in point to shownick.
+	TP_FindPoint();
+	
+	// Restore original pointflags
+	if (cl_autoshownick.integer > 0) {
+		pointflags = saved_pointflags;
+	}
+	
+	if (!TP_AutoShowNickPointHasPlayer())
+		return;
+
+	// shownick variants.
+	if (cl_autoshownick.integer == 1)
+		Cmd_ExecuteString("cmd shownick");
+	else
+		Cmd_ExecuteString("cmd shownick 1");
+
+	// Successful shownick, so lets give the player a chance to read it
+	// and avoid spamming the server by skipping updates for a bit.
+	auto_show_nick_last_update_time += 0.5;
 }
 
 char *Macro_Point_LED(void)
@@ -1904,8 +1985,8 @@ void TP_ColorForcing (cvar_t *topcolor, cvar_t *bottomcolor)
 		bottom = atoi(Cmd_Argv(2));
 	}
 
-	Cvar_SetValue(topcolor, bound(0, top, 16));
-	Cvar_SetValue(bottomcolor, bound(0, bottom, 16));
+	Cvar_SetValue(topcolor, bound(0, top, SBAR_COLOR_MAX));
+	Cvar_SetValue(bottomcolor, bound(0, bottom, SBAR_COLOR_MAX));
 
 	TP_RefreshSkins();
 }
@@ -2164,7 +2245,7 @@ static void DumpFlagCommand(FILE *f, char *name, unsigned int flags, unsigned in
 		flags &= ~it_runes;
 	}
 	for (i = 0; i < NUM_ITEMFLAGS; i++) {
-		if (flags & (1 << i))
+		if (flags & (1u << i))
 			fprintf (f, "%s ", pknames[i]);
 	}
 	fprintf(f, "\n");
@@ -2196,7 +2277,7 @@ static void FlagCommand(unsigned int* flags, unsigned int defaultflags)
 			int p;
 			for (p = 0; p < NUM_ITEMFLAGS; ++p) {
 				for (i = 0; i < NUM_ITEMFLAGS; i++) {
-					if (priorities[i] == p && (*flags & (1 << i))) {
+					if (priorities[i] == p && (*flags & (1u << i))) {
 						if (notfirst) {
 							Com_Printf(" ");
 						}
@@ -2208,7 +2289,7 @@ static void FlagCommand(unsigned int* flags, unsigned int defaultflags)
 			}
 		} else {
 			for (i = 0; i < NUM_ITEMFLAGS; i++) {
-				if (*flags & (1 << i)) {
+				if (*flags & (1u << i)) {
 					if (notfirst) {
 						Com_Printf(" ");
 					}
@@ -2234,7 +2315,7 @@ static void FlagCommand(unsigned int* flags, unsigned int defaultflags)
 	}
 	else if (*Cmd_Argv(1) == '+') {
 		for (i = 0; i < NUM_ITEMFLAGS; ++i) {
-			if (*flags & (1 << i)) {
+			if (*flags & (1u << i)) {
 				++offset;
 			}
 		}
@@ -2254,7 +2335,7 @@ static void FlagCommand(unsigned int* flags, unsigned int defaultflags)
 		flag = 0;
 		for (j = 0; j < NUM_ITEMFLAGS; j++) {
 			if (!strcasecmp(p, pknames[j])) {
-				flag = 1 << j;
+				flag = 1u << j;
 				break;
 			}
 		}
@@ -2286,7 +2367,7 @@ static void FlagCommand(unsigned int* flags, unsigned int defaultflags)
 			*flags &= ~flag;
 
 			for (j = 1; j <= NUM_ITEMFLAGS; j++) {
-				if (flag & (1 << (j - 1))) {
+				if (flag & (1u << (j - 1))) {
 					priorities[j - 1] = 0;
 				}
 			}
@@ -2295,7 +2376,7 @@ static void FlagCommand(unsigned int* flags, unsigned int defaultflags)
 			*flags |= flag;
 
 			for (j = 1; j <= NUM_ITEMFLAGS; j++) {
-				if (flag & (1 << (j - 1))) {
+				if (flag & (1u << (j - 1))) {
 					priorities[j - 1] = i + offset;
 				}
 			}
@@ -2449,7 +2530,7 @@ item_t	tp_items[] = {
                         {	it_rune3,	&tp_name_rune3,	"progs/end3.mdl",
                           {0, 0, 20},	18,
                         },
-                        {	(unsigned int) it_rune4,	&tp_name_rune4,	"progs/end4.mdl",
+                        {	it_rune4,	&tp_name_rune4,	"progs/end4.mdl",
                           {0, 0, 20},	18,
                         },
                         {	it_ra|it_ya|it_ga, NULL,	"progs/armor.mdl",
@@ -2491,20 +2572,33 @@ static int FindNearestItem (int flags, item_t **pitem)
 {
 	frame_t *frame;
 	packet_entities_t *pak;
+	entity_state_t rd_ent, best_entity;
+	qbool replacement = CL_RD_Valid();
 	entity_state_t *ent, *bestent = NULL;
-	int	i;
+	int	i, entity_count;
 	float bestdist, dist;
 	vec3_t org, v;
 	item_t *item;
 
 	VectorCopy (cl.frames[cl.validsequence & UPDATE_MASK].playerstate[cl.playernum].origin, org);
 
-	// look in previous frame
+	// The previous frame still contains the item that was just picked up.
 	frame = &cl.frames[cl.oldvalidsequence&UPDATE_MASK];
 	pak = &frame->packet_entities;
 	bestdist = 100 * 100;
 	*pitem = NULL;
-	for (i = 0, ent = pak->entities; i < pak->num_entities; i++, ent++) {
+	entity_count = replacement ? CL_RD_SlotLimit() : pak->num_entities;
+	for (i = 0; i < entity_count; i++) {
+		if (replacement) {
+			const rd_client_entity_t *entity = CL_RD_Entity(i, true);
+			if (!entity)
+				continue;
+			CL_RD_ToLegacy(&entity->state, &rd_ent);
+			ent = &rd_ent;
+		}
+		else {
+			ent = &pak->entities[i];
+		}
 		item = model2item[ent->modelindex];
 		if (!item || !(item->itemflag & flags))
 			continue;
@@ -2515,7 +2609,8 @@ static int FindNearestItem (int flags, item_t **pitem)
 
 		if (dist <= bestdist) {
 			bestdist = dist;
-			bestent = ent;
+			best_entity = *ent;
+			bestent = &best_entity;
 			*pitem = item;
 		}
 	}
@@ -2771,7 +2866,7 @@ qbool TP_IsItemVisible(item_vis_t *visitem)
 	VectorNegate (visitem->dir, v);
 	VectorNormalizeFast (v);
 	VectorMA (visitem->entorg, visitem->radius, v, end);
-	trace = PM_TraceLine (visitem->vieworg, end);
+	trace = PM_TraceLineForVisibility(visitem->vieworg, end);
 	if ((int)trace.fraction == 1)
 		return true;
 
@@ -2779,7 +2874,7 @@ qbool TP_IsItemVisible(item_vis_t *visitem)
 	VectorSubtract (visitem->vieworg, end, v);
 	VectorNormalizeFast (v);
 	VectorMA (end, visitem->radius, v, end);
-	trace = PM_TraceLine (visitem->vieworg, end);
+	trace = PM_TraceLineForVisibility(visitem->vieworg, end);
 	if ((int)trace.fraction == 1)
 		return true;
 
@@ -2787,7 +2882,7 @@ qbool TP_IsItemVisible(item_vis_t *visitem)
 	VectorSubtract(visitem->vieworg, end, v);
 	VectorNormalizeFast(v);
 	VectorMA(end, visitem->radius, v, end);
-	trace = PM_TraceLine(visitem->vieworg, end);
+	trace = PM_TraceLineForVisibility(visitem->vieworg, end);
 	if ((int)trace.fraction == 1)
 		return true;
 
@@ -2795,7 +2890,7 @@ qbool TP_IsItemVisible(item_vis_t *visitem)
 	VectorSubtract(visitem->vieworg, end, v);
 	VectorNormalizeFast(v);
 	VectorMA (end, visitem->radius, v, end);
-	trace = PM_TraceLine(visitem->vieworg, end);
+	trace = PM_TraceLineForVisibility(visitem->vieworg, end);
 	if ((int)trace.fraction == 1)
 		return true;
 
@@ -2804,7 +2899,7 @@ qbool TP_IsItemVisible(item_vis_t *visitem)
 	VectorSubtract(visitem->vieworg, end, v);
 	VectorNormalizeFast(v);
 	VectorMA(end, visitem->radius, v, end);
-	trace = PM_TraceLine(visitem->vieworg, end);
+	trace = PM_TraceLineForVisibility(visitem->vieworg, end);
 	if ((int)trace.fraction == 1)
 		return true;
 
@@ -2837,8 +2932,10 @@ static float TP_RankPoint(item_vis_t *visitem)
 void TP_FindPoint (void)
 {
 	packet_entities_t *pak;
+	entity_state_t rd_ent, best_entity;
+	qbool replacement = CL_RD_Valid();
 	entity_state_t *ent;
-	int	i, j, tempflags;
+	int	i, j, tempflags, entity_count;
 	unsigned int pointflags_dmm;
 	float best = -1, rank;
 	entity_state_t *bestent = NULL;
@@ -2869,7 +2966,18 @@ void TP_FindPoint (void)
 	}
 
 	pak = &cl.frames[cl.validsequence & UPDATE_MASK].packet_entities;
-	for (i = 0,ent = pak->entities; i < pak->num_entities; i++, ent++) {
+	entity_count = replacement ? CL_RD_SlotLimit() : pak->num_entities;
+	for (i = 0; i < entity_count; i++) {
+		if (replacement) {
+			const rd_client_entity_t *entity = CL_RD_Entity(i, false);
+			if (!entity)
+				continue;
+			CL_RD_ToLegacy(&entity->state, &rd_ent);
+			ent = &rd_ent;
+		}
+		else {
+			ent = &pak->entities[i];
+		}
 		item = model2item[ent->modelindex];
 		if (!item || !(item->itemflag & pointflags_dmm))
 			continue;
@@ -2911,7 +3019,8 @@ void TP_FindPoint (void)
 		// check if we can actually see the object
 		if ((rank < best || best < 0) && TP_IsItemVisible(&visitem)) {
 			best = rank;
-			bestent = ent;
+			best_entity = *ent;
+			bestent = &best_entity;
 			bestitem = item;
 		}
 	}
@@ -3364,6 +3473,8 @@ void TP_Init (void)
 	Cvar_Register (&tp_need_weapon);
 	Cvar_Register (&tp_need_rl);
 
+	Cvar_Register(&cl_autoshownick);
+
 	TP_LocFiles_Init();
 
 	Cvar_ResetCurrentGroup();
@@ -3371,6 +3482,7 @@ void TP_Init (void)
 	Cmd_AddCommand ("enemycolor", TP_EnemyColor_f);
 
 	Cmd_AddCommand ("tp_msgreport", TP_Msg_Report_f);
+	Cmd_AddCommand ("tp_msgreportinlay", TP_Msg_Report_Inlay_f);
 	Cmd_AddCommand ("tp_msgcoming", TP_Msg_Coming_f);
     Cmd_AddCommand ("tp_msglost", TP_Msg_Lost_f);
     Cmd_AddCommand ("tp_msgenemypwr", TP_Msg_EnemyPowerup_f);

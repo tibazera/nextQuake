@@ -66,21 +66,29 @@ void GLM_PreRenderView(void)
 	extern cvar_t r_telecolor, r_lavacolor, r_slimecolor, r_watercolor, r_fastturb, r_skycolor;
 	extern cvar_t gl_textureless;
 	int i, active_lights = 0;
+	float blend_alpha;
 
 	// General constants
 	frameConstants.time = cl.time;
 	frameConstants.gamma = bound(0.3, v_gamma.value, 3);
 	frameConstants.contrast = bound(1, v_contrast.value, 3);
+	if (R_OldGammaBehaviour()) {
+		extern float vid_gamma;
+
+		// The palette and textures already have vid_gamma baked in
+		frameConstants.gamma /= vid_gamma;
+		frameConstants.contrast = pow(frameConstants.contrast, vid_gamma);
+	}
 	frameConstants.r_alphatestfont = gl_alphafont.integer ? 0 : 1;
-	// R_PolyBlend() already applies v_blend separately; this pass never blends.
-	frameConstants.v_blend[0] = 0;
-	frameConstants.v_blend[1] = 0;
-	frameConstants.v_blend[2] = 0;
-	frameConstants.v_blend[3] = 1;
+	blend_alpha = R_PostProcessViewBlend() ? v_blend[3] : 0;
+	frameConstants.v_blend[0] = v_blend[0] * blend_alpha;
+	frameConstants.v_blend[1] = v_blend[1] * blend_alpha;
+	frameConstants.v_blend[2] = v_blend[2] * blend_alpha;
+	frameConstants.v_blend[3] = 1 - blend_alpha;
 
 	// Lights
 	for (i = 0; i < MAX_DLIGHTS; ++i) {
-		if (cl_dlight_active[i / 32] & (1 << (i % 32))) {
+		if (cl_dlight_active[i / 32] & (1u << (i % 32))) {
 			extern cvar_t gl_colorlights;
 
 			dlight_t* light = &cl_dlights[i];

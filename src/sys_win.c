@@ -20,6 +20,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 #include <windows.h>
+#include <SDL.h>
+#include <SDL_syswm.h>
 #include <commctrl.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -29,8 +31,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <conio.h>		// _putch
 #include <tchar.h>
 #include "keys.h"
+#include "cl_session.h"
 #include "server.h"
-#include "pcre2.h"
 #include <shlobj.h>
 
 // "Starting with the Release 302 drivers, application developers can direct the
@@ -67,7 +69,7 @@ __attribute__((dllexport)) DWORD AmdPowerXpressRequestHighPerformance = 0x000000
 #define NOT_FOCUS_SLEEP	20				// sleep time when not focus
 
 void OnChange_sys_highpriority (cvar_t *, char *, qbool *);
-cvar_t	sys_highpriority = {"sys_highpriority", "0", 0, OnChange_sys_highpriority};
+cvar_t	sys_highpriority = {"sys_highpriority", "0", CVAR_NOTFROMSERVER, OnChange_sys_highpriority};
 
 static HANDLE	qwclsemaphore;
 static HANDLE	tevent;
@@ -86,8 +88,6 @@ typedef HRESULT (WINAPI *SetProcessDpiAwarenessFunc)(_In_ DWORD value);
 #define WH_KEYBOARD_LL 13
 #endif
 
-unsigned int windows_keys_down, windows_keys_up;
-
 static HHOOK WinKeyHook;
 static qbool WinKeyHook_isActive;
 static qbool ScreenSaver_isDisabled = false;
@@ -95,15 +95,32 @@ static qbool PowerOff_isDisabled = false;
 
 LRESULT CALLBACK LLWinKeyHook(int Code, WPARAM wParam, LPARAM lParam);
 void OnChange_sys_disableWinKeys(cvar_t *var, char *string, qbool *cancel);
-cvar_t	sys_disableWinKeys = {"sys_disableWinKeys", "0", 0, OnChange_sys_disableWinKeys};
+cvar_t	sys_disableWinKeys = {"sys_disableWinKeys", "0", CVAR_NOTFROMSERVER, OnChange_sys_disableWinKeys};
 
 extern qbool ActiveApp, Minimized;
+
+static int session_disable_win_keys;
+static qbool session_input_fullscreen, session_text_entry;
+
+static qbool Sys_InputOwnerActive(void)
+{
+	SDL_SysWMinfo wm;
+	SDL_Window *window = SDL_GetKeyboardFocus();
+	if (CL_SessionIsWorker() || !window)
+		return false;
+	SDL_VERSION(&wm.version);
+	return SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS &&
+		GetForegroundWindow() == wm.info.win.window && !IsIconic(wm.info.win.window);
+}
 
 static void ReleaseKeyHook (void)
 {
 	if (WinKeyHook_isActive) {
 		UnhookWindowsHookEx (WinKeyHook);
 		WinKeyHook_isActive = false;
+		/* Intercepted GUI presses bypass SDL's physical key array. Their
+		 * later native releases may be ignored after capture ends. */
+		SDL_SetModState(SDL_GetModState() & ~KMOD_GUI);
 	}
 }
 
@@ -121,7 +138,9 @@ void OnChange_sys_disableWinKeys(cvar_t *var, char *string, qbool *cancel)
 {
 	extern cvar_t r_fullscreen;
 
-	if (Q_atof(string) == 1 || (Q_atof(string) == 2 && r_fullscreen.value))
+	int mode = CL_SessionIsCoordinator() ? session_disable_win_keys : Q_atof(string);
+	qbool fullscreen = CL_SessionIsCoordinator() ? session_input_fullscreen : r_fullscreen.value != 0;
+	if (Sys_InputOwnerActive() && (mode == 1 || (mode == 2 && fullscreen)))
 	{
 		if (!WinKeyHook_isActive) 
 		{
@@ -140,54 +159,63 @@ void OnChange_sys_disableWinKeys(cvar_t *var, char *string, qbool *cancel)
 	}
 }
 
-LRESULT CALLBACK LLWinKeyHook(int Code, WPARAM wParam, LPARAM lParam) 
+LRESULT CALLBACK LLWinKeyHook(int Code, WPARAM wParam, LPARAM lParam)
 {
-	PKBDLLHOOKSTRUCT p = (PKBDLLHOOKSTRUCT) lParam;
-	unsigned int* flags = (p->flags & LLKHF_UP) ? &windows_keys_up : &windows_keys_down;
-
-	switch (p->vkCode)
-	{
-		case VK_LWIN:
-			*flags |= WINDOWS_LWINDOWSKEY;
-			return 1;
-		case VK_RWIN:
-			*flags |= WINDOWS_RWINDOWSKEY;
-			return 1;
-		case VK_APPS:
-			*flags |= WINDOWS_MENU;
-			return 1;
-		case VK_SNAPSHOT:
-			*flags |= WINDOWS_PRINTSCREEN;
-			return 1;
-		case VK_CAPITAL:
-			if (key_dest != key_console && key_dest != key_message) {
-				// Don't toggle capslock when in game
-				*flags |= WINDOWS_CAPSLOCK;
-				return 1;
-			}
-			break;
+	if (Code != HC_ACTION || !Sys_InputOwnerActive())
+		return CallNextHookEx(NULL, Code, wParam, lParam);
+	PKBDLLHOOKSTRUCT p = (PKBDLLHOOKSTRUCT)lParam;
+	SDL_Scancode scancode;
+	SDL_Keymod modifier = KMOD_NONE;
+	switch (p->vkCode) {
+	case VK_LWIN: scancode = SDL_SCANCODE_LGUI; modifier = KMOD_LGUI; break;
+	case VK_RWIN: scancode = SDL_SCANCODE_RGUI; modifier = KMOD_RGUI; break;
+	case VK_APPS: scancode = SDL_SCANCODE_APPLICATION; break;
+	case VK_SNAPSHOT: scancode = SDL_SCANCODE_PRINTSCREEN; break;
+	case VK_CAPITAL:
+		if (CL_SessionIsCoordinator() ? session_text_entry : (key_dest == key_console || key_dest == key_message))
+			return CallNextHookEx(NULL, Code, wParam, lParam);
+		scancode = SDL_SCANCODE_CAPSLOCK;
+		break;
+	default:
+		return CallNextHookEx(NULL, Code, wParam, lParam);
 	}
+	/* Join SDL's event queue at the source instead of batching down/up masks
+	 * after the pump. Preserve key identity, order, and modifiers for both the
+	 * game and menu. Hooks must not perform any window/capture operations. */
+	SDL_Event event;
+	SDL_Window *window = SDL_GetKeyboardFocus();
+	qbool down = !(p->flags & LLKHF_UP);
+	SDL_Keymod mods = SDL_GetModState();
+	if (modifier) {
+		mods = down ? (mods | modifier) : (mods & ~modifier);
+		SDL_SetModState(mods);
+	}
+	memset(&event, 0, sizeof(event));
+	event.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+	event.key.timestamp = SDL_GetTicks();
+	event.key.windowID = window ? SDL_GetWindowID(window) : 0;
+	event.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+	event.key.keysym.scancode = scancode;
+	event.key.keysym.sym = SDL_GetKeyFromScancode(scancode);
+	event.key.keysym.mod = mods;
+	SDL_PushEvent(&event);
+	return 1;
+}
 
-	return CallNextHookEx(NULL, Code, wParam, lParam);
+void Sys_SessionInputPolicy(int disable_win_keys, qbool fullscreen, qbool text_entry)
+{
+	session_disable_win_keys = disable_win_keys;
+	session_input_fullscreen = fullscreen;
+	session_text_entry = text_entry;
+	Sys_ActiveAppChanged();
 }
 
 void Sys_ActiveAppChanged(void)
 {
-	static qbool appWasActive = true;
-	static qbool hookWasActive = false;
-
-	if (appWasActive == ActiveApp)
-		return;
-
-	appWasActive = ActiveApp;
-	if (ActiveApp && hookWasActive) {
-		RegisterKeyHook();
-	}
-	else if (!ActiveApp) {
-		hookWasActive = WinKeyHook_isActive;
-
-		ReleaseKeyHook();
-	}
+	qbool cancel = false;
+	/* Re-evaluate the setting on both OS focus and session ownership changes.
+	 * A background engine must never retain a global low-level key hook. */
+	OnChange_sys_disableWinKeys(&sys_disableWinKeys, sys_disableWinKeys.string, &cancel);
 }
 
 #endif
@@ -246,186 +274,6 @@ void OnChange_sys_highpriority (cvar_t *var, char *s, qbool *cancel)
 // FILE IO
 //===============================================================================
 
-void Sys_mkdir (const char *path) 
-{
-	_mkdir (path);
-}
-
-int Sys_remove (char *path)
-{
-	return remove(path);
-}
-
-int Sys_rmdir (const char *path)
-{
-	return _rmdir(path);
-}
-
-// D-Kure: This is added for FTE vfs
-int Sys_EnumerateFiles (char *gpath, char *match, int (*func)(char *, int, void *), void *parm)
-{
-	HANDLE r;
-	WIN32_FIND_DATA fd; 
-	char apath[MAX_OSPATH];
-	char apath2[MAX_OSPATH];
-	char file[MAX_OSPATH];
-	char *s;
-	int go;
-	if (!gpath)
-		return 0;
-
-	snprintf(apath, sizeof(apath), "%s/%s", gpath, match);
-	for (s = apath+strlen(apath)-1; s> apath; s--)
-	{
-		if (*s == '/') 
-			break;
-	}
-	*s = '\0';
-
-	// This is what we ask windows for.
-	snprintf(file, sizeof(file), "%s/*.*", apath);
-
-	// We need to make apath contain the path in match but not gpath
-	strlcpy(apath2, match, sizeof(apath));
-	match = s+1;
-	for (s = apath2+strlen(apath2)-1; s> apath2; s--)
-	{
-		if (*s == '/')
-			break;
-	}
-	*s = '\0';
-	if (s != apath2)
-		strlcat (apath2, "/", sizeof (apath2));
-
-	r = FindFirstFile(file, &fd);
-	if (r==(HANDLE)-1)
-		return 1;
-	go = true;
-	do
-	{
-		if (*fd.cFileName == '.');  // Don't ever find files with a name starting with '.'
-		else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)    //is a directory
-		{
-			if (wildcmp(match, fd.cFileName))
-			{
-				snprintf(file, sizeof(file), "%s%s/", apath2, fd.cFileName);
-				go = func(file, fd.nFileSizeLow, parm);
-			}
-		}
-		else
-		{
-			if (wildcmp(match, fd.cFileName))
-			{
-				snprintf(file, sizeof(file), "%s%s", apath2, fd.cFileName);
-				go = func(file, fd.nFileSizeLow, parm);
-			}
-		}
-	}
-	while(FindNextFile(r, &fd) && go);
-	FindClose(r);
-
-	return go;
-}
-
-#ifndef CLIENTONLY
-/*
-================
-Sys_listdir
-================
-*/
-dir_t Sys_listdir (const char *path, const char *ext, int sort_type)
-{
-	static file_t	list[MAX_DIRFILES];
-	dir_t	dir;
-	HANDLE	h;
-	WIN32_FIND_DATA fd;
-	char	pathname[MAX_DEMO_NAME];
-	qbool all;
-
-	PCRE2_SIZE	error_offset;
-	pcre2_code	*preg = NULL;
-	pcre2_match_data *match_data = NULL;
-	int error;
-
-	memset(list, 0, sizeof(list));
-	memset(&dir, 0, sizeof(dir));
-
-	dir.files = list;
-	all = !strncmp(ext, ".*", 3);
-	if (!all) {
-		if (!(preg = pcre2_compile((PCRE2_SPTR)ext, PCRE2_ZERO_TERMINATED, PCRE2_CASELESS, &error, &error_offset, NULL))) {
-			Con_Printf("Sys_listdir: pcre2_compile(%s) error: %d at offset %d\n",
-				ext, error, error_offset);
-			return dir;
-		}
-	}
-
-	snprintf(pathname, sizeof(pathname), "%s/*.*", path);
-	if ((h = FindFirstFile (pathname , &fd)) == INVALID_HANDLE_VALUE)
-	{
-		if (!all) {
-			pcre2_code_free(preg);
-		}
-		return dir;
-	}
-
-	do
-	{
-		if (!strncmp(fd.cFileName, ".", 2) || !strncmp(fd.cFileName, "..", 3))
-			continue;
-		if (!all)
-		{
-			match_data = pcre2_match_data_create_from_pattern(preg, NULL);
-			error = pcre2_match(preg, (PCRE2_SPTR)fd.cFileName,
-				strlen(fd.cFileName), 0, 0, match_data, NULL);
-			pcre2_match_data_free(match_data);
-			if (error < 0) {
-				if (error != PCRE2_ERROR_NOMATCH) {
-					Con_Printf("Sys_listdir: pcre2_match(%s, %s) error code: %d\n",
-						ext, fd.cFileName, error);
-				}
-				continue;
-			}
-		}
-
-		if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-			//bliP: list dir
-			dir.numdirs++;
-			list[dir.numfiles].isdir = true;
-			list[dir.numfiles].size = list[dir.numfiles].time = 0;
-		}
-		else {
-			list[dir.numfiles].isdir = false;
-			snprintf(pathname, sizeof(pathname), "%s/%s", path, fd.cFileName);
-			list[dir.numfiles].time = 0; //Sys_FileTime(pathname);
-			dir.size += (list[dir.numfiles].size = fd.nFileSizeLow);
-		}
-		strlcpy (list[dir.numfiles].name, fd.cFileName, sizeof(list[0].name));
-
-		if (++dir.numfiles == MAX_DIRFILES - 1) {
-			break;
-		}
-	} while (FindNextFile(h, &fd));
-
-	FindClose (h);
-	if (!all) {
-		pcre2_code_free(preg);
-	}
-
-	switch (sort_type)
-	{
-	case SORT_NO: break;
-	case SORT_BY_DATE:
-		qsort((void *)list, dir.numfiles, sizeof(file_t), Sys_compare_by_date);
-		break;
-	case SORT_BY_NAME:
-		qsort((void *)list, dir.numfiles, sizeof(file_t), Sys_compare_by_name);
-		break;
-	}
-	return dir;
-}
-#endif
-
 // ===============================================================================
 // SYSTEM IO
 // ===============================================================================
@@ -464,7 +312,7 @@ static void Sys_DisableScreenSaving(void)
 	}
 }
 
-void Sys_Error (char *error, ...) 
+void Sys_Error (const char *error, ...)
 {
 	va_list argptr;
 	char text[1024];
@@ -657,8 +505,8 @@ void WinCheckOSInfo(void)
 		return;
 	}
 
-	if (vinfo.dwPlatformId != VER_PLATFORM_WIN32_NT || vinfo.dwMajorVersion < 5 || (vinfo.dwMajorVersion == 5 && vinfo.dwMinorVersion < 1)) {
-		Sys_Error("ezQuake requires at least Windows XP.");
+	if (vinfo.dwPlatformId != VER_PLATFORM_WIN32_NT || vinfo.dwMajorVersion < 6 || (vinfo.dwMajorVersion == 6 && vinfo.dwMinorVersion < 1)) {
+		Sys_Error("unezQuake requires at least Windows 7.");
 		return;
 	}
 
@@ -679,7 +527,7 @@ void WinCheckOSInfo(void)
 
 void Sys_Init_ (void) 
 {
-	if (!COM_CheckParm(cmdline_param_client_allowmultipleclients))
+	if (!CL_SessionIsWorker() && !COM_CheckParm(cmdline_param_client_allowmultipleclients))
 	{
 		// Mutex will fail if semaphore already exists.
 		qwclsemaphore = CreateMutex(
@@ -728,7 +576,7 @@ void Sys_Init_ (void)
 // WINDOWS CRAP
 //==============================================================================
 
-#define MAX_NUM_ARGVS	50
+#define MAX_NUM_ARGVS (50 + SESSION_INTERNAL_ARGVS)
 
 int		argc;
 char	*argv[MAX_NUM_ARGVS];
@@ -736,50 +584,53 @@ static char exename[1024] = {0};
 
 void ParseCommandLine (char *lpCmdLine) 
 {
-    int i;
+	int i;
+	char *read = lpCmdLine, *write = lpCmdLine;
 	argc = 1;
 	argv[0] = exename;
+	i = GetModuleFileNameA(NULL, exename, sizeof(exename) - 1);
+	exename[i > 0 && i < sizeof(exename) ? i : 0] = 0;
+	strlcpy(exename, COM_SkipPath(exename), sizeof(exename));
 
-	if(!(i = GetModuleFileName(NULL, exename, sizeof(exename)-1))) // here we get loong string, with full path
-		exename[0] = 0; // oh, something bad
-	else 
-	{
-		exename[i] = 0; // ensure null terminator
-		strlcpy(exename, COM_SkipPath(exename), sizeof(exename));
-	}
-
-	while (*lpCmdLine && (argc < MAX_NUM_ARGVS))
-	{
-		while (*lpCmdLine && ((*lpCmdLine <= 32) || (*lpCmdLine > 126)))
-			lpCmdLine++;
-
-		if (*lpCmdLine)
-		{
-			if (*lpCmdLine == '\"')
-			{
-				lpCmdLine++;
-
-				argv[argc] = lpCmdLine;
-				argc++;
-
-				while (*lpCmdLine && *lpCmdLine != '\"') // this include chars less that 32 and greate than 126... is that evil?
-					lpCmdLine++;
+	/* Windows quoting rules, including escaped quotes and trailing backslashes.
+	 * Workers are launched from an argv array; the conversion must round-trip. */
+	while (*read && argc < MAX_NUM_ARGVS) {
+		qbool quoted = false;
+		while (*read == ' ' || *read == '\t')
+			++read;
+		if (!*read)
+			break;
+		argv[argc++] = write;
+		while (*read && (quoted || (*read != ' ' && *read != '\t'))) {
+			int slashes = 0;
+			while (*read == '\\') {
+				++slashes;
+				++read;
 			}
-			else
-			{
-				argv[argc] = lpCmdLine;
-				argc++;
-
-				while (*lpCmdLine && ((*lpCmdLine > 32) && (*lpCmdLine <= 126)))
-					lpCmdLine++;
+			if (*read == '"') {
+				for (i = 0; i < slashes / 2; ++i)
+					*write++ = '\\';
+				if (slashes & 1)
+					*write++ = *read++;
+				else {
+					++read;
+					if (quoted && *read == '"')
+						*write++ = *read++;
+					else
+						quoted = !quoted;
+				}
 			}
-
-			if (*lpCmdLine)
-			{
-				*lpCmdLine = 0;
-				lpCmdLine++;
+			else {
+				while (slashes--)
+					*write++ = '\\';
+				if (*read && (quoted || (*read != ' ' && *read != '\t')))
+					*write++ = *read++;
 			}
 		}
+		/* Advance before terminating: read/write may still point at the same byte. */
+		while (*read == ' ' || *read == '\t')
+			++read;
+		*write++ = 0;
 	}
 }
 
@@ -1263,8 +1114,11 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 
 	ParseCommandLine(lpCmdLine);
 
+	COM_InitArgv(argc, argv);
+	CL_SessionsEarlyInit();
+
 	// Check if we're the registered QW url protocol handler.
-	if (!WinCheckQWURL() && ((argc + 3) < MAX_NUM_ARGVS))
+	if (!CL_SessionIsWorker() && !WinCheckQWURL() && ((argc + 3) < 50))
 	{
 		// User doesn't want to be bothered again.
 		argv[argc++] = "+cl_verify_qwprotocol";
@@ -1283,7 +1137,8 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 			qconsole_log = fopen(s, "a");
 	}
 
-	Sys_DisableScreenSaving();
+	if (!CL_SessionIsWorker())
+		Sys_DisableScreenSaving();
 
 	// Take the greater of all the available memory or half the total memory,
 	// but at least 8 Mb and no more than 32 Mb, unless they explicitly request otherwise
@@ -1331,72 +1186,6 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
     return TRUE;	/* return success of application */
 }
 
-void MakeDirent(sys_dirent *ent, WIN32_FIND_DATA *data)
-{
-    FILETIME ft1;
-
-    strlcpy (ent->fname, data->cFileName, min(strlen(data->cFileName)+1, MAX_PATH_LENGTH));
-
-	ent->size = (data->nFileSizeHigh > 0) ? 0xffffffff : data->nFileSizeLow;
-
-    FileTimeToLocalFileTime(&data->ftLastWriteTime, &ft1);
-    FileTimeToSystemTime(&ft1, &ent->time);
-
-	ent->directory = (data->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
-	ent->hidden = (data->dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ? 1 : 0;
-}
-
-SysDirEnumHandle Sys_ReadDirFirst(sys_dirent *ent)
-{
-    HANDLE search;
-    WIN32_FIND_DATA data;
-
-    search = FindFirstFile("*", &data);
-
-    if (search == (HANDLE)ERROR_INVALID_HANDLE)
-        return 0;
-
-    MakeDirent(ent, &data);
-
-    return (SysDirEnumHandle) search;
-}
-
-int Sys_ReadDirNext(SysDirEnumHandle search, sys_dirent *ent)
-{
-    WIN32_FIND_DATA data;
-    if (!FindNextFile((HANDLE)search, &data))
-        return 0;
-
-    MakeDirent(ent, &data);
-    return 1;
-}
-
-void Sys_ReadDirClose(SysDirEnumHandle search)
-{
-    FindClose((HANDLE)search);
-}
-
-int Sys_chdir (const char *path)
-{
-    if (SetCurrentDirectory(path))
-        return 1;
-    else
-        return 0;
-}
-
-char * Sys_getcwd (char *buf, int bufsize)
-{
-    if (GetCurrentDirectory(bufsize, buf))
-        return buf;
-    else
-        return NULL;
-}
-
-char *Sys_fullpath(char *absPath, const char *relPath, int maxLength)
-{
-    return _fullpath(absPath, relPath, maxLength);
-} 
-
 void Sys_GetFullExePath(char *path, unsigned int path_length, int long_name)
 {
 	GetModuleFileName(GetModuleHandle(NULL), path, path_length);
@@ -1410,7 +1199,7 @@ void Sys_GetFullExePath(char *path, unsigned int path_length, int long_name)
 #define EZQUAKE_MAILSLOT	"\\\\.\\mailslot\\ezquake"
 #define MAILSLOT_BUFFERSIZE 1024
 
-HANDLE ezquake_server_mailslot;
+HANDLE ezquake_server_mailslot = INVALID_HANDLE_VALUE;
 
 void Sys_InitIPC(void)
 {	
@@ -1549,7 +1338,8 @@ int Sys_Script (const char *path, const char *args)
 {
 	STARTUPINFO			si;
 	PROCESS_INFORMATION	pi;
-	char cmdline[1024], curdir[MAX_OSPATH];
+	char *cmdline, curdir[MAX_OSPATH];
+	BOOL started;
 
 	memset (&si, 0, sizeof(si));
 	si.cb = sizeof(si);
@@ -1558,67 +1348,13 @@ int Sys_Script (const char *path, const char *args)
 
 	GetCurrentDirectory(sizeof(curdir), curdir);
 
-
-	snprintf(cmdline, sizeof(cmdline), "%s\\sh.exe %s.qws %s", curdir, path, args);
+	cmdline = Q_strdup_printf("%s\\sh.exe %s.qws %s", curdir, path, args);
 	strlcat(curdir, va("\\%s", fs_gamedir+2), MAX_OSPATH);
 
-	return CreateProcess (NULL, cmdline, NULL, NULL,
-	                      FALSE, 0/*DETACHED_PROCESS CREATE_NEW_CONSOLE*/ , NULL, curdir, &si, &pi);
-}
-
-//=========================================================================
-
-DL_t Sys_DLOpen (const char *path)
-{
-	return LoadLibrary (path);
-}
-
-qbool Sys_DLClose (DL_t dl)
-{
-	return FreeLibrary (dl);
-}
-
-void *Sys_DLProc (DL_t dl, const char *name)
-{
-	return (void *) GetProcAddress (dl, name);
-}
-
-//===========================================================================
-
-void Sys_CloseLibrary(dllhandle_t *lib)
-{
-	FreeLibrary((HMODULE)lib);
-}
-
-dllhandle_t *Sys_LoadLibrary(const char *name, dllfunction_t *funcs)
-{
-	int i;
-	HMODULE lib;
-
-	lib = LoadLibrary(name);
-	if (!lib)
-		return NULL;
-
-	for (i = 0; funcs[i].name; i++)
-	{
-		*funcs[i].funcptr = GetProcAddress(lib, funcs[i].name);
-		if (!*funcs[i].funcptr)
-			break;
-	}
-	if (funcs[i].name)
-	{
-		Sys_CloseLibrary((dllhandle_t*)lib);
-		lib = NULL;
-	}
-
-	return (dllhandle_t*)lib;
-}
-
-void *Sys_GetAddressForName(dllhandle_t *module, const char *exportname)
-{
-	if (!module)
-		return NULL;
-	return GetProcAddress((HINSTANCE)module, exportname);
+	started = CreateProcess (NULL, cmdline, NULL, NULL,
+	                         FALSE, 0/*DETACHED_PROCESS CREATE_NEW_CONSOLE*/ , NULL, curdir, &si, &pi);
+	Q_free(cmdline);
+	return started;
 }
 
 // ===========================================================================
@@ -1630,6 +1366,8 @@ void *Sys_GetAddressForName(dllhandle_t *module, const char *exportname)
 // See: https://github.com/flibitijibibo/FNA-MGHistory/issues/277
 void Sys_CancelDeadKey (void)
 {
+	if (CL_SessionRequestDeadKeyCancel() || !CL_SessionWindowIsFocused() || CL_SessionWindowIsMinimized())
+		return;
 	INPUT input[2] = { { 0 } };
 	input[0].type = input[1].type = INPUT_KEYBOARD;
 	input[0].ki.wVk = input[1].ki.wVk = VK_BACK;
@@ -1644,25 +1382,6 @@ const char* Sys_FontsDirectory(void)
 	if (!SHGetSpecialFolderPath(NULL, path, CSIDL_FONTS, 0)) {
 		path[0] = 0;
 	}
-
-	return path;
-}
-
-const char* Sys_HomeDirectory(void)
-{
-	static char path[MAX_OSPATH];
-
-	// gets "C:\documents and settings\johnny\my documents" path
-	if (!SHGetSpecialFolderPath(0, path, CSIDL_PERSONAL, 0)) {
-		path[0] = 0;
-	}
-
-	// <Cokeman> yea, but it shouldn't be in My Documents
-	// <Cokeman> it should be in the application data dir
-	// c:\documents and settings\<user>\application data
-	//if (!SHGetSpecialFolderPath(0, path, CSIDL_APPDATA, 0)) {
-	//	path[0] = 0;
-	//}
 
 	return path;
 }

@@ -88,6 +88,7 @@ int Player_NumtoSlot (int num);
 int Player_GetSlot(char *arg, qbool prioritise_user_id);
 int Player_GetTrackId(int player_id);
 char *Player_MyName(void);
+char *Player_StripNameColor(const char *name);
 
 ///
 /// Nick completion related
@@ -139,7 +140,7 @@ void CharsToWhite(char* start, char* end);
 ///
 
 qbool Utils_RegExpMatch(char *regexp, char *matchstring);
-qbool Utils_RegExpGetGroup(char *regexp, char *matchstring, const char **resultstring, int *resultlength, int group);
+qbool Utils_RegExpGetGroup(char *regexp, char *matchstring, const char **resultstring, size_t *resultlength, int group);
 void Utils_RegExpFreeSubstring(char* substring);
 
 // regexp match support for group operations in scripts

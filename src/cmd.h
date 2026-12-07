@@ -20,6 +20,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 // cmd.h -- Command buffer and command execution
 
+#ifndef CMD_H
+#define CMD_H
+
 //===========================================================================
 
 /*
@@ -167,7 +170,15 @@ void Cmd_ExpandString (const char *data, char *dest);
 // Expands all $cvar or $macro expressions.
 // dest should point to a 1024-byte buffer
 
+void Cmd_ExpandUntrustedString (const char *data, char *dest);
+// As Cmd_ExpandString, for text from files the server can supply (.loc files);
+// CVAR_NOUNSAFEEXPAND cvars are never expanded.
+
 void Cmd_TokenizeString (const char *text);
+#ifdef SV_HAS_CSQC
+// Expose a CSQC event name as one raw argument, including any spaces.
+void Cmd_SetRawArgv0 (const char *text);
+#endif
 // Takes a null terminated string.  Does not need to be /n terminated.
 // breaks the string up into arg tokens.
 
@@ -231,3 +242,5 @@ typedef struct legacycmd_s
 } legacycmd_t;
 
 extern legacycmd_t* legacycmds;
+
+#endif // CMD_H
