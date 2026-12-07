@@ -46,7 +46,7 @@ jobs:
         echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
     - name: Restore vcpkg binary cache
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: .vcpkg-cache
         key: vcpkg-arm64-android-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/triplets/**') }}-${{ hashFiles('.git/modules/vcpkg/HEAD') }}
