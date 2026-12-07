@@ -53,7 +53,7 @@ jobs:
         restore-keys: vcpkg-arm64-android-
 
     - name: Set up Gradle
-      uses: gradle/actions/setup-gradle@v4
+      uses: gradle/actions/setup-gradle@v6
 
     - name: Build Debug APK
       run: |
