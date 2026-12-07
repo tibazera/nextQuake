@@ -3514,6 +3514,13 @@ void CL_StopPlayback(void)
 		}
 		stddev = sqrt(stddev / frames2);
 		Com_Printf("... avg frametime %0.3fms, std dev %0.3fms\n", avg_ms, stddev);
+#ifdef __ANDROID__
+		{
+			// benchmarks are read over adb (docs/perf-benchmarks.md)
+			extern int __android_log_print(int prio, const char *tag, const char *fmt, ...);
+			__android_log_print(4, "nq-timedemo", "%i frames %5.1f seconds %5.1f fps, avg %0.3fms, std dev %0.3fms, worst %dms", frames, time, frames / time, avg_ms, stddev, cls.td_frametime_max);
+		}
+#endif
 		Com_Printf("... %d frames vs %d\n", frames2, frames);
 		Com_Printf("... %5.1fs vs %5.1fs\n", renderTime, time);
 		Com_Printf("... non-rendering time %5.1fs\n", cls.td_nonrendering);
