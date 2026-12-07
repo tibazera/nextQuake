@@ -1037,9 +1037,6 @@ void SCR_UpdateScreenPostPlayerView(void)
 	// Dear ImGui menus go on top of everything, in window coordinates
 	M_ImGui_Frame();
 
-	// Dear ImGui menus go on top of everything, in window coordinates
-	M_ImGui_Frame();
-
 	SCR_CheckAutoScreenshot();
 
 	VID_RenderFrameEnd();
