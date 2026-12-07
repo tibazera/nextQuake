@@ -13,3 +13,17 @@ Same test every time so the numbers can be compared:
 | Date | Build | Change | Run 1 fps | Run 2 fps | Notes |
 |------|-------|--------|-----------|-----------|-------|
 | 2026-12-07 | v0.2.0 (`8e915214`) | baseline | 286.2 | 307.6 | 18030 frames; avg 3.49 / 3.25 ms, std dev 1.37 / 1.35 ms; worst 999 ms both runs (demo load hitch) |
+| 2026-12-07 | perf/render-scale | Vulkan honours `vid_framebuffer_scale` (3D at 1/scale, HUD/menu at full res) - scale 1 | 314.5 | | regression check, same as baseline within noise |
+| 2026-12-07 | perf/render-scale | same, `vid_framebuffer_scale 2` (3D at 960x432) | 330.5 | 327.1 | about +5% for 1/4 of the pixels |
+
+## Profile (vk_profile 1, profiling build), aerowalk demo
+
+| Setting | fps | CPU | GPU | present | image wait |
+|---------|-----|-----|-----|---------|------------|
+| scale 1 | ~290 | 1.2-1.5 ms | ~1.9 ms | ~1.4 ms | ~0.4 ms |
+| scale 2 | ~325 | 1.2-1.5 ms | ~1.7 ms | ~1.2 ms | ~0.3 ms |
+
+Reading: on this phone the frame is limited by CPU work plus `vkQueuePresentKHR`
+(about 1.4 ms on the Mali driver, swapchain minImageCount 5-6), not by pixels.
+Lowering the 3D resolution barely moves GPU time. Render scale and bandwidth
+work help weaker GPUs; on this device the next gains are on the CPU side.

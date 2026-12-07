@@ -45,6 +45,11 @@ typedef enum {
 	// pipeline drawn inline in the main render pass.
 	vk_renderpass_worldnormals,
 
+	// Same attachments as vk_renderpass_main without MSAA (so compatible with
+	// its pipelines and swapchain framebuffers), but the color attachment is
+	// loaded: the HUD/menu pass drawn over the upscaled 3D scene.
+	vk_renderpass_mainload,
+
 	vk_renderpass_count
 } vk_renderpass_id;
 
@@ -298,6 +303,77 @@ static qbool VK_WorldNormalsRenderPassCreate(void)
 VkRenderPass VK_MainRenderPass(void)
 {
 	return renderPasses[vk_renderpass_main];
+}
+
+static qbool VK_MainLoadRenderPassCreate(void)
+{
+	VkAttachmentDescription attachments[2];
+	VkAttachmentReference colorRef, depthRef;
+	VkSubpassDescription subpass;
+	VkSubpassDependency dependency;
+	VkRenderPassCreateInfo info;
+
+	VK_InitialiseStructure(attachments[0]);
+	attachments[0].format = vk_options.physicalDeviceSurfaceFormat.format;
+	attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+	attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[0].initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+	VK_InitialiseStructure(attachments[1]);
+	attachments[1].format = VK_DepthFormat();
+	attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+	attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+	VK_InitialiseStructure(colorRef);
+	colorRef.attachment = 0;
+	colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	VK_InitialiseStructure(depthRef);
+	depthRef.attachment = 1;
+	depthRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+	VK_InitialiseStructure(subpass);
+	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpass.colorAttachmentCount = 1;
+	subpass.pColorAttachments = &colorRef;
+	subpass.pDepthStencilAttachment = &depthRef;
+
+	// Orders after the composite pass that just wrote the swapchain image, and
+	// after the scene pass's use of the shared depth image.
+	VK_InitialiseStructure(dependency);
+	dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+	dependency.dstSubpass = 0;
+	dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+	VK_InitialiseStructure(info);
+	info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	info.attachmentCount = 2;
+	info.pAttachments = attachments;
+	info.subpassCount = 1;
+	info.pSubpasses = &subpass;
+	info.dependencyCount = 1;
+	info.pDependencies = &dependency;
+
+	return vkCreateRenderPass(vk_options.logicalDevice, &info, NULL, &renderPasses[vk_renderpass_mainload]) == VK_SUCCESS;
+}
+
+VkRenderPass VK_MainLoadRenderPass(void)
+{
+	if (renderPasses[vk_renderpass_mainload] == VK_NULL_HANDLE) {
+		VK_MainLoadRenderPassCreate();
+	}
+	return renderPasses[vk_renderpass_mainload];
 }
 
 VkRenderPass VK_PostProcessRenderPass(void)

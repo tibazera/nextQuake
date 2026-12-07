@@ -86,6 +86,8 @@ qbool VK_RenderPassCreate(void);
 void VK_RenderPassDelete(void);
 VkRenderPass VK_MainRenderPass(void);
 VkRenderPass VK_PostProcessRenderPass(void);
+VkRenderPass VK_MainLoadRenderPass(void);
+VkExtent2D VK_SceneSizeWanted(void);
 VkRenderPass VK_WorldNormalsRenderPass(void);
 VkFormat VK_WorldNormalsFormat(void);
 VkFormat VK_DepthFormat(void);
@@ -281,6 +283,13 @@ typedef struct vk_options_s {
 		VkDescriptorPool postProcessDescriptorPool;
 		VkDescriptorSet* postProcessDescriptorSets;
 		qbool postProcessActive;
+		// vid_framebuffer_scale: the 3D scene is drawn into the post-process
+		// targets at sceneSize, upscaled by the composite pass, then the HUD
+		// and menus are drawn at full resolution (see VK_Begin2DRendering).
+		// renderSize is the extent of the render pass currently open.
+		VkExtent2D sceneSize;
+		VkExtent2D renderSize;
+		qbool sceneSplit;
 		// gl_outline & 2 (world outline) prepass resources -- see
 		// VK_CreateWorldNormalsResources. One per swapchain image, same
 		// reasoning as the postProcess* fields above: this pass's framebuffer

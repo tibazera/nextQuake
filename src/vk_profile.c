@@ -103,6 +103,10 @@ static void VK_ProfileReport(double now)
 	}
 	if (frames) {
 		double n = frames;
+#ifdef __ANDROID__
+		{ extern int __android_log_print(int, const char*, const char*, ...);
+		__android_log_print(4, "nq-vkprof", "%.1f fps | cpu %.2fms | gpu %.2fms (max %.2f) | fence %.2f acquire %.2f image %.2f | submit %.2f present %.2f | world draws %.0f", frames / span, frameCpuTotalMs / n, gpuSamples ? gpuTotalMs / gpuSamples : 0.0, gpuMaxMs, timerTotals[VK_PROF_FENCE_WAIT] / n, timerTotals[VK_PROF_ACQUIRE] / n, timerTotals[VK_PROF_IMAGE_FENCE] / n, timerTotals[VK_PROF_SUBMIT] / n, timerTotals[VK_PROF_PRESENT] / n, counterTotals[VK_PROF_WORLD_DRAWS] / n); }
+#endif
 
 		Com_Printf(
 			"vkprof: %.1f fps | cpu %.2fms | gpu %.2fms (max %.2f) | wait: fence %.2f acquire %.2f image %.2f | submit %.2f present %.2f | world draws %.0f (static %.0f) idx up %.0f\n",
