@@ -1272,6 +1272,11 @@ void VK_TextureReplaceSubImageRGBA(texture_ref texture, int offsetx, int offsety
 	}
 	vktex = &textureData[texture.index];
 	if (vktex->image == VK_NULL_HANDLE || vktex->imageView == VK_NULL_HANDLE || vktex->descriptorSet == VK_NULL_HANDLE) {
+		// Created without pixels (R_LoadTexture with NULL data, e.g. the 2D atlas):
+		// no image yet, so a full-size replace becomes the first upload.
+		if (offsetx == 0 && offsety == 0) {
+			VK_UploadTexture(texture, vktex->mode & ~TEX_MIPMAP, width, height, buffer);
+		}
 		return;
 	}
 	if (offsetx < 0 || offsety < 0 || offsetx + width > vktex->width || offsety + height > vktex->height) {

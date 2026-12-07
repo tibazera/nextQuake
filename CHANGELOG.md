@@ -13,8 +13,8 @@ and data folder are unchanged.
 ### Download
 
 - APK: `nextQuake-0.2.0-android-arm64.apk`
-- Size: 19,111,243 bytes
-- SHA-256: `752E8139DF29B26DAE313953B1D3DEBC12CC704EEBAC5CDCEEC5B9CCB0509BA3`
+- Size: 19,111,771 bytes
+- SHA-256: `4E993FDB53000E910B72F8327EC18DFFDCF2F7E5BB31648110DC406223AF8FDE`
 - Android application ID: `org.nextquake.android` (versionCode 200)
 
 ### Added (from unezQuake)
