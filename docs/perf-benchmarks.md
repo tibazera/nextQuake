@@ -15,6 +15,7 @@ Same test every time so the numbers can be compared:
 | 2026-12-07 | v0.2.0 (`8e915214`) | baseline | 286.2 | 307.6 | 18030 frames; avg 3.49 / 3.25 ms, std dev 1.37 / 1.35 ms; worst 999 ms both runs (demo load hitch) |
 | 2026-12-07 | perf/render-scale | Vulkan honours `vid_framebuffer_scale` (3D at 1/scale, HUD/menu at full res) - scale 1 | 314.5 | | regression check, same as baseline within noise |
 | 2026-12-07 | perf/render-scale | same, `vid_framebuffer_scale 2` (3D at 960x432) | 330.5 | 327.1 | about +5% for 1/4 of the pixels |
+| 2026-12-07 | perf/render-scale | clear stale per-image fences when the frame slot fence completes (scale 1, cooled < 48 C) | 323.4 | 325.0 | vs 306.8 cooled control; std dev 1.39 -> 1.23 ms |
 
 ## Profile (vk_profile 1, profiling build), aerowalk demo
 

@@ -660,6 +660,18 @@ void VK_BeginFrame(void)
 	if (waitResult != VK_SUCCESS) {
 		Sys_Error("vulkan: frame fence wait failed: %d", waitResult);
 	}
+	// This slot's previous submission is done: images still pointing at its fence
+	// have nothing left to wait for. Without this, an image last used by this
+	// slot would wait on the slot's *next* submission once the fence is reused.
+	{
+		uint32_t i;
+
+		for (i = 0; i < (uint32_t)vk_options.swapChain.imageCount; ++i) {
+			if (vk_options.frame.imageInFlightFences[i] == frameFence) {
+				vk_options.frame.imageInFlightFences[i] = VK_NULL_HANDLE;
+			}
+		}
+	}
 
 	// Finite timeout, not UINT64_MAX: with non-blocking present modes
 	// (IMMEDIATE/MAILBOX) the CPU can render faster than the compositor
