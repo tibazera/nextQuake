@@ -32,6 +32,7 @@ typedef enum {
 	r_program_brushmodel_alphatested,
 	r_program_simple,
 	r_program_simple3d,
+	r_program_scenetris,
 
 	r_program_count
 } r_program_id;
@@ -41,6 +42,7 @@ typedef enum {
 	r_program_uniform_brushmodel_outlines,
 	r_program_uniform_brushmodel_sampler,
 	r_program_uniform_sprite3d_alpha_test,
+	r_program_uniform_sprite3d_spray_tint,
 	r_program_uniform_hud_circle_matrix,
 	r_program_uniform_hud_circle_color,
 	r_program_uniform_post_process_glc_gamma,
@@ -98,6 +100,7 @@ typedef enum {
 	r_program_uniform_world_textured_glc_r_wallcolor,
 	r_program_uniform_sprites_glc_materialSampler,
 	r_program_uniform_sprites_glc_alphaThreshold,
+	r_program_uniform_sprites_glc_sprayTint,
 	r_program_uniform_hud_images_glc_primarySampler,
 	r_program_uniform_hud_images_glc_secondarySampler,
 	r_program_uniform_aliasmodel_outline_glc_lerpFraction,
@@ -137,6 +140,7 @@ typedef enum {
 	r_program_uniform_brushmodel_at_materialtex,
 	r_program_uniform_aliasmodel_causticstex,
 	r_program_uniform_aliasmodel_samplers,
+	r_program_uniform_aliasmodel_posetex,
 	r_program_uniform_sprites_materialtex,
 	r_program_uniform_postprocess_base,
 	r_program_uniform_postprocess_overlay,
@@ -145,14 +149,11 @@ typedef enum {
 	r_program_uniform_aliasmodel_instanceOffset,
 	r_program_uniform_brushmodel_instanceOffset,
 	r_program_uniform_brushmodel_alphatested_instanceOffset,
+	r_program_uniform_scenetris_materialtex,
 	r_program_uniform_count
 } r_program_uniform_id;
 
 typedef enum {
-	r_program_attribute_aliasmodel_std_glc_flags,
-	r_program_attribute_aliasmodel_shell_glc_flags,
-	r_program_attribute_aliasmodel_shadow_glc_flags,
-	r_program_attribute_aliasmodel_outline_glc_flags,
 	r_program_attribute_world_drawflat_style,
 	r_program_attribute_world_textured_style,
 	r_program_attribute_world_textured_detailCoord,

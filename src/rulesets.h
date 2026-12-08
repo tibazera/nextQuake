@@ -43,17 +43,19 @@ typedef enum {
 	rs_smackdown,
 	rs_thunderdome,
 	rs_qcon,
+	rs_modern,
 	rs_mtfl,
 	rs_smackdrive
 } ruleset_t;
 
-void  Rulesets_Init(void);
 const char* Rulesets_Ruleset(void);
 qbool Rulesets_AllowTimerefresh(void);
 float Rulesets_MaxFPS(void);
 qbool Rulesets_RestrictTriggers(void);
 qbool Rulesets_RestrictPacket(void);
 qbool Rulesets_RestrictParticles(void);
+qbool Rulesets_RestrictInlay(void);
+qbool Rulesets_RestrictPogo(void);
 qbool Rulesets_RestrictExec(void);
 qbool Rulesets_RestrictIPC(void);
 qbool Rulesets_RestrictSetCalc(void);
@@ -79,8 +81,13 @@ void Rulesets_OnChange_indphys (cvar_t *var, char *value, qbool *cancel);
 void Rulesets_OnChange_r_fullbrightSkins (cvar_t *var, char *value, qbool *cancel);
 void Rulesets_OnChange_allow_scripts (cvar_t *var, char *value, qbool *cancel);
 void Rulesets_OnChange_cl_fakeshaft (cvar_t *var, char *value, qbool *cancel);
-void Rulesets_OnChange_cl_delay_packet(cvar_t *var, char *value, qbool *cancel);
+void Rulesets_OnChange_cl_ping(cvar_t *var, char *value, qbool *cancel);
 void Rulesets_OnChange_cl_iDrive(cvar_t *var, char *value, qbool *cancel);
+void Rulesets_OnChange_cl_autohop(cvar_t *var, char *value, qbool *cancel);
+void Rulesets_OnChange_cl_hud(cvar_t *var, char *value, qbool *cancel);
+void Rulesets_OnChange_inlay(cvar_t *var, char *value, qbool *cancel);
+void Rulesets_OnChange_cl_rollalpha(cvar_t *var, char *value, qbool *cancel);
+void Rulesets_OnChange_allow_triggers (cvar_t *var, char *value, qbool *cancel);
 
 qbool Rulesets_ToggleWhenFlashed(void);
 qbool Rulesets_FullbrightModel(struct model_s* model);

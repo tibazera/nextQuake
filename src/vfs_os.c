@@ -18,7 +18,12 @@
  *             
  */
 
+#ifdef SERVERONLY
+#include "qwsvdef.h"
+#else
 #include "quakedef.h"
+#endif
+
 #include "hash.h"
 #include "common.h"
 #include "fs.h"
@@ -108,7 +113,7 @@ vfsfile_t *FS_OpenTemp(void)
 }
 
 // VFS-XXX: This is slightly different to fs.c version in that we don't take in a FILE *f
-vfsfile_t *VFSOS_Open(char *osname, char *mode)
+vfsfile_t *VFSOS_Open(const char *osname, char *mode)
 {
 	FILE *f;
 	vfsosfile_t *file;
@@ -156,14 +161,15 @@ vfsfile_t *FSOS_OpenVFS(void *handle, flocation_t *loc, char *mode)
 {
 	char diskname[MAX_OSPATH];
 
-	snprintf(diskname, sizeof(diskname), "%s/%s", (char*)handle, loc->rawname);
+	if (!FS_FormatOSPath(diskname, sizeof(diskname), "%s/%s", (char *)handle, loc->rawname))
+		return NULL;
 
 	return VFSOS_Open(diskname, mode);
 }
 
 static void FSOS_PrintPath(void *handle)
 {
-	Com_Printf("%s\n", handle);
+	Con_Printf("%s\n", handle);
 }
 
 static void FSOS_ClosePath(void *handle)
@@ -215,7 +221,8 @@ static qbool FSOS_FLocate(void *handle, flocation_t *loc, const char *filename, 
 */
 
 // check a file in the directory tree
-	snprintf (netpath, sizeof(netpath)-1, "%s/%s",(char*)handle, filename);
+	if (!FS_FormatOSPath(netpath, sizeof(netpath), "%s/%s", (char *)handle, filename))
+		return false;
 
 	// VFS-FIXME: This could be optimised to only do this once and save the result!
 	f = fopen(netpath, "rb");
@@ -247,7 +254,7 @@ void FSOS_ReadFile(void *handle, flocation_t *loc, char *buffer)
 	fseek(f, loc->offset, SEEK_SET);
 	read = (int)fread(buffer, 1, loc->len, f);
 	if (read != loc->len) {
-		Com_Printf ("Can't read file \"%s\" (%d bytes, expected %d)\n", loc->rawname, read, loc->len);
+		Con_Printf ("Can't read file \"%s\" (%d bytes, expected %d)\n", loc->rawname, read, loc->len);
 	}
 	fclose(f);
 }
@@ -264,7 +271,6 @@ searchpathfuncs_t osfilefuncs = {
 	FSOS_FLocate,
 	FSOS_ReadFile,
 	FSOS_EnumerateFiles,
-	NULL,
 	NULL,
 	FSOS_OpenVFS
 };

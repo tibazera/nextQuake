@@ -104,13 +104,13 @@ qbool VK_CreateAliasModelPipeline(r_buffer_id aliasModelVBO, r_buffer_id instanc
 
 	viewport.x = 0.0f;
 	viewport.y = 0.0f;
-	viewport.width = (float)vk_options.swapChain.imageSize.width;
-	viewport.height = (float)vk_options.swapChain.imageSize.height;
+	viewport.width = (float)vk_options.swapChain.renderSize.width;
+	viewport.height = (float)vk_options.swapChain.renderSize.height;
 	viewport.minDepth = 0.0f;
 	viewport.maxDepth = 1.0f;
 
 	scissor.offset.x = scissor.offset.y = 0;
-	scissor.extent = vk_options.swapChain.imageSize;
+	scissor.extent = vk_options.swapChain.renderSize;
 
 	viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
 	viewportState.viewportCount = 1;

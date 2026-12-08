@@ -56,6 +56,10 @@ void MUI_ToggleConsole(void);
 void MUI_Quit(void);                      // quits immediately, confirmation is up to the menu
 mui_bool MUI_ConfirmQuit(void);           // cl_confirmquit
 float MUI_MenuScale(void);                // menu_scale
+mui_bool MUI_ShowNews(void);              // menu_news
+int MUI_MenuFont(void);                   // menu_font
+void MUI_SetShowNews(mui_bool show);
+const char *MUI_Version(void);
 void MUI_Disconnect(void);
 void MUI_SetClipboard(const char *text);
 
@@ -69,6 +73,8 @@ unsigned int MUI_PaletteColor(int index);
 // ImTextureID of textures/levelshots/<map>, 0 if there is none
 unsigned long long MUI_MapPreviewTexture(const char *map, int *width, int *height);
 void MUI_FlushTextures(void);
+// ImTextureID of textures/menu/logo, 0 if there is none
+unsigned long long MUI_LogoTexture(int *width, int *height);
 
 //
 // server browser
@@ -188,6 +194,7 @@ typedef struct mui_setting_info_s {
 	mui_action_kind_t action;
 } mui_setting_info_t;
 
+void MUI_Settings_OnShow(void);
 int MUI_Settings_PageCount(void);
 const char *MUI_Settings_PageName(int page);
 int MUI_Settings_Count(int page);
@@ -237,7 +244,15 @@ enum {
 	MUI_PAGE_CONSOLE
 };
 
+typedef struct {
+	mui_bool show_cursor, capture_mouse, text_input;
+	int cursor_shape;
+	int ime_x, ime_y, ime_w, ime_h;
+} menu_ui_input_policy_t;
+
 void MenuUI_VidInit(const void *vulkan_init);
+void MenuUI_ResetInput(mui_bool focused, unsigned int modifiers);
+void MenuUI_InputPolicy(menu_ui_input_policy_t *policy);
 void MenuUI_VidShutdown(void);
 // returns true if the event was consumed by the menu and must not reach the game
 mui_bool MenuUI_ProcessEvent(const void *sdl_event);

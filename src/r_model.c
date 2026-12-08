@@ -45,15 +45,8 @@ void Mod_LoadAliasModel(model_t *mod, void *buffer, int filesize, const char* lo
 model_t *Mod_LoadModel(model_t *mod, qbool crash);
 void Mod_AddModelFlags(model_t *mod);
 
-byte	mod_novis[MAX_MAP_LEAFS/8];
-
 model_t	mod_known[MAX_MODELS];
 int		mod_numknown;
-
-void Mod_Init(void)
-{
-	memset(mod_novis, 0xff, sizeof(mod_novis));
-}
 
 //Caches the data if needed
 void *Mod_Extradata(model_t *mod)
@@ -94,46 +87,58 @@ mleaf_t *Mod_PointInLeaf(vec3_t p, model_t *model)
 	return NULL;	// never reached
 }
 
+/* Decode a bounded row into this model's map-owned scratch, with zero padding. */
 byte *Mod_DecompressVis(byte *in, model_t *model)
 {
-	static byte	decompressed[MAX_MAP_LEAFS / 8];
-	int c, row;
-	byte *out;
+	const byte *end;
+	byte *out = model->vis_decompressed;
+	int remaining = (model->numleafs + 7) >> 3;
+	int count;
 
-	row = (model->numleafs + 7) >> 3;
-	out = decompressed;
-
-	if (!in) {	// no vis info, so make all visible
-		while (row) {
-			*out++ = 0xff;
-			row--;
-		}
-		return decompressed;
-	}
-
-	do {
+	if (!in)
+		return model->vis_novis;
+	end = model->visdata + model->visdata_length;
+	if (in < model->visdata || in >= end)
+		Host_Error("Mod_DecompressVis: invalid visibility offset");
+	memset(out, 0, model->vis_rowbytes);
+	while (remaining > 0) {
+		if (in >= end)
+			Host_Error("Mod_DecompressVis: truncated PVS row");
 		if (*in) {
 			*out++ = *in++;
+			remaining--;
 			continue;
 		}
-
-		c = in[1];
-		in += 2;
-		while (c) {
-			*out++ = 0;
-			c--;
-		}
-	} while (out - decompressed < row);
-
-	return decompressed;
+		in++;
+		if (in >= end)
+			Host_Error("Mod_DecompressVis: truncated PVS run");
+		count = *in++;
+		if (!count)
+			Host_Error("Mod_DecompressVis: invalid PVS run");
+		// hlvis rounds rows up to a multiple of 64 leafs, so the last zero run may end past the row
+		if (count > remaining)
+			count = remaining;
+		out += count;
+		remaining -= count;
+	}
+	return model->vis_decompressed;
 }
 
 byte *Mod_LeafPVS(mleaf_t *leaf, model_t *model)
 {
 	if (leaf == model->leafs) {
-		return mod_novis;
+		return model->vis_novis;
 	}
 	return Mod_DecompressVis(leaf->compressed_vis, model);
+}
+
+/* Clear references to hunk-owned visibility buffers; storage is released by hunk. */
+static void Mod_ClearVisBuffers(model_t *mod)
+{
+	mod->vis_novis = NULL;
+	mod->vis_decompressed = NULL;
+	mod->vis_merged = NULL;
+	mod->vis_rowbytes = 0;
 }
 
 void Mod_ClearAll(void)
@@ -144,6 +149,8 @@ void Mod_ClearAll(void)
 	for (i = 0, mod = mod_known; i < mod_numknown; i++, mod++) {
 		if (mod->type != mod_alias && mod->type != mod_alias3 && mod->type != mod_sprite) {
 			mod->needload = true;
+			Mod_ClearVisBuffers(mod);
+			PScript_ClearSurfaceParticles(mod);
 		}
 	}
 }
@@ -160,6 +167,7 @@ void Mod_FreeAllCachedData(void)
 
 model_t *Mod_FindName(const char *name)
 {
+	static qbool warned;
 	int i;
 	model_t	*mod;
 
@@ -176,10 +184,17 @@ model_t *Mod_FindName(const char *name)
 
 	if (i == mod_numknown) {
 		if (mod_numknown == MAX_MODELS) {
-			Sys_Error("mod_numknown == MAX_MOD_KNOWN");
+			if (!warned) {
+				Com_Printf("Mod_FindName: no room for %s, %d models are known\n", name, MAX_MODELS);
+				warned = true;
+			}
+			return NULL;
 		}
 		strlcpy(mod->name, name, sizeof(mod->name));
 		mod->needload = true;
+		Mod_ClearVisBuffers(mod);
+		mod->emiteffect = P_INVALID;
+		mod->traileffect = P_INVALID;
 		mod_numknown++;
 	}
 	return mod;
@@ -262,12 +277,12 @@ model_t *Mod_LoadModel(model_t *mod, qbool crash)
 		char newname[MAX_QPATH];
 		COM_StripExtension(mod->name, newname, sizeof(newname));
 		COM_DefaultExtension(newname, ".md3", sizeof(newname));
-		buf = (unsigned *)FS_LoadTempFile(newname, &filesize);
+		buf = (unsigned *)FS_LoadGameTempFile(newname, &filesize);
 	}
 
 	// load the file
 	if (!buf) {
-		buf = (unsigned *)FS_LoadTempFile(mod->name, &filesize);
+		buf = (unsigned *)FS_LoadGameTempFile(mod->name, &filesize);
 	}
 	if (!buf) {
 		if (crash) {
@@ -280,6 +295,10 @@ model_t *Mod_LoadModel(model_t *mod, qbool crash)
 	COM_FileBase(mod->name, loadname);
 	loadmodel = mod;
 	FMod_CheckModel(mod->name, buf, filesize);
+
+	if (filesize < 4) {
+		Host_Error("Mod_LoadModel: %s is too short", mod->name);
+	}
 
 	// call the apropriate loader
 	mod->needload = false;
@@ -302,6 +321,8 @@ model_t *Mod_LoadModel(model_t *mod, qbool crash)
 		break;
 	}
 
+	PScript_UpdateModelEffects(mod);
+
 	return mod;
 }
 
@@ -310,6 +331,12 @@ model_t *Mod_ForName(const char *name, qbool crash)
 {
 	model_t	*mod = Mod_FindName(name);
 
+	if (!mod) {
+		if (crash) {
+			Host_Error("Mod_ForName: no room for %s", name);
+		}
+		return NULL;
+	}
 	return Mod_LoadModel(mod, crash);
 }
 

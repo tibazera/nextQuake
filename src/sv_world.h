@@ -45,6 +45,11 @@ typedef struct areanode_s
 
 extern	areanode_t	sv_areanodes[AREA_NODES];
 
+// Invocation-owned large physics lists, also released on recoverable server errors.
+void *SV_AllocPhysicsScratch(size_t size);
+void SV_FreePhysicsScratch(void *memory);
+void SV_ClearPhysicsScratch(void);
+
 void SV_ClearWorld (void);
 // called after the world model has been loaded, before linking any entities
 
@@ -77,6 +82,10 @@ trace_t SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, int type, 
 // shouldn't be considered solid objects
 
 // passedict is explicitly excluded from clipping checks (normally NULL)
+
+trace_t SV_ClipMoveToEntity (edict_t *ent, vec3_t *eorg, vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end);
+// clips the move against that one entity only
+// eorg, if not NULL, is used in place of the entity's origin
 
 int SV_AreaEdicts (vec3_t mins, vec3_t maxs, edict_t **edicts, int max_edicts, int area);
 

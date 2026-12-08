@@ -22,8 +22,19 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifndef CLIENTONLY
 #include "qwsvdef.h"
+#ifdef USE_PR2
+#include "vm_local.h"
+#endif
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 static void SV_ClientDownloadComplete(client_t* cl);
+
+#ifdef SV_HAS_CSQC
+extern cvar_t sv_csqc_progname;
+#endif
 
 edict_t	*sv_player;
 
@@ -42,7 +53,7 @@ cvar_t	sv_kickuserinfospamcount = {"sv_kickuserinfospamcount", "300"};
 cvar_t	sv_maxuploadsize = {"sv_maxuploadsize", "1048576"};
 
 #ifdef FTE_PEXT_CHUNKEDDOWNLOADS
-cvar_t  sv_downloadchunksperframe = {"sv_downloadchunksperframe", "15"};
+cvar_t  sv_downloadchunksperframe = {"sv_downloadchunksperframe", "30"};
 #endif
 
 #ifdef FTE_PEXT2_VOICECHAT
@@ -98,6 +109,7 @@ extern cvar_t   pm_slidefix;
 extern cvar_t   pm_airstep;
 extern cvar_t   pm_pground;
 extern cvar_t   pm_rampjump;
+extern cvar_t   sv_safestrafe;
 extern double	sv_frametime;
 
 //bliP: init ->
@@ -195,6 +207,47 @@ qbool PlayerCheckPing(void)
 	return true;
 }
 
+qbool SV_CheckClientMapSupport(client_t *client)
+{
+#ifdef USE_PR2
+	if (client->isBot) {
+		return true;
+	}
+#endif
+#ifdef FTE_PEXT2_REPLACEMENTDELTAS
+	if ((client->fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)
+#ifdef FTE_PEXT_TE_BULLET
+		&& !(client->fteprotocolextensions & FTE_PEXT_TE_BULLET)
+#endif
+	) {
+		SV_ClientPrintf(client, PRINT_HIGH,
+			"This server requires FTE temporary effects (PEXT_TE_BULLET) "
+			"with replacement deltas (PEXT2_REPLACEMENTDELTAS).\n"
+			"Enable both extensions or use a supporting client, then reconnect.\n");
+		SV_DropClient(client);
+		return false;
+	}
+#endif
+	if (SV_EntityCapacityRequiresRD()
+		&& !(client->fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)) {
+		SV_ClientPrintf(client, PRINT_HIGH,
+			"Map %s requires replacement deltas (PEXT2_REPLACEMENTDELTAS). "
+			"Reconnect with a supporting client.\n", sv.mapname);
+		SV_DropClient(client);
+		return false;
+	}
+	if (SV_SoundPrecacheCount(sv.sound_precache, MAX_SOUNDS) < MAX_SOUNDS_LEGACY
+	    || (client->fteprotocolextensions & FTE_PEXT_SOUNDDBL)
+	    || (client->fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)) {
+		return true;
+	}
+	SV_ClientPrintf(client, PRINT_HIGH,
+	                "Map %s requires extended sounds (PEXT_SOUNDDBL). "
+	                "Enable the extension or use a supporting client.\n", sv.mapname);
+	SV_DropClient(client);
+	return false;
+}
+
 /*
 ================
 Cmd_New_f
@@ -206,9 +259,9 @@ This will be sent on the initial connection and upon each server load.
 int SV_VIPbyIP (netadr_t adr);
 static void Cmd_New_f (void)
 {
-	char		*gamedir;
 	int			playernum;
 	extern cvar_t sv_serverip;
+	extern cvar_t sv_serverip6;
 	extern cvar_t sv_getrealip;
 
 	if (sv_client->state == cs_spawned)
@@ -228,24 +281,40 @@ static void Cmd_New_f (void)
 		return;
 	}
 
-	// do not proceed if realip is unknown
-    if (sv_client->state == cs_preconnected && !sv_client->realip.ip[0] && (int)sv_getrealip.value)
-	{
-		char *server_ip = sv_serverip.string[0] ? sv_serverip.string : NET_AdrToString(net_local_sv_ipadr);
+	if (!SV_CheckClientMapSupport(sv_client)) {
+		return;
+	}
 
-		if (!((IsLocalIP(net_local_sv_ipadr) && IsLocalIP(sv_client->netchan.remote_address))  ||
-		        (IsInetIP (net_local_sv_ipadr) && IsInetIP (sv_client->netchan.remote_address))) &&
-		        sv_client->netchan.remote_address.ip[0] != 127 && !sv_serverip.string[0])
+	// do not proceed if realip is unknown
+	if (sv_client->state == cs_preconnected && sv_client->realip.type != NA_IPV6 &&
+	    !sv_client->realip.ip[0] && (int)sv_getrealip.value)
+	{
+		netadr_t peer = sv_client->netchan.remote_address;
+		const char *server_ip;
+
+		if (peer.type == NA_IPV6) {
+			netadr_t endpoint;
+
+			server_ip = NET_GetServerIPv6Endpoint(sv_serverip6.string, peer, &endpoint)
+				? NET_AdrToString(endpoint) : NULL;
+		}
+		else {
+			server_ip = sv_serverip.string[0] ? sv_serverip.string : NET_AdrToString(net_local_sv_ipadr);
+		}
+
+		if (peer.type != NA_IPV6 && !sv_serverip.string[0] && peer.ip[0] != 127 &&
+		    !((IsLocalIP(net_local_sv_ipadr) && IsLocalIP(peer)) ||
+		      (IsInetIP(net_local_sv_ipadr) && IsInetIP(peer))))
 		{
 			Sys_Printf ("WARNING: Incorrect server ip address: %s\n"
 			            "Set hostname in your operation system or set correctly sv_serverip cvar.\n",
 			            server_ip);
-			*(int *)&sv_client->realip = *(int *)&sv_client->netchan.remote_address;
+			sv_client->realip.type = peer.type;
 			sv_client->state = cs_connected;
 		}
 		else
 		{
-			if (sv_client->realip_count++ < 10)
+			if (server_ip && sv_client->realip_count++ < 10)
 			{
 				sv_client->state = cs_preconnected;
 				MSG_WriteByte (&sv_client->netchan.message, svc_stufftext);
@@ -253,9 +322,12 @@ static void Cmd_New_f (void)
 								 va("packet %s \"ip %d %d\"\ncmd new\n", server_ip,
 									sv_client - svs.clients, sv_client->realip_num));
 			}
-			if (SV_ClientConnectedTime(sv_client) > 3 || sv_client->realip_count > 10) {
+			if (!server_ip || SV_ClientConnectedTime(sv_client) > 3 || sv_client->realip_count > 10) {
 				if ((int)sv_getrealip.value == 2) {
-					Netchan_OutOfBandPrint (NS_SERVER, net_from, "%c\nFailed to validate client's IP.\n\n", A2C_PRINT);
+					const char *reason = server_ip ? "Failed to validate client's IP."
+						: "IPv6 realip needs a usable server address. Set sv_serverip6.";
+
+					Netchan_OutOfBandPrint(NS_SERVER, net_from, "%c\n%s\n\n", A2C_PRINT, reason);
 					sv_client->rip_vip = 2;
 				}
 				sv_client->state = cs_connected;
@@ -319,9 +391,16 @@ static void Cmd_New_f (void)
 	//	SV_FullClientUpdate (sv_client, &sv.reliable_datagram);
 	//	sv_client->sendinfo = true;
 
-	gamedir = Info_ValueForKey (svs.info, "*gamedir");
-	if (!gamedir[0])
-		gamedir = "qw";
+#ifdef SV_HAS_CSQC
+	if (sv.csqcchecksum && !(sv_client->fteprotocolextensions & FTE_PEXT_CSQC))
+	{
+		SV_ClientPrintf(sv_client, PRINT_HIGH, "\n\n\n\n"
+			"This server is using CSQC - you are missing out due to your choice of outdated client / protocol!\n"
+			"Please upgrade to one of the following:\n"
+			"> ezQuake (https://www.ezquake.com) (hardcoded KTX support)\n"
+			"> FTEQW (http://fte.triptohell.info/)\n");
+	}
+#endif
 
 #ifdef FTE_PEXT_FLOATCOORDS
 	if (msg_coordsize > 2 && !(sv_client->fteprotocolextensions & FTE_PEXT_FLOATCOORDS))
@@ -345,7 +424,8 @@ static void Cmd_New_f (void)
 #endif
 
 #ifdef FTE_PEXT_ENTITYDBL
-	if (sv.max_edicts > 512 && !(sv_client->fteprotocolextensions & FTE_PEXT_ENTITYDBL)) {
+	if (sv.max_edicts > 512 && !(sv_client->fteprotocolextensions & FTE_PEXT_ENTITYDBL)
+	    && !(sv_client->fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)) {
 		SV_ClientPrintf(sv_client, 2, "\n\nWARNING:\n"
 			"Your client lacks support for extended\n"
 			"  entity limits, some enemies/projectiles\n"
@@ -401,6 +481,15 @@ static void Cmd_New_f (void)
 	{
 		unsigned int ext = sv_client->fteprotocolextensions;
 
+#if defined(FTE_PEXT_TE_BULLET) && defined(FTE_PEXT2_REPLACEMENTDELTAS)
+		/* Retain client capabilities, but announce the legacy profile without TE. */
+		if (!(sv_client->fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)) {
+			ext &= ~FTE_PEXT_TE_BULLET;
+		}
+#elif defined(FTE_PEXT_TE_BULLET)
+		ext &= ~FTE_PEXT_TE_BULLET;
+#endif
+
 #ifdef FTE_PEXT_FLOATCOORDS
 		if (msg_coordsize == 2) //we're not using float orgs on this level.
 			ext &= ~FTE_PEXT_FLOATCOORDS;
@@ -425,7 +514,7 @@ static void Cmd_New_f (void)
 #endif
 	MSG_WriteLong  (&sv_client->netchan.message, PROTOCOL_VERSION);
 	MSG_WriteLong  (&sv_client->netchan.message, svs.spawncount);
-	MSG_WriteString(&sv_client->netchan.message, gamedir);
+	MSG_WriteString(&sv_client->netchan.message, SV_GetAdvertisedGamedir());
 
 	playernum = NUM_FOR_EDICT(sv_client->edict)-1;
 	if (sv_client->spectator)
@@ -487,8 +576,7 @@ Cmd_Soundlist_f
 */
 static void Cmd_Soundlist_f (void)
 {
-	char		**s;
-	unsigned	n;
+	int n, count, next;
 
 	if (sv_client->state != cs_connected)
 	{
@@ -506,7 +594,8 @@ static void Cmd_Soundlist_f (void)
 	}
 
 	n = Q_atoi(Cmd_Argv(2));
-	if (n >= MAX_SOUNDS)
+	count = SV_SoundPrecacheCount(sv.sound_precache, MAX_SOUNDS);
+	if (n < 0 || n > count)
 	{
 		SV_ClearReliable (sv_client);
 		SV_ClientPrintf (sv_client, PRINT_HIGH,
@@ -524,20 +613,11 @@ static void Cmd_Soundlist_f (void)
 		SZ_Clear(&sv_client->netchan.message);
 	}
 
-	MSG_WriteByte (&sv_client->netchan.message, svc_soundlist);
-	MSG_WriteByte (&sv_client->netchan.message, n);
-	for (s = sv.sound_precache+1 + n ;
-	        *s && sv_client->netchan.message.cursize < (MAX_MSGLEN/2);
-	        s++, n++)
-		MSG_WriteString (&sv_client->netchan.message, *s);
-
-	MSG_WriteByte (&sv_client->netchan.message, 0);
-
-	// next msg
-	if (*s)
-		MSG_WriteByte (&sv_client->netchan.message, n);
-	else
-		MSG_WriteByte (&sv_client->netchan.message, 0);
+	if (!MSG_WriteSoundListChunk(&sv_client->netchan.message, sv.sound_precache,
+	                            count, n, MAX_MSGLEN / 2, &next)) {
+		SV_ClientPrintf(sv_client, PRINT_HIGH, "Unable to write soundlist chunk\n");
+		SV_DropClient(sv_client);
+	}
 }
 
 static char *TrimModelName (const char *full)
@@ -586,7 +666,14 @@ static void Cmd_Modellist_f (void)
 	}
 
 	n = Q_atoi(Cmd_Argv(2));
-	if (n >= MAX_MODELS) {
+	maxclientsupportedmodels = 256;
+#ifdef FTE_PEXT_MODELDBL
+	if ((sv_client->fteprotocolextensions & FTE_PEXT_MODELDBL)
+	    || (sv_client->fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)) {
+		maxclientsupportedmodels = MAX_MODELS;
+	}
+#endif
+	if (n >= maxclientsupportedmodels || n >= MAX_MODELS) {
 		SV_ClearReliable (sv_client);
 		SV_ClientPrintf (sv_client, PRINT_HIGH, "SV_Modellist_f: Invalid modellist index\n");
 		SV_DropClient (sv_client);
@@ -634,20 +721,13 @@ static void Cmd_Modellist_f (void)
 		MSG_WriteByte(&sv_client->netchan.message, n);
 	}
 
-	maxclientsupportedmodels = 256;
-#ifdef FTE_PEXT_MODELDBL
-	if (sv_client->fteprotocolextensions & FTE_PEXT_MODELDBL) {
-		maxclientsupportedmodels = MAX_MODELS;
-	}
-#endif
-
-	s = sv.model_precache + 1 + n;
-	for (i = 1 + n; i < maxclientsupportedmodels && *s && (((i-1)&255) == 0 || sv_client->netchan.message.cursize < (MAX_MSGLEN/2)); i++, s++) {
-		MSG_WriteString (&sv_client->netchan.message, *s);
+	for (i = 1 + n; i < maxclientsupportedmodels && i < MAX_MODELS && sv.model_precache[i]
+			&& (((i-1)&255) == 0 || sv_client->netchan.message.cursize < (MAX_MSGLEN/2)); i++) {
+		MSG_WriteString (&sv_client->netchan.message, sv.model_precache[i]);
 	}
 	n = i - 1;
 
-	if (!s[0] || n == maxclientsupportedmodels - 1) {
+	if (i >= maxclientsupportedmodels || i >= MAX_MODELS || !sv.model_precache[i]) {
 		n = 0;
 	}
 
@@ -732,7 +812,23 @@ static void Cmd_PreSpawn_f (void)
 				break;
 			}
 
-			if (sv_client->fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2) {
+			// Older clients stop with "Too many static entities".
+			if (buf >= MAX_LEGACY_STATIC_ENTITIES && !(sv_client->fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)) {
+				++buf;
+				continue;
+			}
+
+			if (sv_client->fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) {
+				rd_entity_state_t rd;
+				SV_RD_FromLegacy(&rd, s);
+				MSG_WriteByte(&sv_client->netchan.message, svc_fte_spawnstatic2);
+				if (!MSG_RD_WriteBaseline(&sv_client->netchan.message, &rd, false, (sv_client->mvdprotocolextensions1 & MVD_PEXT1_FLOATCOORDS) != 0)) {
+					SV_ClientPrintf(sv_client, PRINT_HIGH, "Invalid RD static entity\n");
+					SV_DropClient(sv_client);
+					return;
+				}
+			}
+			else if (sv_client->fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2) {
 				MSG_WriteByte(&sv_client->netchan.message, svc_fte_spawnstatic2);
 				SV_WriteDelta(sv_client, &from, s, &sv_client->netchan.message, true);
 			}
@@ -767,7 +863,17 @@ static void Cmd_PreSpawn_f (void)
 				continue;
 			}
 
-			if (sv_client->fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2) {
+			if (sv_client->fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) {
+				rd_entity_state_t rd;
+				SV_RD_FromLegacy(&rd, s);
+				MSG_WriteByte(&sv_client->netchan.message, svc_fte_spawnbaseline2);
+				if (!MSG_RD_WriteBaseline(&sv_client->netchan.message, &rd, true, (sv_client->mvdprotocolextensions1 & MVD_PEXT1_FLOATCOORDS) != 0)) {
+					SV_ClientPrintf(sv_client, PRINT_HIGH, "Invalid RD baseline\n");
+					SV_DropClient(sv_client);
+					return;
+				}
+			}
+			else if (sv_client->fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2) {
 				MSG_WriteByte(&sv_client->netchan.message, svc_fte_spawnbaseline2);
 				SV_WriteDelta(sv_client, &empty_baseline, s, &sv_client->netchan.message, true);
 			}
@@ -844,8 +950,6 @@ static void Cmd_Spawn_f (void)
 	}
 
 	// send all current names, colors, and frag counts
-	// FIXME: is this a good thing?
-	SZ_Clear (&sv_client->netchan.message);
 
 	// send current status of all other players
 
@@ -855,9 +959,10 @@ static void Cmd_Spawn_f (void)
 
 	if (i < MAX_CLIENTS)
 	{
-		MSG_WriteByte (&sv_client->netchan.message, svc_stufftext);
-		MSG_WriteString (&sv_client->netchan.message,
-		                 va("cmd spawn %i %d\n", svs.spawncount, i) );
+		char *cmd = va("cmd spawn %i %d\n", svs.spawncount, i);
+
+		ClientReliableWrite_Begin (sv_client, svc_stufftext, 2 + strlen(cmd));
+		ClientReliableWrite_String (sv_client, cmd);
 		return;
 	}
 
@@ -892,6 +997,21 @@ static void Cmd_Spawn_f (void)
 	// force stats to be updated
 	//
 	memset (sv_client->stats, 0, sizeof(sv_client->stats));
+
+#ifdef SV_HAS_CSQC
+	// CSQC float/string stat caches are per-level too: free the host string
+	// copies and clear the float cache so a fresh signon (map change / respawn)
+	// re-sends them. The client shuts CSQC down on map change and reloads
+	// csprogs, so unchanged values must be re-emitted; otherwise stale host
+	// copies would also leak.
+	{
+		int si;
+
+		memset (sv_client->statsf, 0, sizeof(sv_client->statsf));
+		for (si = 0; si < MAX_SV_STATS; si++)
+			Q_free (sv_client->statss[si]);
+	}
+#endif
 
 	ClientReliableWrite_Begin (sv_client, svc_updatestatlong, 6);
 	ClientReliableWrite_Byte (sv_client, STAT_TOTALSECRETS);
@@ -954,8 +1074,9 @@ static void Cmd_Begin_f (void)
 	unsigned pmodel = 0, emodel = 0;
 	int i;
 
-	if (sv_client->state == cs_spawned)
-		return; // don't begin again
+	if (sv_client->state != cs_connected) {
+		return;
+	}
 
 	// handle the case of a level changing while a client was connecting
 	if (Q_atoi(Cmd_Argv(1)) != svs.spawncount)
@@ -1387,14 +1508,121 @@ static void SV_NextUpload (void)
 	}
 }
 
-static void SV_UserCleanFilename(char* name)
+static void SV_NormalizeDownloadName(char *name)
 {
-	char* p;
+	char *p;
 
-	// lowercase name (needed for casesen file systems)
-	for (p = name; *p; p++) {
-		*p = (char)tolower(*p);
+	SV_ReplaceChar(name, '\\', '/');
+	// Demo files are opened directly from disk, so preserve their spelling.
+	if (!strncasecmp(name, "demos/", 6)) {
+		memcpy(name, "demos/", 6);
+		return;
 	}
+
+	for (p = name; *p; p++) {
+		*p = (char)tolower((unsigned char)*p);
+	}
+}
+
+#ifdef _WIN32
+static qbool SV_IsDownloadDeviceName(const char *component, size_t length)
+{
+	const char *extension = memchr(component, '.', length);
+	WCHAR digit;
+
+	if (extension) {
+		length = extension - component;
+	}
+	while (length && component[length - 1] == ' ') {
+		length--;
+	}
+	if (length == 3) {
+		return !strncasecmp(component, "con", 3) || !strncasecmp(component, "prn", 3)
+			|| !strncasecmp(component, "aux", 3) || !strncasecmp(component, "nul", 3);
+	}
+	if ((length == 6 && !strncasecmp(component, "conin$", 6))
+		|| (length == 7 && !strncasecmp(component, "conout$", 7))) {
+		return true;
+	}
+	if (length > 3 && (!strncasecmp(component, "com", 3) || !strncasecmp(component, "lpt", 3))) {
+		UINT codepage = AreFileApisANSI() ? CP_ACP : CP_OEMCP;
+
+		// Use fopen's filename encoding to recognize superscript digits.
+		if (MultiByteToWideChar(codepage, 0, component + 3, (int)(length - 3), &digit, 1) == 1) {
+			return (digit >= '0' && digit <= '9') || digit == 0x00b9 || digit == 0x00b2 || digit == 0x00b3;
+		}
+	}
+	return false;
+}
+#endif
+
+static qbool SV_IsDownloadPath(const char *name)
+{
+	const char *component = name;
+	const char *end;
+	size_t length;
+
+	if (*name == '.' || strchr(name, ':')) {
+		return false;
+	}
+#ifdef _WIN32
+	if (strpbrk(name, "<>\"|?*")) {
+		return false;
+	}
+#endif
+
+	for (;;) {
+		length = strcspn(component, "/");
+		end = component + length;
+		if (!length || (length == 1 && component[0] == '.')
+			|| (length == 2 && component[0] == '.' && component[1] == '.')) {
+			return false;
+		}
+#ifdef _WIN32
+		// Reject names Win32 can interpret differently from the checked path.
+		if (end[-1] == '.' || end[-1] == ' ' || SV_IsDownloadDeviceName(component, length)) {
+			return false;
+		}
+#endif
+		if (!*end) {
+			return length < 4 || strcasecmp(end - 4, ".log") != 0;
+		}
+		component = end + 1;
+	}
+}
+
+static vfsfile_t *SV_OpenDemoDownload(const char *directory, const char *filename)
+{
+	// Download demos from the recording directory even when userdir is set.
+	const char *root = SV_DemoPathRoot(&directory);
+	char *fullname = Q_strdup_printf("%s/%s/%s", root, directory, filename);
+	vfsfile_t *file = FS_OpenVFS(fullname, "rb", FS_NONE_OS);
+
+	Q_free(fullname);
+	return file;
+}
+
+static qbool SV_ParseDemoNumber(const char *selector, int *num)
+{
+	size_t dots = strspn(selector, ".");
+	const char *digits = selector + (*selector == '-' || *selector == '+');
+	long number;
+
+	if (dots && !selector[dots]) {
+		*num = (int)(dots & 0xF) << 24;
+		return true;
+	}
+	if (!*digits || digits[strspn(digits, "0123456789")]) {
+		return false;
+	}
+
+	// SV_MVDNum stores a signed demo number in the low 24 bits.
+	number = strtol(selector, NULL, 10);
+	if (number < -0x800000L || number > 0x7FFFFFL) {
+		return false;
+	}
+	*num = (int)number & 0x00FFFFFF;
+	return true;
 }
 
 /*
@@ -1402,11 +1630,9 @@ static void SV_UserCleanFilename(char* name)
 Cmd_Download_f
 ==================
 */
-//void SV_ReplaceChar(char *s, char from, char to);
 static void Cmd_Download_f(void)
 {
 	char	*name, n[MAX_OSPATH], *val;
-	char alternative_path[MAX_OSPATH];
 	extern	cvar_t	allow_download;
 	extern	cvar_t	allow_download_skins;
 	extern	cvar_t	allow_download_models;
@@ -1417,7 +1643,7 @@ static void Cmd_Download_f(void)
 	extern	cvar_t	allow_download_other;
 	extern  cvar_t  download_map_url; //bliP: download url
 	extern	cvar_t	sv_demoDir;
-	int i;
+	qbool by_number;
 	qbool allow_dl = false;
 
 	if (Cmd_Argc() != 2)
@@ -1427,31 +1653,23 @@ static void Cmd_Download_f(void)
 	}
 
 	name = Cmd_Argv(1);
-
-	SV_ReplaceChar(name, '\\', '/');
-
-	// couple of checks to not allow dl-ing anything except in quake dir
-	if (
-		//TODO: split name to pathname and filename and check for 'bad symbols' only in pathname
-		*name == '/' // no absolute
-		|| !strncmp(name, "../", 3) // no leading ../
-		|| strstr(name, "/../") // no /../
-		|| ((i = strlen(name)) < 3 ? 0 : !strncmp(name + i - 3, "/..", 4)) // no /.. at end
-		|| *name == '.' //relative is pointless
-		|| ((i = strlen(name)) < 4 ? 0 : !strncasecmp(name + i - 4, ".log", 5)) // no logs
-#ifdef _WIN32
-		// no leading X:
-	   	|| ( name[0] && name[1] == ':' && ((*name >= 'a' && *name <= 'z') || (*name >= 'A' && *name <= 'Z')))
-#endif //_WIN32
-	   )
+	SV_NormalizeDownloadName(name);
+	// Numbered demo requests use the demo list, where dots select recent recordings.
+	by_number = !strncmp(name, "demonum/", 8);
+	if (!by_number && !SV_IsDownloadPath(name)) {
 		goto deny_download;
+	}
 
 	if (sv_client->special)
 		allow_dl = true; // NOTE: user used techlogin, allow dl anything in quake dir in such case!
-	else if (!strstr(name, "/"))
-		allow_dl = false; // should be in subdir
 	else if (!(int)allow_download.value)
 		allow_dl = false; // global allow check
+#ifdef SV_HAS_CSQC
+	else if (!strcasecmp(name, sv_csqc_progname.string))
+		allow_dl = true; // Allow the active CSQC program when downloads are enabled.
+#endif
+	else if (!strstr(name, "/"))
+		allow_dl = false; // should be in subdir
 	else if (!strncmp(name, "skins/", 6))
 		allow_dl = allow_download_skins.value; // skins
 	else if (!strncmp(name, "progs/", 6))
@@ -1460,7 +1678,7 @@ static void Cmd_Download_f(void)
 		allow_dl = allow_download_sounds.value; // sounds
 	else if (!strncmp(name, "maps/", 5)) // maps, note usage of allow_download_pakmaps a bit below
 		allow_dl = allow_download_maps.value; // maps
-	else if (!strncmp(name, "demos/", 6) || !strncmp(name, "demonum/", 8))
+	else if (by_number || !strncmp(name, "demos/", 6))
 		allow_dl = allow_download_demos.value; // demos
 	else
 		allow_dl = allow_download_other.value; // all other stuff
@@ -1470,69 +1688,39 @@ static void Cmd_Download_f(void)
 
 	SV_ClientDownloadComplete(sv_client);
 
-	memset(alternative_path, 0, sizeof(alternative_path));
-	if ( !strncmp(name, "demos/", 6) && sv_demoDir.string[0])
-	{
-		snprintf(n,sizeof(n), "%s/%s", sv_demoDir.string, name + 6);
-		name = n;
+	if (by_number) {
+		char *demo_name;
+		int num;
 
-		if (sv_demoDirAlt.string[0]) {
-			strlcpy(alternative_path, sv_demoDirAlt.string, sizeof(alternative_path));
-			strlcat(alternative_path, "/", sizeof(alternative_path));
-			strlcat(alternative_path, name + 6, sizeof(alternative_path));
+		if (!SV_ParseDemoNumber(name + 8, &num)) {
+			Con_Printf("usage: download demonum/num\n"
+			           "if num is negative then download the Nth to last recorded demo, "
+			           "also can type any quantity of dots and "
+			           "where N dots is the Nth to last recorded demo\n");
+			goto deny_download;
 		}
-	}
-	else if (!strncmp(name, "demonum/", 8))
-	{
-		int num = Q_atoi(name + 8);
-		if (num == 0 && name[8] != '0')
-		{
-			char *num_s = name + 8;
-			int num_s_len = strlen(num_s);
-			for (num = 0; num < num_s_len; num++)
-				if (num_s[num] != '.')
-				{
-					Con_Printf("usage: download demonum/num\n"
-					           "if num is negative then download the Nth to last recorded demo, "
-					           "also can type any quantity of dots and "
-					           "where N dots is the Nth to last recorded demo\n");
-
-					goto deny_download;
-				}
-			num &= 0xF;
-			num <<= 24;
-		}
-		else
-			num &= 0x00FFFFFF;
-		name = SV_MVDNum(num);
-		if (!name)
-		{
+		demo_name = SV_MVDNum(num);
+		if (!demo_name) {
 			Con_Printf((char *)Q_yelltext((unsigned char*)va("Demo number %d not found.\n",
 				(num & 0xFF000000) ? -(num >> 24) : ((num & 0x00800000) ? (num | 0xFF000000) : num) )));
 			goto deny_download;
 		}
-		//Con_Printf("downloading demos/%s\n",name);
-		snprintf(n, sizeof(n), "download demos/%s\n", name);
+		snprintf(n, sizeof(n), "download demos/%s\n", demo_name);
 
 		ClientReliableWrite_Begin (sv_client, svc_stufftext,strlen(n) + 2);
 		ClientReliableWrite_String (sv_client, n);
 		return;
 	}
 
-	SV_UserCleanFilename(name);
-	SV_UserCleanFilename(alternative_path);
-
 	sv_client->downloadcount = 0;
 
-#ifdef SERVERONLY
-#define CLIENT_DOWNLOAD_RELATIVE_BASE FS_GAME // FIXME: Should we use FS_BASE ???
-#else
-#define CLIENT_DOWNLOAD_RELATIVE_BASE FS_BASE
-#endif
-
-	sv_client->download = FS_OpenVFS(name, "rb", CLIENT_DOWNLOAD_RELATIVE_BASE);
-	if (!sv_client->download && alternative_path[0]) {
-		sv_client->download = FS_OpenVFS(alternative_path, "rb", CLIENT_DOWNLOAD_RELATIVE_BASE);
+	if (!strncmp(name, "demos/", 6)) {
+		sv_client->download = SV_OpenDemoDownload(sv_demoDir.string, name + 6);
+		if (!sv_client->download && sv_demoDirAlt.string[0]) {
+			sv_client->download = SV_OpenDemoDownload(sv_demoDirAlt.string, name + 6);
+		}
+	} else {
+		sv_client->download = FS_OpenVFS(name, "rb", FS_GAME);
 	}
 	if (sv_client->download) {
 		sv_client->downloadsize = VFS_GETLEN(sv_client->download);
@@ -1630,8 +1818,7 @@ static void Cmd_StopDownload_f(void);
 
 static void Cmd_DemoDownload_f(void)
 {
-	int		i, num, cmd_argv_i_len;
-	char		*cmd_argv_i;
+	int		i, num;
 	unsigned char	download_queue_cleared[] = "Download queue cleared.\n";
 	unsigned char	download_queue_empty[] = "Download queue empty.\n";
 	unsigned char	download_queue_already_exists[]	= "Download queue already exists.\n";
@@ -1690,25 +1877,9 @@ static void Cmd_DemoDownload_f(void)
 	sv_client->demolist = ((sv_client->demonum[0] = Cmd_Argc()) > 2);
 	for (i = 1; i < sv_client->demonum[0]; i++)
 	{
-		cmd_argv_i = Cmd_Argv(i);
-		cmd_argv_i_len = strlen(cmd_argv_i);
-		num = Q_atoi(cmd_argv_i);
-		if (num == 0 && cmd_argv_i[0] != '0')
-		{
-			for (num = 0; num < cmd_argv_i_len; num++)
-				if (cmd_argv_i[num] != '.')
-				{
-					num = 0;
-					break;
-				}
-			if (num)
-			{
-				num &= 0xF;
-				num <<= 24;
-			}
+		if (!SV_ParseDemoNumber(Cmd_Argv(i), &num)) {
+			num = 0;
 		}
-		else
-			num &= 0x00FFFFFF;
 		sv_client->demonum[sv_client->demonum[0] - i] = num;
 	}
 	SV_DownloadNextFile();
@@ -1796,6 +1967,16 @@ static void SV_Say (qbool team)
 		// form text[].
 		snprintf(text, sizeof(text), "%s\n", p);
 	}
+
+#ifdef SV_HAS_BROADCAST
+	if (!team && strncmp(text, BROADCAST_PREFIX, BROADCAST_PREFIX_LEN) == 0)
+	{
+		if (!SV_Broadcast(text+BROADCAST_PREFIX_LEN))
+		{
+			return;
+		}
+	}
+#endif
 
 	if (!sv_client->logged && !sv_client->logged_in_via_web)
 	{
@@ -2235,6 +2416,17 @@ static void Cmd_Upload_f (void)
 		return;
 	}
 
+	SV_ReplaceChar(sv_client->uploadfn, '\\', '/');
+	if (!strncmp(sv_client->uploadfn, "../", 3) || strstr(sv_client->uploadfn, "/../") || sv_client->uploadfn[0] == '/'
+#ifdef _WIN32
+	        || (isalpha(sv_client->uploadfn[0]) && sv_client->uploadfn[1] == ':')
+#endif
+	   )
+	{
+		Con_Printf ("Illegal upload path.\n");
+		return;
+	}
+
 	if ((f = fopen(sv_client->uploadfn, "rb")))
 	{
 		Con_Printf ("File already exists.\n");
@@ -2271,6 +2463,7 @@ char *shortinfotbl[] =
 	"gender",
 	"*auth",
 	"*flag",
+	"*skill",
 	//"*client",
 	//"*spectator",
 	//"*VIP",
@@ -2424,6 +2617,7 @@ static void Cmd_SetInfo_f (void)
 void ProcessUserInfoChange (client_t* sv_client, const char* key, const char* old_value)
 {
 	int i;
+	char *s;
 
 	// process any changed values
 	SV_ExtractFromUserinfo (sv_client, !strcmp(key, "name"));
@@ -2453,6 +2647,11 @@ void ProcessUserInfoChange (client_t* sv_client, const char* key, const char* ol
 			MSG_WriteString (&sv.reliable_datagram, nuw);
 			break;
 		}
+	}
+
+	if (strcmp(key, "qul") == 0 && (s = Info_Get(&sv_client->_userinfo_ctx_, key)) && *s == '1')
+	{
+		QTV_Client_UserList(sv_client);
 	}
 }
 
@@ -2610,10 +2809,12 @@ static void SetUpClientEdict (client_t *cl, edict_t *ent)
 	cl->maxspeed = sv_maxspeed.value;
 	if (fofs_maxspeed)
 		EdictFieldFloat(ent, fofs_maxspeed) = (int)sv_maxspeed.value;
+
+	// Reset safestrafe state on spawn/respawn
+	memset(&cl->safestrafe, 0, sizeof(cl->safestrafe));
 }
 
 extern cvar_t spectator_password, password;
-extern void MVD_PlayerReset(int player);
 extern void CountPlayersSpecsVips(int *clients_ptr, int *spectators_ptr, int *vips_ptr, client_t **newcl_ptr);
 extern qbool SpectatorCanConnect(int vip, int spass, int spectators, int vips);
 extern qbool PlayerCanConnect(int clients);
@@ -2703,7 +2904,6 @@ static void Cmd_Join_f (void)
 	G_FLOAT(OFS_PARM0) = (float) sv_client->vip;
 	PR_GamePutClientInServer(0);
 
-	// look in SVC_DirectConnect() for for extended comment whats this for
 	MVD_PlayerReset(NUM_FOR_EDICT(sv_player) - 1);
 
 	// send notification to all clients
@@ -2788,7 +2988,6 @@ static void Cmd_Observe_f (void)
 	pr_global_struct->self = EDICT_TO_PROG(sv_player);
 	PR_GamePutClientInServer(1); // let mod know we put spec not player
 
-	// look in SVC_DirectConnect() for for extended comment whats this for
 	MVD_PlayerReset(NUM_FOR_EDICT(sv_player) - 1);
 
 	// send notification to all clients
@@ -2990,7 +3189,7 @@ void SV_VoiceSendPacket(client_t *client, sizebuf_t *buf)
 
 		if (send)
 		{
-			if (buf->maxsize - buf->cursize < ring->datalen+5)
+			if (buf->maxsize - buf->cursize < ring->datalen+6)
 				break;
 			MSG_WriteByte(buf, svc_fte_voicechat);
 			MSG_WriteByte(buf, ring->sender);
@@ -3074,6 +3273,47 @@ void SV_Voice_UnmuteAll_f(void)
 
 #endif // FTE_PEXT2_VOICECHAT
 
+#ifdef SV_HAS_CSQC
+void SV_EnableClientsCSQC(void)
+{
+	int e;
+
+	if (!SV_CSQCActive())
+		return; // PR1 mod: no CSQC support, ignore the client request
+
+	// a client that never negotiated FTE_PEXT_CSQC must not be enabled - svc 76
+	// would be sent to a client that Host_Errors on it.
+	if (!(sv_client->fteprotocolextensions & FTE_PEXT_CSQC))
+		return;
+
+	sv_client->csqcactive = true;
+
+	// arm the CSQC delta bitset now: SV_WriteEntitiesToClient would allocate it
+	// lazily a frame later, and sendflags set this frame would be dropped in the
+	// meantime.
+	if (!sv_client->pendingcsqcbits && sv.max_edicts > 0)
+	{
+		sv_client->pendingcsqcbits = Q_calloc(sv.max_edicts, sizeof(uint64_t));
+		sv_client->max_net_ents = sv.max_edicts;
+	}
+
+	// the client just (re)enabled csqc: resend all entities it already has
+	// so its freshly-loaded csprogs gets the full state.
+	if (sv_client->pendingcsqcbits)
+		for (e = 1; e < sv_client->max_net_ents; e++)
+			if (sv_client->pendingcsqcbits[e] & SENDFLAGS_PRESENT)
+				sv_client->pendingcsqcbits[e] |= SENDFLAGS_USABLE;
+}
+
+void SV_DisableClientsCSQC(void)
+{
+	if (!SV_CSQCActive())
+		return; // PR1 mod: CSQC was never enabled
+
+	sv_client->csqcactive = false;
+}
+#endif
+
 /*
  * Parse protocol extensions which supported by client.
  * This is workaround for the proxy case, like: qwfwd. We can't use it in case of qizmo thought.
@@ -3112,7 +3352,8 @@ void Cmd_PEXT_f(void)
 			// do not reset it.
 			if (!sv_client->fteprotocolextensions2)
 			{
-				sv_client->fteprotocolextensions2 = proto_value & svs.fteprotocolextensions2;
+				sv_client->fteprotocolextensions2 = proto_value & (svs.fteprotocolextensions2
+					| (SV_EntityCapacityRequiresRD() ? FTE_PEXT2_REPLACEMENTDELTAS : 0));
 				if (sv_client->fteprotocolextensions2)
 					Con_DPrintf("PEXT: Client supports 0x%x fte extensions2\n", sv_client->fteprotocolextensions2);
 			}
@@ -3325,6 +3566,11 @@ static ucmd_t ucmds[] =
 	{"unmuteall", SV_Voice_UnmuteAll_f, false}, /*reenables*/
 #endif
 
+#ifdef SV_HAS_CSQC
+	{"enablecsqc",	SV_EnableClientsCSQC, false},
+	{"disablecsqc",	SV_DisableClientsCSQC, false},
+#endif
+
 	{"pext", Cmd_PEXT_f, false}, // user reply with supported protocol extensions.
 
 #if defined(SERVERONLY) && defined(WWW_INTEGRATION)
@@ -3333,6 +3579,9 @@ static ucmd_t ucmds[] =
 	{"logout", Cmd_Logout_f, false},
 #endif
 
+#ifdef SV_HAS_BROADCAST
+	{"lastbroadcasts", SV_BroadcastPrintLog_f, false},
+#endif
 	{NULL, NULL}
 };
 
@@ -3395,6 +3644,8 @@ AddLinksToPmove
 */
 static void AddLinksToPmove ( areanode_t *node )
 {
+	/* Report an exhausted movement reserve at most once per map. */
+	static int warned_spawncount = -1;
 	link_t		*l, *next;
 	edict_t		*check;
 	int 		pl;
@@ -3431,8 +3682,13 @@ static void AddLinksToPmove ( areanode_t *node )
 					break;
 			if (i != 3)
 				continue;
-			if (pmove.numphysent == MAX_PHYSENTS)
+			if (pmove.numphysent == MAX_PHYSENTS) {
+				if (warned_spawncount != svs.spawncount) {
+					Con_DPrintf("AddLinksToPmove: movement candidate limit reached\n");
+					warned_spawncount = svs.spawncount;
+				}
 				return;
+			}
 			pe = &pmove.physents[pmove.numphysent];
 			pmove.numphysent++;
 
@@ -3501,6 +3757,78 @@ void SV_PreRunCmd(void)
 }
 
 /*
+==================
+SV_ApplySafestrafe
+==================
+Limit advantages from SOCD related enhancements by enforcing stop frames between strafe direction changes
+Called from SV_RunCmd before physics processing
+*/
+static void SV_ApplySafestrafe(client_t *cl, usercmd_t *ucmd)
+{
+	int required_frames;
+	float current_move;
+	int current_dir, previous_dir;
+
+	// Check if feature is enabled
+	required_frames = (int)sv_safestrafe.value;
+	if (required_frames <= 0 || cl->spectator)
+		return;
+
+	current_move = ucmd->sidemove;
+
+	// Handle pending stop frames
+	if (cl->safestrafe.pending_frames > 0) {
+		ucmd->sidemove = 0;
+		cl->safestrafe.pending_frames--;
+		cl->safestrafe.stop_frames++;
+		cl->safestrafe.last_sidemove = 0;
+
+		return;
+	}
+
+	// Determine directions (-1, 0, 1)
+	current_dir = (current_move > 0) - (current_move < 0);
+	previous_dir = (cl->safestrafe.last_sidemove > 0) -
+	               (cl->safestrafe.last_sidemove < 0);
+
+	// Check for direction change
+	if (current_dir != 0 && previous_dir != 0 &&
+	    current_dir != previous_dir) {
+		// Direct direction change - enforce stop frames
+		cl->safestrafe.pending_frames = required_frames - 1;
+		if (cl->safestrafe.pending_frames < 0)
+			cl->safestrafe.pending_frames = 0;
+		cl->safestrafe.pending_direction = current_move;
+		cl->safestrafe.stop_frames = 1;
+		ucmd->sidemove = 0;
+	}
+	else if (current_dir != 0 && previous_dir == 0) {
+		// Starting movement after stop
+		if (cl->safestrafe.stop_frames < required_frames) {
+			// Not enough stop frames
+			cl->safestrafe.pending_direction = current_move;
+			cl->safestrafe.stop_frames++;
+			cl->safestrafe.pending_frames =
+				required_frames - cl->safestrafe.stop_frames;
+			if (cl->safestrafe.pending_frames < 0)
+				cl->safestrafe.pending_frames = 0;
+			ucmd->sidemove = 0;
+		}
+		else {
+			// Enough stop frames - allow movement
+			cl->safestrafe.stop_frames = 0;
+		}
+	}
+	else if (current_dir == 0) {
+		// Currently stopped
+		cl->safestrafe.stop_frames++;
+	}
+
+	// Update last move for next frame
+	cl->safestrafe.last_sidemove = ucmd->sidemove;
+}
+
+/*
 ===========
 SV_RunCmd
 ===========
@@ -3553,6 +3881,12 @@ void SV_RunCmd (usercmd_t *ucmd, qbool inside, qbool second_attempt) //bliP: 24/
 			sv_client->msecs = 0;
 	}
 	//<-
+
+	// Apply safestrafe before physics processing
+	if (!inside) {
+		SV_ApplySafestrafe(sv_client, ucmd);
+	}
+
 	cmd = *ucmd;
 
 	// chop up very long command
@@ -4336,6 +4670,293 @@ static void SV_DebugServerSideWeaponScript(client_t* cl, int best_impulse)
 }
 #endif
 
+#endif // MVD_PEXT1_DEBUG_WEAPON
+
+#ifdef SV_HAS_CSQC
+// sendevent argument value type codes delivered to the mod via qcrequestarg;
+// engine and mod must agree on these values.
+#define QCREQ_T_FLOAT	0
+#define QCREQ_T_VECTOR	1
+#define QCREQ_T_STRING	2
+#define QCREQ_T_ENTITY	3
+#define QCREQ_T_INT		4
+#define QCREQ_T_UNKNOWN	5	// wire type consumed, but no usable value delivered
+
+// wire type codes (FTE etype convention; mvdsv's own etype_t lacks the
+// extended integer/pointer types). Consumed by width so a client using the
+// richer FTE types is not dropped.
+#define QCREQ_EV_INTEGER	8
+#define QCREQ_EV_UINT		9
+#define QCREQ_EV_INT64		10
+#define QCREQ_EV_UINT64		11
+#define QCREQ_EV_DOUBLE		12
+
+/*
+===================
+qcrequest_arg_t
+
+Wire layout of clcfte_qcrequest (client->server, matches the FTE csqc writer
+PF_cs_sendevent):
+  for each arg: [byte type] [value]
+    ev_void     -> end of args
+    ev_float    -> float
+    ev_vector   -> 3 floats
+    ev_integer  -> long
+    ev_uint     -> long (delivered as int)
+    ev_int64/ev_uint64/ev_double -> 8 bytes (consumed)
+    ev_entity   -> short (entity number)
+    ev_string   -> string
+    ev_pointer  -> payload whose byte length is the preceding ev_integer value
+    other       -> treated as a long (FTE default), arg marked '?'
+  an optional [200+seat] marker byte may precede the terminator
+  then [0 terminator] then [string eventname]
+Unknown/unsupported arg types are consumed (never msg_badread on the type
+itself) so the client is not kicked; such args are stored as UNKNOWN (5)
+and carry no usable value.
+===================
+*/
+
+// one parsed qcrequest argument; values are delivered to the mod by SV_QCRequestArg
+typedef struct
+{
+	int		type;		// QCREQ_T_*
+	float	f[3];		// float (f[0]) / vector (f[0..2])
+	int		i;			// int / uint / entity (EDICT_TO_PROG value)
+	char	s[64];
+} qcrequest_arg_t;
+
+// state of the qcrequest currently being dispatched; valid only during the
+// GAME_QCREQUEST call.
+static qcrequest_arg_t qcrequest_args[6];
+static int qcrequest_argc;
+static char qcrequest_eventname[128];
+
+/*
+===================
+SV_QCRequestName
+
+Returns the event name of the qcrequest currently being dispatched.
+===================
+*/
+const char *SV_QCRequestName(void)
+{
+	return qcrequest_eventname;
+}
+
+/*
+===================
+SV_QCRequestArg
+
+Copies argument idx into dst (up to dstsize bytes) and returns its type
+(QCREQ_T_*); returns -1 for an out-of-range index or NULL dst. Strings are
+copied null-terminated; UNKNOWN args report their type but copy nothing.
+===================
+*/
+int SV_QCRequestArg(int idx, void *dst, size_t dstsize)
+{
+	qcrequest_arg_t *a;
+	const void *src;
+	int size;
+
+	if (idx < 0 || idx >= qcrequest_argc || !dst)
+		return -1;
+
+	a = &qcrequest_args[idx];
+
+	switch (a->type)
+	{
+	case QCREQ_T_STRING:
+		strlcpy(dst, a->s, dstsize);
+		return QCREQ_T_STRING;
+	case QCREQ_T_VECTOR:
+		src = &a->f[0];
+		size = 12;
+		break;
+	case QCREQ_T_FLOAT:
+		src = &a->f[0];
+		size = 4;
+		break;
+	case QCREQ_T_INT:
+	case QCREQ_T_ENTITY:
+		src = &a->i;
+		size = 4;
+		break;
+	default:
+		return QCREQ_T_UNKNOWN;	// no usable value
+	}
+
+	if ((size_t)size > dstsize)
+		return a->type;	// buffer too small: still report the type
+	memcpy(dst, src, size);
+	return a->type;
+}
+
+/*
+===================
+SV_ReadQCRequest
+
+Parses (and optionally dispatches) a clcfte_qcrequest. When `dispatch` is
+false the wire payload is still fully consumed (typed args + event name) but
+no mod export is invoked - used to safely swallow a sendevent on a server
+whose loaded mod is PR1 (no CSQC) so the bytes are not re-parsed as clc
+opcodes. Dispatch (true) always means a PR2 VM, so only GAME_QCREQUEST is
+reached; the mod fetches the event name via trap_Argv(0) and typed arg values
+via the qcrequestarg trap.
+===================
+*/
+static void SV_ReadQCRequest(qbool dispatch)
+{
+	char args[8];
+	char *rname;
+	int i;
+
+	if (!sv_client)
+		return;
+
+	// qcrequest only makes sense for a game with a VM loaded
+	if (!sv_vm && !progs)
+	{
+		msg_badread = true;
+		return;
+	}
+
+	for (i = 0; ; i++)
+	{
+		int ev = MSG_ReadByte();
+		if (ev == -1)
+		{
+			msg_badread = true;
+			return;
+		}
+
+		if (ev >= 200)
+		{	// fte split-screen seat marker: does not consume an arg slot
+			i--;
+			continue;
+		}
+
+		if (i >= 6)
+		{	// the client sends at most 6 args; anything further must be the terminator
+			if (ev != ev_void)
+			{
+				msg_badread = true;
+				return;
+			}
+			goto done;
+		}
+
+		switch (ev)
+		{
+		case ev_void:
+			goto done;
+		case ev_float:
+			args[i] = 'f';
+			qcrequest_args[i].type = QCREQ_T_FLOAT;
+			qcrequest_args[i].f[0] = MSG_ReadFloat();
+			break;
+		case ev_vector:
+			args[i] = 'v';
+			qcrequest_args[i].type = QCREQ_T_VECTOR;
+			qcrequest_args[i].f[0] = MSG_ReadFloat();
+			qcrequest_args[i].f[1] = MSG_ReadFloat();
+			qcrequest_args[i].f[2] = MSG_ReadFloat();
+			break;
+		case QCREQ_EV_INTEGER:
+			args[i] = 'i';
+			qcrequest_args[i].type = QCREQ_T_INT;
+			qcrequest_args[i].i = MSG_ReadLong();
+			break;
+		case QCREQ_EV_UINT:
+			args[i] = 'u';
+			qcrequest_args[i].type = QCREQ_T_INT;
+			qcrequest_args[i].i = MSG_ReadLong();
+			break;
+		case QCREQ_EV_INT64:
+		case QCREQ_EV_UINT64:
+		case QCREQ_EV_DOUBLE:
+			args[i] = '?';	// 64-bit/double: no PR2 slot, consume and skip
+			qcrequest_args[i].type = QCREQ_T_UNKNOWN;
+			MSG_ReadSkip(8);	// 8 bytes; stops itself on badread
+			break;
+		case ev_pointer:
+			args[i] = 'p';
+			qcrequest_args[i].type = QCREQ_T_UNKNOWN;	// consumed, no usable value
+			// payload length is carried by the preceding ev_integer arg value
+			if (i > 0 && args[i-1] == 'i')
+			{
+				int len = qcrequest_args[i-1].i;
+				if (len < 0 || len > (1 << 16))
+				{
+					// nonsense length: cannot realign - drop the message instead
+					// of continuing the parse misaligned
+					msg_badread = true;
+					return;
+				}
+				MSG_ReadSkip(len);	// stops itself on badread
+			}
+			else
+			{
+				// ev_pointer without a preceding ev_integer length: no way to
+				// know the payload width - drop the message
+				msg_badread = true;
+				return;
+			}
+			break;
+		case ev_entity:
+			{
+				int e = (short)MSG_ReadShort();
+				if (e < 0 || e >= sv.num_edicts)
+				{
+					Con_Printf("client %s sent invalid entity in qcrequest\n", sv_client->name);
+					// do not leave the rest of the qcrequest (args + event name)
+					// to be re-parsed as clc opcodes: mark badread so the caller
+					// drops the client at the top of the parse loop.
+					msg_badread = true;
+					sv_client->drop = true;
+					return;
+				}
+				args[i] = 'e';
+				qcrequest_args[i].type = QCREQ_T_ENTITY;
+				qcrequest_args[i].i = EDICT_TO_PROG(&sv.edicts[e]);
+			}
+			break;
+		case ev_string:
+			args[i] = 's';
+			qcrequest_args[i].type = QCREQ_T_STRING;
+			strlcpy(qcrequest_args[i].s, MSG_ReadString(), sizeof(qcrequest_args[i].s));
+			break;
+		default:
+			// unknown wire type: don't kick the client, consume it as a long
+			// (FTE fallback width) and tag the arg UNKNOWN
+			args[i] = '?';
+			qcrequest_args[i].type = QCREQ_T_UNKNOWN;
+			MSG_ReadLong();
+			break;
+		}
+
+		if (msg_badread)
+			return;	// stream ended mid-argument
+	}
+
+done:
+	args[i] = 0;
+	qcrequest_argc = i;
+	rname = MSG_ReadString();
+	if (msg_badread)
+		return;
+
+	strlcpy(qcrequest_eventname, rname, sizeof(qcrequest_eventname));
+
+	if (!dispatch)
+		return;	// consumed the payload only (e.g. PR1 mod: CSQC off)
+
+	// PR2: fixed export. self=client, arg0=argcount; the mod pulls the event
+	// name via trap_Argv(0) and arg values via the qcrequestarg trap. The PR1
+	// CSEv_* branch was unreachable here - dispatch is only true when
+	// SV_CSQCActive() (sv_vm != NULL), PR1 calls come with dispatch=false and
+	// return above.
+	PR2_QCRequest(sv_client->edict, qcrequest_argc);
+}
 #endif
 
 /*
@@ -4365,6 +4986,8 @@ void SV_ExecuteClientMessage (client_t *cl)
 		return;
 //	if (cl->state == cs_zombie) // FIXME
 //		return; // FIXME
+
+	SV_RD_AckFrame(cl, cl->netchan.incoming_acknowledged);
 
 	// this is a valid, sequenced packet, so process it
 	svs.stats.packets++;
@@ -4416,7 +5039,7 @@ void SV_ExecuteClientMessage (client_t *cl)
 			client_t *target_cl = &svs.clients[i];
 			antilag_position_t *base, *interpolate = NULL;
 			double factor;
-			int j;
+			int j, first;
 
 			// don't hit dead players
 			if (target_cl->state != cs_spawned || target_cl->antilag_position_next == 0 || (target_cl->spectator == 0 && target_cl->edict->v->health <= 0)) {
@@ -4443,6 +5066,13 @@ void SV_ExecuteClientMessage (client_t *cl)
 			for (j = target_cl->antilag_position_next - 2; j > target_cl->antilag_position_next - 1 - MAX_ANTILAG_POSITIONS && j >= 0; j--) {
 				if (target_cl->antilag_positions[j % MAX_ANTILAG_POSITIONS].localtime < target_time)
 					break;
+			}
+
+			// target time is before everything we kept: use the oldest position
+			first = max(0, target_cl->antilag_position_next - MAX_ANTILAG_POSITIONS);
+			if (j < first) {
+				VectorCopy(target_cl->antilag_positions[first % MAX_ANTILAG_POSITIONS].origin, cl->laggedents[i].laggedpos);
+				continue;
 			}
 
 			base = &target_cl->antilag_positions[j % MAX_ANTILAG_POSITIONS];
@@ -4490,8 +5120,12 @@ void SV_ExecuteClientMessage (client_t *cl)
 		}
 
 		c = MSG_ReadByte ();
-		if (c == -1)
+		if (c == -1) {
+			if (cl->rd && cl->state == cs_spawned && cl->delta_sequence == -1) {
+				SV_RD_RequestReset(cl);
+			}
 			break;
+		}
 
 		switch (c)
 		{
@@ -4576,15 +5210,9 @@ void SV_ExecuteClientMessage (client_t *cl)
 			}*/
 			//<-
 
-#ifndef SERVERONLY
 			MSG_ReadDeltaUsercmd (&nullcmd, &oldest, PROTOCOL_VERSION);
 			MSG_ReadDeltaUsercmd (&oldest, &oldcmd, PROTOCOL_VERSION);
 			MSG_ReadDeltaUsercmd (&oldcmd, &newcmd, PROTOCOL_VERSION);
-#else
-			MSG_ReadDeltaUsercmd (&nullcmd, &oldest);
-			MSG_ReadDeltaUsercmd (&oldest, &oldcmd);
-			MSG_ReadDeltaUsercmd (&oldcmd, &newcmd);
-#endif
 
 			if ( cl->state != cs_spawned )
 				break;
@@ -4674,6 +5302,30 @@ void SV_ExecuteClientMessage (client_t *cl)
 			SV_VoiceReadPacket();
 			break;
 #endif
+
+#ifdef SV_HAS_CSQC
+		case clcfte_qcrequest:
+			if (!SV_CSQCActive())
+			{
+				// PR1 mod (or CSQC not loaded): the payload must still be
+				// consumed or its bytes would re-parse as clc opcodes below.
+				// Swallow without dispatching, even for a client that still
+				// carries FTE_PEXT_CSQC from the PR2 map it connected on.
+				Con_DPrintf("client %s sent qcrequest but CSQC is not active\n", cl->name);
+				SV_ReadQCRequest(false);
+				break;
+			}
+			// A client that never negotiated FTE_PEXT_CSQC must not reach this
+			// path at all - 81 (clcfte_qcrequest) only makes sense with CSQC.
+			if (!(cl->fteprotocolextensions & FTE_PEXT_CSQC))
+			{
+				Con_Printf("client %s sent qcrequest without CSQC extension\n", cl->name);
+				SV_DropClient(cl);
+				return;
+			}
+			SV_ReadQCRequest(true);
+			break;
+#endif
 		}
 	}
 
@@ -4681,6 +5333,12 @@ void SV_ExecuteClientMessage (client_t *cl)
 	if (antilag_players_present && sv_debug_antilag.value) {
 		SV_DebugWriteServerAntilagPositions(cl, antilag_players_present);
 	}
+#endif
+
+#ifdef SV_HAS_CSQC
+	// frames this packet implicitly acknowledges are not lost (FTE sv_user.c,
+	// after the clc parse loop)
+	SV_AckEntityFrame (cl, cl->netchan.incoming_acknowledged);
 #endif
 }
 

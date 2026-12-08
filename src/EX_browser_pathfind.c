@@ -212,6 +212,12 @@ static ipaddr_t SB_Netaddr2Ipaddr(const netadr_t *netadr)
 	return retval;
 }
 
+// The proxy ping-list protocol identifies each destination by four IPv4 bytes.
+static nodeid_t SB_PingTree_FindAddress(const netadr_t *address)
+{
+	return address->type == NA_IP ? SB_PingTree_FindIp(SB_Netaddr2Ipaddr(address)) : INVALID_NODE;
+}
+
 static qbool SB_PingTree_IsServerDead(const server_data *data)
 {
 	return data->ping < 0;
@@ -240,7 +246,7 @@ static nodeid_t SB_PingTree_AddServer(const server_data *data)
 {
 	nodeid_t node_id = INVALID_NODE;
 
-	if (!SB_PingTree_IsServerDead(data) && !SB_PingTree_IsProxyFiltered(data)) {
+	if (data->address.type == NA_IP && !SB_PingTree_IsServerDead(data) && !SB_PingTree_IsProxyFiltered(data)) {
 			node_id = SB_PingTree_AddNode(SB_Netaddr2Ipaddr(&data->address),
 				data->qwfwd ? data->address.port : 0);
 
@@ -396,6 +402,12 @@ int SB_PingTree_SendQueryThread(void *thread_arg)
 	Sys_TimerResolution_RequestMinimum(&timersession);
 
 	for (i = 0; i < queue->items; i++) {
+		// Bounds check
+		if (i >= queue->items) {
+			Com_DPrintf("SB_PingTree_SendQueryThread: index out of bounds\n");
+			break;
+		}
+
 		if (!queue->data[i].done) {
 			struct sockaddr_storage addr_to;
 			netadr_t netadr;
@@ -429,6 +441,14 @@ int SB_PingTree_SendQueryThread(void *thread_arg)
 }
 
 #define PROXY_SERIALIZE_FILE_VERSION 1
+
+// Keep the original IPv4 cache layout independent of netadr_t.
+typedef struct {
+	netadrtype_t type;
+	byte ip[4];
+	unsigned short port;
+} proxy_cache_addr_t;
+
 void SB_Proxylist_Serialize_Start(FILE *f)
 {
 	int version = PROXY_SERIALIZE_FILE_VERSION;
@@ -440,17 +460,21 @@ void SB_Proxylist_Serialize_Start(FILE *f)
 
 void SB_Proxylist_Serialize_Reply(FILE *f, netadr_t proxy, void *buf, size_t buflen)
 {
-	fwrite(&proxy, sizeof(netadr_t), 1, f);
+	proxy_cache_addr_t cached = {0};
+
+	cached.type = proxy.type;
+	memcpy(cached.ip, proxy.ip, sizeof(cached.ip));
+	cached.port = proxy.port;
+	fwrite(&cached, sizeof(cached), 1, f);
 	fwrite(&buflen, sizeof(size_t), 1, f);
 	fwrite(buf, buflen, 1, f);
 }
 
 void SB_Proxylist_Serialize_End(FILE *f)
 {
-	netadr_t invalid;
+	proxy_cache_addr_t invalid = {.type = NA_INVALID};
 
-	invalid.type = NA_INVALID;
-	fwrite(&invalid, sizeof(netadr_t), 1, f);
+	fwrite(&invalid, sizeof(invalid), 1, f);
 }
 
 static qbool SB_PingTree_RecvQuery(proxy_request_queue *queue, FILE *f)
@@ -476,9 +500,11 @@ static qbool SB_PingTree_RecvQuery(proxy_request_queue *queue, FILE *f)
 			if (!queue->data[i].done) {
 				socket_t sock = queue->data[i].sock;
 				FD_SET(sock, &recvset);
-				if ((int) sock > maxsock) {
-					maxsock = (int) sock;
+#ifndef _WIN32
+				if (sock > maxsock) {
+					maxsock = sock;
 				}
+#endif
 				allrecved = false;
 			}
 		}
@@ -673,7 +699,7 @@ static void SB_PingTree_UpdateServerList(void)
 	SB_ServerList_Lock();
 
 	for (i = 0; i < serversn; i++) {
-		nodeid_t id = SB_PingTree_FindIp(SB_Netaddr2Ipaddr(&servers[i]->address));
+		nodeid_t id = SB_PingTree_FindAddress(&servers[i]->address);
 		if (id == INVALID_NODE || ping_nodes[id].prev == INVALID_NODE || ping_nodes[id].prev == startnode_id) continue;
 
 		SB_Server_SetBestPing(servers[i], ping_nodes[id].dist);
@@ -726,7 +752,7 @@ void SB_PingTree_Build(void)
 /// Prints the shortest path to given IP address
 void SB_PingTree_DumpPath(const netadr_t *addr)
 {
-	nodeid_t target = SB_PingTree_FindIp(SB_Netaddr2Ipaddr(addr));
+	nodeid_t target = SB_PingTree_FindAddress(addr);
 
 	if (target == INVALID_NODE) {
 		Com_Printf("No route found to given host\n");
@@ -747,7 +773,7 @@ void SB_PingTree_DumpPath(const netadr_t *addr)
 
 int SB_PingTree_GetPathLen(const netadr_t *addr)
 {
-	nodeid_t target = SB_PingTree_FindIp(SB_Netaddr2Ipaddr(addr));
+	nodeid_t target = SB_PingTree_FindAddress(addr);
 
 	if (target == INVALID_NODE || ping_nodes[target].prev == INVALID_NODE) {
 		return -1;
@@ -772,7 +798,7 @@ int SB_PingTree_GetPathLen(const netadr_t *addr)
 void SB_PingTree_ConnectBestPath(const netadr_t *addr)
 {
 	extern cvar_t cl_proxyaddr;
-	nodeid_t target = SB_PingTree_FindIp(SB_Netaddr2Ipaddr(addr));
+	nodeid_t target = SB_PingTree_FindAddress(addr);
 
 	if (target == INVALID_NODE || ping_nodes[target].prev == INVALID_NODE) {
 		Com_Printf("No route found, trying to connect directly...\n");
@@ -820,16 +846,22 @@ int SB_Proxylist_Unserialize(FILE *f)
 		return -1;
 
 	while (!ferror(f) && !feof(f)) {
-		netadr_t proxy;
+		proxy_cache_addr_t cached;
+		netadr_t proxy = {0};
 		size_t buflen;
 		byte buf[PROXY_REPLY_BUFFER_SIZE];
 		nodeid_t id;
 
-		if (fread(&proxy, sizeof(netadr_t), 1, f) != 1)
+		if (fread(&cached, sizeof(cached), 1, f) != 1)
 			return -3;
 
-		if (proxy.type == NA_INVALID)
+		if (cached.type == NA_INVALID)
 			break;
+		if (cached.type != NA_IP)
+			return -3;
+		proxy.type = cached.type;
+		memcpy(proxy.ip, cached.ip, sizeof(proxy.ip));
+		proxy.port = cached.port;
 
 		if (fread(&buflen, sizeof(size_t), 1, f) != 1)
 			return -3;

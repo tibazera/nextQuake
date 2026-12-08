@@ -130,15 +130,15 @@ static void VK_AliasSetViewportScissor(VkCommandBuffer commandBuffer)
 	VK_InitialiseStructure(viewport);
 	viewport.x = 0.0f;
 	viewport.y = 0.0f;
-	viewport.width = (float)vk_options.swapChain.imageSize.width;
-	viewport.height = (float)vk_options.swapChain.imageSize.height;
+	viewport.width = (float)vk_options.swapChain.renderSize.width;
+	viewport.height = (float)vk_options.swapChain.renderSize.height;
 	viewport.minDepth = 0.0f;
 	viewport.maxDepth = 1.0f;
 
 	VK_InitialiseStructure(scissor);
 	scissor.offset.x = 0;
 	scissor.offset.y = 0;
-	scissor.extent = vk_options.swapChain.imageSize;
+	scissor.extent = vk_options.swapChain.renderSize;
 
 	vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 	vkCmdSetScissor(commandBuffer, 0, 1, &scissor);

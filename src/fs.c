@@ -29,12 +29,17 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #ifdef __APPLE__
 #include <SDL.h>
 #endif
+#ifdef SERVERONLY
+#include "qwsvdef.h"
+#else
 #include "quakedef.h"
+#include "utils.h"
+#endif
 #include "common.h"
 #include "hash.h"
 #include "fs.h"
 #include "vfs.h"
-#include "utils.h"
+#include <sys/stat.h>
 #ifdef _WIN32
 #include <errno.h>
 #else
@@ -50,8 +55,17 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #ifdef __ANDROID__
 #define ANDROID_EZQUAKE_BASEDIR "/storage/emulated/0/Documents/ezQuake"
 #endif
+#ifdef EZQUAKE_CMDLINE_PARAMS_H
+#define FS_BASEDIR_ARGUMENT cmdline_param_filesystem_basedir
+#define FS_GAME_ARGUMENT cmdline_param_filesystem_game
+#else
+#define FS_BASEDIR_ARGUMENT "-basedir"
+#define FS_GAME_ARGUMENT "-game"
+#endif
 
 static void FS_RebuildFSHash(void);
+static void FS_RefreshFSCache_f(void);
+static void OnChange_fs_cache(cvar_t *var, char *value, qbool *cancel);
 #ifdef SERVERONLY
 static const char *FS_GetCleanPath(const char *pattern, char *outbuf, int outlen);
 #endif
@@ -71,20 +85,31 @@ char	fs_netpath[MAX_OSPATH];
 char	com_gamedirfile[MAX_QPATH]; // qw tf ctf and etc. In other words single dir name without path
 char	com_gamedir[MAX_OSPATH];    // c:/quake/qw
 char	com_basedir[MAX_OSPATH];	// c:/quake
-char	com_homedir[MAX_PATH];		// something really long C:/Documents and Settings/qqshka
+#ifdef SERVERONLY
+static const char com_homedir[] = "";
+#else
+char	com_homedir[MAX_PATH];		// /home/ivan/.ezquake
 char	userdirfile[MAX_OSPATH] = {0};
 char	com_userdir[MAX_OSPATH] = {0};
 int		userdir_type = -1;
+#endif
 
 searchpath_t	*fs_searchpaths = NULL;
 searchpath_t	*fs_base_searchpaths = NULL;	// without gamedirs
-searchpath_t	*fs_purepaths;
+
+#if defined(WITH_ZIP) && !defined(SERVERONLY)
+// Kept outside the game search paths so installed files always take precedence.
+static searchpath_t fs_builtin_emoticons;
+extern const unsigned char emoticons_pk3[];
+extern const unsigned int emoticons_pk3_len;
+#endif
 
 static int FS_AddPak(char *pathto, char *pakname, searchpath_t *search, searchpathfuncs_t *funcs);
+#ifdef EZQUAKE_CMDLINE_PARAMS_H
 static qbool FS_RemovePak (const char *pakfile);
+#endif
 
 //============================================================================
-#include "q_shared.h"
 
 #ifndef CLIENTONLY
 #include "server.h"
@@ -98,28 +123,32 @@ qbool filesystemchanged = true;
 int fs_hash_dups;
 int fs_hash_files;
 
-cvar_t fs_cache = {"fs_cache", "1"};
+cvar_t fs_cache = {"fs_cache", "1", 0, OnChange_fs_cache};
+#ifndef SERVERONLY
 static cvar_t fs_savegame_home = { "fs_savegame_home", "1" };
+#endif
 
 static void FS_CreatePathRelative(const char *pname, int relativeto);
-void FS_ForceToPure(char *str, const char *crcs, int seed);
-int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc); 
+static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc, qbool use_cache);
+static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativeto_t relativeto,
+                                   qbool use_cache, const char **search_path);
 void FS_EnumerateFiles (char *match, int (*func)(char *, int, void *), void *parm);
 int FS_FileOpenRead (char *path, FILE **hndl);
 void FS_ReloadPackFiles_f(void);
 void FS_ListFiles_f(void);
 void FS_FlushFSHash(void);
-void FS_AddHomeDirectory(char *dir, FS_Load_File_Types loadstuff);
 
 static void FS_AddDataFiles(char *pathto, searchpath_t *search, char *extension, searchpathfuncs_t *funcs);
+static void FS_AddGameSearchPath(const char *dir, FS_Load_File_Types loadstuff);
 static searchpath_t *FS_AddPathHandle(char *probablepath, searchpathfuncs_t *funcs, void *handle, qbool copyprotect, qbool istemporary, FS_Load_File_Types loadstuff);
 
-qbool Sys_PathProtection(const char *pattern);
 void FS_Dir_f (void);
 void FS_Locate_f (void);
 
-// VFS-FIXME: Debug file for trying to open files
+#ifdef EZQUAKE_CMDLINE_PARAMS_H
+// Debug command for comparing files.
 static void FS_DiffFile_f(void);
+#endif
 
 
 //============================================================================
@@ -131,10 +160,9 @@ static void FS_DiffFile_f(void);
 FS_FileLength
 ================
 */
-int FS_FileLength (FILE *f)
+long FS_FileLength (FILE *f)
 {
-	int		pos;
-	int		end;
+	long pos, end;
 
 	pos = ftell (f);
 	fseek (f, 0, SEEK_END);
@@ -159,7 +187,7 @@ int FS_FileOpenRead (char *path, FILE **hndl)
 	}
 	*hndl = f;
 
-	return FS_FileLength(f);
+	return (int)FS_FileLength(f);
 }
 
 /*
@@ -172,19 +200,9 @@ void FS_Path_f (void)
 	searchpath_t	*search;
 
 	Com_Printf ("Current search path:\n");
-	if (fs_purepaths)
-	{
-		for (search=fs_purepaths ; search ; search=search->nextpure)
-		{
-			search->funcs->PrintPath(search->handle);
-		}
-		Com_Printf ("----------\n");
-	}
-
-
 	for (search=fs_searchpaths ; search ; search=search->next)
 	{
-		if (search == fs_base_searchpaths && !fs_purepaths)
+		if (search == fs_base_searchpaths)
 			Com_Printf ("----------\n");
 
 		search->funcs->PrintPath(search->handle);
@@ -218,22 +236,19 @@ int FS_FCreateFile (char *filename, FILE **file, char *path, char *mode)
 	return 1;
 }
 
-//The filename will be prefixed by com_basedir
 static qbool FS_WriteFileRelative(const char *filename, const void *data, int len, int relativeto)
 {
 	vfsfile_t *f;
 
 	FS_CreatePathRelative(filename, relativeto);
 	f = FS_OpenVFS(filename, "wb", relativeto);
-	if (f) 
+	if (f)
 	{
 		VFS_WRITE(f, data, len);
 		VFS_CLOSE(f);
 	} else {
 		return false;
 	}
-
-	filesystemchanged=true;
 
 	return true;
 }
@@ -243,7 +258,7 @@ static qbool FS_WriteFileRelative(const char *filename, const void *data, int le
 ============
 FS_WriteFile
 
-The filename will be prefixed by the current game directory
+Write a loose file using the game directory paths.
 ============
 */
 qbool FS_WriteFile(const char *filename, const void *data, int len)
@@ -275,14 +290,11 @@ FILE *FS_WriteFileOpen (char *filename)	//like fopen, but based around quake's p
 }
 #endif
 
-//Only used for CopyFile and download
-
-
 /*
 ============
 FS_CreatePath
 
-Only used for CopyFile and download
+Create the parent directories for a file path.
 ============
 */
 void FS_CreatePath(char *path)
@@ -317,7 +329,7 @@ int FS_FOpenPathFile (const char *filename, FILE **file) {
 		if (developer.value)
 			Sys_Printf ("FindFile: %s\n", fs_netpath);
 
-		return FS_FileLength (*file);
+		return (int)FS_FileLength(*file);
 	}
 
 	if (developer.value)
@@ -326,37 +338,42 @@ int FS_FOpenPathFile (const char *filename, FILE **file) {
 	return -1;
 }
 
-//Finds the file in the search path.
-//Sets fs_netpath and one of handle or file
-//Sets fs_filepos to 0 for non paks, and to beging of file in pak file
-qbool	file_from_pak;		// global indicating file came from a packfile
-qbool	file_from_gamedir;	// global indicating file came from a gamedir (and gamedir wasn't id1/qw)
-
-// VFS-FIXME: D-Kure: This function will be removed once we have the VFS layer
-
-// Filename are relative to the quake directory.
-// Always appends a 0 byte to the loaded data.
-static byte *FS_LoadFile (const char *path, int usehunk, int *file_length)
+static void FS_NormalizeSlashes(char *path)
 {
-	vfsfile_t *f = NULL;
+	for (; *path; ++path) {
+		if (*path == '\\') {
+			*path = '/';
+		}
+	}
+}
+
+// Copy only when a caller's path needs normalization.
+static char *FS_CopyPathWithForwardSlashes(const char *path)
+{
+	char *copy;
+
+	if (!strchr(path, '\\')) {
+		return NULL;
+	}
+
+	copy = Q_strdup(path);
+	FS_NormalizeSlashes(copy);
+	return copy;
+}
+
+typedef enum {
+	FS_LOAD_HUNK,
+	FS_LOAD_TEMP,
+	FS_LOAD_HEAP,
+} fs_load_memory_t;
+
+// Read and close an open file, appending a zero byte to the data.
+static byte *FS_LoadFile(vfsfile_t *f, const char *path, fs_load_memory_t memory, int *file_length)
+{
 	vfserrno_t err;
-	flocation_t loc;
 	byte *buf;
 	char base[32];
 	int len;
-
-	// Look for it in the filesystem or pack files.
-	//blanket-bans - Avoid combination of / & \ for directories
-    if (Sys_PathProtection(path)) 
-		return NULL;
-
-	// VFS-FIXME: This only checks the pak files, not the base dir's
-    FS_FLocateFile(path, FSLFRT_LENGTH, &loc);
-	if (loc.search) {
-		f = loc.search->funcs->OpenVFS(loc.search->handle, &loc, "rb");
-	} else {
-		f = FS_OpenVFS(path, "rb", FS_ANY);
-	} 
 
 	if (!f)
 		return NULL;
@@ -371,16 +388,15 @@ static byte *FS_LoadFile (const char *path, int usehunk, int *file_length)
 	// Extract the filename base name for hunk tag.
 	COM_FileBase (path, base);
 
-	// TODO: Make these into defines.
-	if (usehunk == 1)
+	if (memory == FS_LOAD_HUNK)
 	{
 		buf = (byte *) Hunk_AllocName (len + 1, base);
 	}
-	else if (usehunk == 2)
+	else if (memory == FS_LOAD_TEMP)
 	{
 		buf = (byte *) Hunk_TempAlloc (len + 1);
 	}
-	else if (usehunk == 5)
+	else if (memory == FS_LOAD_HEAP)
 	{
 		buf = Q_malloc_named(len + 1, path);
 	}
@@ -397,30 +413,57 @@ static byte *FS_LoadFile (const char *path, int usehunk, int *file_length)
 
 	((byte *)buf)[len] = 0;
 
+#ifndef SERVERONLY
 	Draw_BeginDisc ();
+#endif
 
 	VFS_READ(f, buf, len, &err);
 	VFS_CLOSE(f);
 
+#ifndef SERVERONLY
 	Draw_EndDisc ();
+#endif
 
 	return buf;
 }
 
-byte *FS_LoadHunkFile (char *path, int *len) {
-	return FS_LoadFile (path, 1, len);
-}
-
-byte *FS_LoadTempFile (char *path, int *len) {
-	return FS_LoadFile (path, 2, len);
-}
-
-// use Q_malloc, do not forget Q_free when no needed more
-byte *FS_LoadHeapFile (const char *path, int *len)
+byte *FS_LoadGameHeapFile(const char *path, int *len)
 {
-	return FS_LoadFile (path, 5, len);
+	return FS_LoadFile(FS_OpenVFS(path, "rb", FS_GAME), path, FS_LOAD_HEAP, len);
 }
 
+vfsfile_t *FS_OpenGameConfig(const char *path, const char **search_path)
+{
+	// Configs may be added outside the engine while the file cache is active.
+	return FS_OpenVFSInternal(path, "rb", FS_GAME, false, search_path);
+}
+
+byte *FS_LoadGameConfig(const char *path, const char **search_path)
+{
+	return FS_LoadFile(FS_OpenGameConfig(path, search_path), path, FS_LOAD_HEAP, NULL);
+}
+
+byte *FS_LoadGameHunkFile(const char *path, int *len)
+{
+	return FS_LoadFile(FS_OpenVFS(path, "rb", FS_GAME), path, FS_LOAD_HUNK, len);
+}
+
+byte *FS_LoadGameTempFile(const char *path, int *len)
+{
+	return FS_LoadFile(FS_OpenVFS(path, "rb", FS_GAME), path, FS_LOAD_TEMP, len);
+}
+
+byte *FS_LoadOSPathHeapFile(const char *path, int *len)
+{
+	return FS_LoadFile(FS_OpenVFS(path, "rb", FS_NONE_OS), path, FS_LOAD_HEAP, len);
+}
+
+byte *FS_LoadOSPathTempFile(char *path, int *len)
+{
+	return FS_LoadFile(FS_OpenVFS(path, "rb", FS_NONE_OS), path, FS_LOAD_TEMP, len);
+}
+
+#ifndef SERVERONLY
 // QW262 -->
 /*
 ================
@@ -442,6 +485,7 @@ void FS_SetUserDirectory (char *dir, char *type) {
 	com_gamedirfile[0]='\0'; // force reread
 	FS_SetGamedir(tmp, false); // restore
 }
+#endif
 
 // ==========
 // FS_AddPak
@@ -451,29 +495,29 @@ void FS_SetUserDirectory (char *dir, char *type) {
 // 1  - File does not exsist
 // -1 - Error loading file
 
-static int FS_AddPak(char *pathto, char *pakname, searchpath_t *search, searchpathfuncs_t *funcs) 
+static int FS_AddPak(char *pathto, char *pakname, searchpath_t *search, searchpathfuncs_t *funcs)
 {
 	vfsfile_t 		*vfs;
-	flocation_t 	loc;
+	flocation_t 	loc = {0};
 	char 			pakfile[MAX_OSPATH];
 	void			*handle;
 	char 			*ext;
 
 	ext = COM_FileExtension(pakname);
 	if (!funcs) {
-		if (strcasecmp(ext, "pak") == 0) 
+		if (strcasecmp(ext, "pak") == 0)
 			funcs = &packfilefuncs;
 #ifdef WITH_ZIP
-		else if (strcasecmp(ext, "pk3") == 0) 
+		else if (strcasecmp(ext, "pk3") == 0)
 			funcs = &zipfilefuncs;
-		else if (strcasecmp(ext, "pk4") == 0) 
+		else if (strcasecmp(ext, "pk4") == 0)
 			funcs = &zipfilefuncs;
 #endif	// WITH_ZIP
 #ifdef DOOMWADS
 		else if (strcasecmp(ext, "wad") == 0)
 			funcs = &doomwadfilefuncs;
 #endif
-		else 
+		else
 		{
 			Com_Printf("Unknown pak file type");
 			return -1;
@@ -486,7 +530,7 @@ static int FS_AddPak(char *pathto, char *pakname, searchpath_t *search, searchpa
 
 	/* Load the pak file */
 	snprintf(pakfile, sizeof(pakfile), "%s%s", pathto, pakname);
-	vfs = search->funcs->OpenVFS(search->handle, &loc, "r");
+	vfs = search->funcs->OpenVFS(search->handle, &loc, "rb");
 	if (!vfs)
 		return -1;
 	handle = funcs->OpenNew(vfs, pakfile);
@@ -500,6 +544,7 @@ static int FS_AddPak(char *pathto, char *pakname, searchpath_t *search, searchpa
 	return 0;
 }
 
+#ifdef EZQUAKE_CMDLINE_PARAMS_H
 static qbool FS_RemovePak (const char *pakfile) {
 	searchpath_t *cur = fs_searchpaths;
 	qbool ret = false;
@@ -510,14 +555,15 @@ static qbool FS_RemovePak (const char *pakfile) {
 
 	return ret;
 }
+#endif
 
 // ==============
 // FS_AddUserPaks
 // ==============
-// Reads the pak.lst from the give directory 
-// and adds the given paks 
+// Reads the pak.lst from the give directory
+// and adds the given paks
 
-static void FS_AddUserPaks(char *dir, searchpath_t *parent, FS_Load_File_Types loadstuff) 
+static void FS_AddUserPaks(char *dir, searchpath_t *parent, FS_Load_File_Types loadstuff)
 {
 	FILE	*f;
 	char	pakfile[MAX_OSPATH];
@@ -532,14 +578,8 @@ static void FS_AddUserPaks(char *dir, searchpath_t *parent, FS_Load_File_Types l
 			if (!fgets(userpak, MAX_OSPATH, f))
 				break;
 			len = strlen(userpak);
-			// strip endline
-			if (userpak[len-1] == '\n') {
-				userpak[len-1] = '\0';
-				--len;
-			}
-			if (userpak[len-1] == '\r') {
-				userpak[len-1] = '\0';
-				--len;
+			while (len && (userpak[len - 1] == '\n' || userpak[len - 1] == '\r')) {
+				userpak[--len] = '\0';
 			}
 			if (len < 5)
 				continue;
@@ -549,6 +589,7 @@ static void FS_AddUserPaks(char *dir, searchpath_t *parent, FS_Load_File_Types l
 		}
 		fclose(f);
 	}
+#ifndef SERVERONLY
 	// add userdir.pak
 	if (UserdirSet) {
 		snprintf (pakfile, sizeof (pakfile), "%s.pak", userdirfile);
@@ -558,11 +599,13 @@ static void FS_AddUserPaks(char *dir, searchpath_t *parent, FS_Load_File_Types l
 		FS_AddPak(dir, pakfile, parent, NULL);
 #endif // WITH_ZIP
 	}
+#endif
 }
 
 
 // <-- QW262
 
+#ifndef SERVERONLY
 void FS_AddUserDirectory(char *dir)
 {
 	size_t dir_len;
@@ -594,29 +637,56 @@ void FS_AddUserDirectory(char *dir)
 	snprintf(malloc_dir, dir_len, "%s/", com_userdir);
 	FS_AddPathHandle(com_userdir, &osfilefuncs, malloc_dir, false, false, FS_LOAD_FILE_ALL);
 }
+#endif
 
-void Draw_InitConback(void);
+static void FS_AddHomeGameDirectory(void)
+{
+	char path[MAX_OSPATH];
+	int length;
+
+	if (!*com_homedir) {
+		return;
+	}
+
+	length = snprintf(path, sizeof(path), "%s/%s", com_homedir, com_gamedirfile);
+	// FS_AddGameSearchPath appends a slash when mounting the directory.
+	if (length >= 0 && length < (int)sizeof(path) - 1) {
+		FS_AddGameSearchPath(path, FS_LOAD_FILE_ALL);
+	}
+}
 
 // Sets the gamedir and path to a different directory.
-void FS_SetGamedir(char* dir, qbool force)
+qbool FS_SetGamedir(char* dir, qbool force)
 {
 	searchpath_t* next;
+	char path[MAX_OSPATH];
+	int length;
 
 	if (dir == NULL || !dir[0]) {
 		dir = "qw";
 	}
 
+	if (strlen(dir) >= sizeof(com_gamedirfile)) {
+		Com_Printf("Gamedir name too long (maximum %d bytes)\n", (int)sizeof(com_gamedirfile) - 1);
+		return false;
+	}
+
 	if (strstr(dir, "..") || strchr(dir, '/') || strchr(dir, '\\') || strchr(dir, ':')) {
 		Com_Printf("Gamedir should be a single filename, not a path\n");
-		return;
+		return false;
 	}
 
 	if (!force && !strcmp(com_gamedirfile, dir)) {
 		// Still the same
-		return;
+		return true;
 	}
 
-	strlcpy(com_gamedirfile, dir, sizeof(com_gamedirfile));
+	length = snprintf(path, sizeof(path), "%s/%s", com_basedir, dir);
+	// FS_AddGameSearchPath needs room for a trailing slash.
+	if (length < 0 || length >= (int)sizeof(path) - 1) {
+		Com_Printf("Gamedir path too long: %s/%s\n", com_basedir, dir);
+		return false;
+	}
 
 	// Free up any current game dir info.
 	FS_FlushFSHash();
@@ -635,19 +705,15 @@ void FS_SetGamedir(char* dir, qbool force)
 	// Flush all data, so it will be forced to reload.
 	Cache_Flush();
 
-	snprintf(com_gamedir, sizeof(com_gamedir), "%s/%s", com_basedir, dir);
-
-	FS_AddGameDirectory(com_gamedir, FS_LOAD_FILE_ALL);
-	if (*com_homedir) {
-		char tmp[MAX_OSPATH];
-		snprintf(&tmp[0], sizeof(tmp), "%s/%s", com_homedir, dir);
-		FS_AddHomeDirectory(tmp, FS_LOAD_FILE_ALL);
-	}
+	FS_AddGameDirectory(path, FS_LOAD_FILE_ALL);
+	FS_AddHomeGameDirectory();
 
 	// Reload gamedir specific conback as its not flushed
+#ifndef SERVERONLY
 	Draw_InitConback();
-
 	FS_AddUserDirectory(dir);
+#endif
+	return true;
 }
 
 char *FS_NextPath (char *prevpath)
@@ -674,39 +740,34 @@ char *FS_NextPath (char *prevpath)
 
 void FS_ShutDown( void ) {
 
-	// free data
-	while (fs_searchpaths)	{
-		searchpath_t  *next;
-		next = fs_searchpaths->next;
-		Q_free (fs_searchpaths);
-		fs_searchpaths = next;
-	}
+	FS_Shutdown();
 
 	// flush all data, so it will be forced to reload
 	Cache_Flush ();
 
 	// reset globals
-
-	fs_base_searchpaths = fs_searchpaths = NULL;
-
 	com_gamedirfile[0]	= 0;
 	com_gamedir[0]		= 0;
 	com_basedir[0]		= 0;
-	com_homedir[0]		= 0;
 
+#ifndef SERVERONLY
+	com_homedir[0]		= 0;
 	userdirfile[0]		= 0;
 	com_userdir[0]		= 0;
 	userdir_type		= -1;
+#endif
 }
 
 void SysLibrarySupportDir(char *basedir, int length);
 
 void FS_InitFilesystemEx( qbool guess_cwd ) {
+	struct stat id1_stat;
 	int i;
 	char tmp_path[MAX_OSPATH];
 
 	FS_ShutDown();
 
+#ifndef SERVERONLY
 	if (guess_cwd) { // so, com_basedir directory will be where ezquake*.exe located
 #if !defined(EZ_MACOS) && !defined(__ANDROID__)
 		char *e;
@@ -749,18 +810,19 @@ void FS_InitFilesystemEx( qbool guess_cwd ) {
 			}
 #endif
 	}
-	else if ((i = COM_CheckParm (cmdline_param_filesystem_basedir)) && i < COM_Argc() - 1) {
+	else
+#endif
+	if ((i = COM_CheckParm(FS_BASEDIR_ARGUMENT)) && i < COM_Argc() - 1) {
 		// -basedir <path>
 		// Overrides the system supplied base directory (under id1)
 		strlcpy (com_basedir, COM_Argv(i + 1), sizeof(com_basedir));
 	}
- 	else { // made com_basedir equa to cwd
-//#ifdef __FreeBSD__
-//		strlcpy(com_basedir, DATADIR, sizeof(com_basedir) - 1);
-//#else
-
-		Sys_getcwd(com_basedir, sizeof(com_basedir) - 1); // FIXME strlcpy (com_basedir, ".", sizeof(com_basedir)); ?
-//#endif
+	else {
+#ifdef EZQUAKE_CMDLINE_PARAMS_H
+		Sys_getcwd(com_basedir, sizeof(com_basedir) - 1);
+#else
+		strlcpy(com_basedir, ".", sizeof(com_basedir));
+#endif
 	}
 
 	for (i = 0; i < (int) strlen(com_basedir); i++)
@@ -771,6 +833,7 @@ void FS_InitFilesystemEx( qbool guess_cwd ) {
 	if (i >= 0 && com_basedir[i] == '/')
 		com_basedir[i] = 0;
 
+#ifndef SERVERONLY
 	strlcpy(com_homedir, Sys_HomeDirectory(), sizeof(com_homedir));
 
 	if (COM_CheckParm(cmdline_param_filesystem_nohome)) {
@@ -786,68 +849,89 @@ void FS_InitFilesystemEx( qbool guess_cwd ) {
 #endif
 		Com_Printf("Using home directory \"%s\"\n", com_homedir);
 	}
+#endif
 
-	// start up with id1 by default
-	snprintf(&tmp_path[0], sizeof(tmp_path), "%s/%s", com_basedir, "id1");
-	if (!COM_FileExists(tmp_path)) {
-		// (try upper-case ID1 if it's there... Steam...)
-		snprintf(&tmp_path[0], sizeof(tmp_path), "%s/%s", com_basedir, "ID1");
+	// Original installs can use either spelling for the base game directory.
+	if (FS_FormatOSPath(tmp_path, sizeof(tmp_path), "%s/id1", com_basedir)) {
+		if (stat(tmp_path, &id1_stat) != 0 || (id1_stat.st_mode & S_IFMT) != S_IFDIR) {
+			FS_FormatOSPath(tmp_path, sizeof(tmp_path), "%s/ID1", com_basedir);
+		}
 		FS_AddGameDirectory(tmp_path, FS_LOAD_FILE_ALL);
 	}
-	else {
-		FS_AddGameDirectory(tmp_path, FS_LOAD_FILE_ALL);
-	}
+#ifndef SERVERONLY
 	snprintf(&tmp_path[0], sizeof(tmp_path), "%s/%s", com_basedir, "ezquake");
 	FS_AddGameDirectory(tmp_path, FS_LOAD_FILE_ALL);
+#endif
 	snprintf(&tmp_path[0], sizeof(tmp_path), "%s/%s", com_basedir, "qw");
 	FS_AddGameDirectory(tmp_path, FS_LOAD_FILE_ALL);
 	if (*com_homedir) {
-	    FS_AddHomeDirectory(com_homedir, FS_LOAD_FILE_ALL);
+		FS_AddGameSearchPath(com_homedir, FS_LOAD_FILE_ALL);
 	}
 
-	// -data <datadir>
-	// Adds datadirs similar to "-game"
-	//
-	//Tei: original code from qbism.
+#ifndef SERVERONLY
+	// Keep data directories in the search path when the active game changes.
+	for (i = 1; (i = COM_CheckParmOffset(cmdline_param_filesystem_data, i)) && i < COM_Argc() - 1; i++) {
+		const char *directory = COM_Argv(i + 1);
+		int length;
 
-	i = 1;
-	while((i = COM_CheckParmOffset (cmdline_param_filesystem_data, i))) {
-		if (i && i < COM_Argc()-1) {
-			char tmp_path[MAX_OSPATH];
-			snprintf(&tmp_path[0], sizeof(tmp_path), "%s%s", com_basedir, COM_Argv(i+1)); /* FIXME: No slash?? Intentional?? */
-			FS_AddGameDirectory(tmp_path, FS_LOAD_FILE_ALL);
+		// A leading separator used to be required when joining this path to basedir.
+		directory += strspn(directory, "/\\");
+		if (!*directory) {
+			continue;
 		}
-		i++;
+		length = snprintf(tmp_path, sizeof(tmp_path), "%s/%s", com_basedir, directory);
+		if (length < 0 || length >= (int)sizeof(tmp_path)) {
+			continue;
+		}
+		FS_NormalizeSlashes(tmp_path);
+		while (tmp_path[length - 1] == '/') {
+			tmp_path[--length] = '\0';
+		}
+		FS_AddGameSearchPath(tmp_path, FS_LOAD_FILE_ALL);
 	}
-
+#endif
 
 	// any set gamedirs will be freed up to here
 	fs_base_searchpaths = fs_searchpaths;
 
+#ifndef SERVERONLY
 	if ((i = COM_CheckParm(cmdline_param_filesystem_userdir)) && i < COM_Argc() - 2)
 		FS_SetUserDirectory(COM_Argv(i+1), COM_Argv(i+2));
+#endif
 
 	// the user might want to override default game directory
-	if (!(i = COM_CheckParm (cmdline_param_filesystem_game)))
+	if (!(i = COM_CheckParm(FS_GAME_ARGUMENT))) {
 		i = COM_FindParm("+gamedir");
-	if (i && i < COM_Argc() - 1)
-		FS_SetGamedir (COM_Argv(i + 1), true);
+	}
+	if (i && i < COM_Argc() - 1 && !FS_SetGamedir(COM_Argv(i + 1), true)) {
+		Sys_Error("Invalid game directory for %s: %s", COM_Argv(i), COM_Argv(i + 1));
+	}
+
+	// Mount the default qw home directory even when no gamedir switch occurs.
+	FS_AddHomeGameDirectory();
 }
 
 void FS_InitFilesystem( void ) {
+#ifndef SERVERONLY
 	vfsfile_t *vfs;
+#endif
 
 	FS_InitModuleFS();
-	FS_InitFilesystemEx( false ); // first attempt, simplified
-	vfs = FS_OpenVFS("gfx.wad", "rb", FS_ANY); 
-	if (vfs) { // // we found gfx.wad, seems we have proper com_basedir
+	FS_InitFilesystemEx(false);
+
+#ifndef SERVERONLY
+	// Accept this basedir only if the renderer can load its startup WAD.
+	vfs = FS_OpenVFS("gfx.wad", "rb", FS_GAME);
+	if (vfs) {
 		VFS_CLOSE(vfs);
 		return;
 	}
 
 	FS_InitFilesystemEx( true );  // second attempt
+#endif
 }
 
+#ifndef SERVERONLY
 // allow user select differet "style" how/where open/save different media files.
 // so user select media_dir is relative to quake base dir or some system HOME dir or may be full path
 // NOTE: using static buffer, use with care
@@ -880,6 +964,7 @@ char *FS_LegacyDir(char *media_dir)
 			return dir;
 	}
 }
+#endif
 
 
 //=============================================================================
@@ -914,7 +999,7 @@ unsigned long VFS_GETLEN (struct vfsfile_s *vf) {
  * relative to the  start of the file, the current position indicator, or
  * end-of-file, respectively.
  * Return Value
- * Upon successful completion, VFS_SEEK(), returns 0. 
+ * Upon successful completion, VFS_SEEK(), returns 0.
  * Otherwise, -1 is returned
  */
 int VFS_SEEK (struct vfsfile_s *vf, unsigned long pos, int whence) {
@@ -983,145 +1068,213 @@ qbool VFS_COPYPROTECTED(struct vfsfile_s *vf) {
 	return vf->copyprotected;
 }
 
+#if defined(WITH_ZIP) && !defined(SERVERONLY)
+static vfsfile_t *FS_OpenBuiltinEmoticon(const char *filename)
+{
+	flocation_t loc;
+	vfsfile_t *archive;
+	byte *bytes;
+	static const char prefix[] = "textures/emoticons/";
+
+	if (strncasecmp(filename, prefix, sizeof(prefix) - 1)) {
+		return NULL;
+	}
+
+	if (!fs_builtin_emoticons.handle) {
+		// FSMMAP_OpenVFS owns its buffer; never pass it the constant resource array.
+		bytes = Q_malloc(emoticons_pk3_len);
+		memcpy(bytes, emoticons_pk3, emoticons_pk3_len);
+		archive = FSMMAP_OpenVFS(bytes, emoticons_pk3_len);
+		fs_builtin_emoticons.handle = zipfilefuncs.OpenNew(archive, "builtin:emoticons.pk3");
+		if (!fs_builtin_emoticons.handle) {
+			VFS_CLOSE(archive);
+			return NULL;
+		}
+		fs_builtin_emoticons.funcs = &zipfilefuncs;
+		fs_builtin_emoticons.copyprotected = true;
+	}
+
+	if (!zipfilefuncs.FindFile(fs_builtin_emoticons.handle, &loc, filename, NULL)) {
+		return NULL;
+	}
+	loc.search = &fs_builtin_emoticons;
+	return zipfilefuncs.OpenVFS(fs_builtin_emoticons.handle, &loc, "rb");
+}
+#endif
+
+static qbool FS_WriteTargetIsIndexed(const char *fullname, const char *filename)
+{
+	const bucket_t *entry;
+	searchpath_t *search;
+	size_t directory_length;
+
+	if (!fs_cache.value || filesystemchanged || !filesystemhash) {
+		return false;
+	}
+
+	// A case-insensitive match can still be a different file on disk.
+	entry = Hash_GetInsensitiveBucket(filesystemhash, filename);
+	if (!entry || strcmp(entry->keystring, filename)) {
+		return false;
+	}
+
+	// fullname was formed by joining the write directory and filename with a slash.
+	directory_length = strlen(fullname) - strlen(filename) - 1;
+	for (search = fs_searchpaths; search; search = search->next) {
+		if (search->funcs == &osfilefuncs && search->handle == entry->data) {
+			const char *directory = search->handle;
+			size_t length = strlen(directory);
+
+			if (length && directory[length - 1] == '/') {
+				length--;
+			}
+			return length == directory_length && !strncmp(directory, fullname, length);
+		}
+	}
+	return false;
+}
+
+static vfsfile_t *FS_OpenGameOSPath(const char *root, const char *gamedir, const char *filename, char *mode, qbool create_path)
+{
+	char fullname[MAX_OSPATH];
+	qbool fits;
+	vfsfile_t *vfs;
+
+	if (gamedir) {
+		fits = FS_FormatOSPath(fullname, sizeof(fullname), "%s/%s/%s", root, gamedir, filename);
+	} else {
+		fits = FS_FormatOSPath(fullname, sizeof(fullname), "%s/%s", root, filename);
+	}
+	if (!fits) {
+		return NULL;
+	}
+	if (create_path) {
+		FS_CreatePath(fullname);
+	}
+	vfs = VFSOS_Open(fullname, mode);
+	if (vfs && mode[0] != 'r' && (create_path || !FS_WriteTargetIsIndexed(fullname, filename))) {
+		// Include newly created files in the next game search.
+		filesystemchanged = true;
+	}
+	return vfs;
+}
+
+static vfsfile_t *FS_OpenGameOS(const char *filename, char *mode)
+{
+	qbool create_path;
+	vfsfile_t *vfs;
+#ifdef SERVERONLY
+	char cleanpath[MAX_OSPATH];
+
+	filename = FS_GetCleanPath(filename, cleanpath, sizeof(cleanpath));
+	if (!filename) {
+		return NULL;
+	}
+#endif
+
+	// Retry writes with directory creation only after every normal open fails.
+	for (create_path = false; ; create_path = true) {
+#ifndef SERVERONLY
+		if (*com_userdir) {
+			vfs = FS_OpenGameOSPath(com_userdir, NULL, filename, mode, create_path);
+			if (vfs) {
+				return vfs;
+			}
+		}
+#endif
+		if (*com_homedir) {
+			vfs = FS_OpenGameOSPath(com_homedir, com_gamedirfile, filename, mode, create_path);
+			if (vfs) {
+				return vfs;
+			}
+		}
+		vfs = FS_OpenGameOSPath(com_basedir, com_gamedirfile, filename, mode, create_path);
+		if (vfs || create_path || mode[0] == 'r' || FS_UnsafeFilename(filename)) {
+			return vfs;
+		}
+	}
+}
+
 //
 // some general function to open VFS file, except VFSTCP
 //
 
+/*
+ * Formats a path to open into out, which holds size bytes, and returns false
+ * if the path doesn't fit. A path cut to fit names another file than the one
+ * asked for, so it must not be opened.
+ */
+qbool FS_FormatOSPath(char *out, size_t size, const char *format, ...)
+{
+	va_list args;
+	int len;
+
+	va_start(args, format);
+	len = vsnprintf(out, size, format, args);
+	va_end(args);
+
+	// where vsnprintf is _vsnprintf, a path that doesn't fit gives -1
+	return len >= 0 && (size_t)len < size;
+}
+
 /* ================
  * FS_OpenVFS
  * ================
- * This should be how all files are opened, will either give a valid vfsfile_t
- * or NULL. We first check the home directory for the file first, if not found 
- * we try the basedir.
+ * Open a file using the lookup rules for relativeto. Return NULL on failure.
  */
-// VFS-XXX: This is very similar to FS_OpenVFS in fs.c
-// VFS-FIXME: Clean up this function to reduce the relativeto options 
-vfsfile_t *FS_OpenVFS(const char *filename, char *mode, relativeto_t relativeto)
+static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativeto_t relativeto,
+                                   qbool use_cache, const char **search_path)
 {
-	char fullname[MAX_OSPATH];
+	char *normalized;
 	flocation_t loc;
 	vfsfile_t *vfs = NULL;
-
-	//blanket-bans - Avoid combination of / & \ for directories
-	if (Sys_PathProtection(filename)) 
-		return NULL;
 
 	if (strcmp(mode, "rb") && strcmp(mode, "wb") && strcmp(mode, "ab")) {
 		return NULL; //urm, unable to write/append
 	}
 
+	normalized = relativeto == FS_NONE_OS ? NULL : FS_CopyPathWithForwardSlashes(filename);
+	if (normalized) {
+		vfs = FS_OpenVFSInternal(normalized, mode, relativeto, use_cache, search_path);
+		Q_free(normalized);
+		return vfs;
+	}
+
 	/* General opening of files */
 	switch (relativeto)
 	{
-	case FS_NONE_OS: 	//OS access only, no paks, open file as is
-		if (*com_homedir)
-		{
-			snprintf(fullname, sizeof(fullname), "%s/%s", com_homedir, filename);
-			vfs = VFSOS_Open(fullname, mode);
-			if (vfs)
-				return vfs;
-		}
-
-		snprintf(fullname, sizeof(fullname), "%s", filename);
-		return VFSOS_Open(fullname, mode);
+	case FS_NONE_OS:
+		return VFSOS_Open(filename, mode);
 
 	case FS_GAME_OS:	//OS access only, no paks
-		//sss: check userdir first
-		if (*com_userdir) {
-			snprintf (fullname, sizeof (fullname), "%s/%s", com_userdir, filename);
-			vfs = VFSOS_Open (fullname, mode);
-			if (vfs) {
-				return vfs;
+		return FS_OpenGameOS(filename, mode);
+
+	case FS_GAME:
+		if (mode[0] != 'r') {
+			return FS_OpenVFS(filename, mode, FS_GAME_OS);
+		}
+		if (FS_LocateFile(filename, FSLFRT_IFFOUND, &loc, use_cache)) {
+			vfs = loc.search->funcs->OpenVFS(loc.search->handle, &loc, mode);
+			if (vfs && search_path) {
+				*search_path = loc.search->handle;
 			}
 		}
-
-		if (*com_homedir)
-		{
-			snprintf(fullname, sizeof(fullname), "%s/%s/%s", com_homedir, com_gamedirfile, filename);
-			vfs = VFSOS_Open(fullname, mode);
-			if (vfs) {
-				return vfs;
-			}
+#if defined(WITH_ZIP) && !defined(SERVERONLY)
+		if (!vfs) {
+			vfs = FS_OpenBuiltinEmoticon(filename);
 		}
-
-		snprintf(fullname, sizeof(fullname), "%s/%s/%s", com_basedir, com_gamedirfile, filename);
-		return VFSOS_Open(fullname, mode);
-
-/* VFS-XXX: Removed as we don't really use this
- *	case FS_SKINS:
-		if (*com_homedir)
-			snprintf(fullname, sizeof(fullname), "%s/qw/skins/%s", com_homedir, filename);
-		else
-			snprintf(fullname, sizeof(fullname), "%s/qw/skins/%s", com_basedir, filename);
-		break;
- */
-
-	case FS_BASE:
-//		if (*com_homedir)
-//		{
-//			snprintf(fullname, sizeof(fullname), "%s/%s", com_homedir, filename);
-//			vfs = VFSOS_Open(fullname, mode);
-//			if (vfs)
-//				return vfs;
-//		}
-		snprintf(fullname, sizeof(fullname), "%s/%s", com_basedir, filename);
-		return VFSOS_Open(fullname, mode);
-
-/* VFS-XXX: Removed as we don't really use this
- * case FS_CONFIGONLY:
-		if (*com_homedir)
-		{
-			snprintf(fullname, sizeof(fullname), "%s/%s", com_homedir, filename);
-			vfs = VFSOS_Open(fullname, mode);
-			if (vfs)
-				return vfs;
-		}
-		snprintf(fullname, sizeof(fullname), "%s/ezquake/%s", com_basedir, filename);
-		return VFSOS_Open(fullname, mode);
- */
-	case FS_HOME:
-		if (*com_homedir)
-			snprintf(fullname, sizeof(fullname), "%s/%s", com_homedir, filename);
-		else
-			return NULL;
-		return VFSOS_Open(fullname, mode);
-
-	case FS_PAK:
-		snprintf(fullname, sizeof(fullname), "%s/%s/%s", com_basedir, com_gamedirfile, filename);
-		break;
-
-	case FS_ANY:
-		vfs = FS_OpenVFS(filename, mode, FS_NONE_OS);
-		if (vfs)
-			return vfs;
-
-		vfs = FS_OpenVFS(filename, mode, FS_HOME);
-		if (vfs)
-			return vfs;
-
-		vfs = FS_OpenVFS(filename, mode, FS_GAME_OS);
-		if (vfs)
-			return vfs;
-
-		return FS_OpenVFS(filename, mode, FS_PAK);
+#endif
+		return vfs;
 
 	default:
 		Sys_Error("FS_OpenVFS: Bad relative path (%i)", relativeto);
-		break;
+		return NULL;
 	}
+}
 
-	FS_FLocateFile(filename, FSLFRT_IFFOUND, &loc);
-
-	if (loc.search)
-	{
-		return loc.search->funcs->OpenVFS(loc.search->handle, &loc, mode);
-		//return VFS_Filter(filename, loc.search->funcs->OpenVFS(loc.search->handle, &loc, mode));
-	}
-
-	//if we're meant to be writing, best write to it.
-	if (strchr(mode , 'w') || strchr(mode , 'a'))
-		return VFSOS_Open(fullname, mode);
-	return NULL;
+vfsfile_t *FS_OpenVFS(const char *filename, char *mode, relativeto_t relativeto)
+{
+	return FS_OpenVFSInternal(filename, mode, relativeto, true, NULL);
 }
 
 
@@ -1129,6 +1282,7 @@ vfsfile_t *FS_OpenVFS(const char *filename, char *mode, relativeto_t relativeto)
 // VFS
 //======================================================================================================
 
+#ifdef EZQUAKE_CMDLINE_PARAMS_H
 typedef enum { PAKOP_ADD, PAKOP_REM } pak_operation_t;
 
 static qbool FS_PakOperation(char* pakfile, pak_operation_t op)
@@ -1143,8 +1297,8 @@ static qbool FS_PakOperation(char* pakfile, pak_operation_t op)
 
 static qbool FS_PakOper_NoPath(char* pakfile, pak_operation_t op)
 {
-	char pathbuf[MAX_PATH];
-	
+	char pathbuf[MAX_OSPATH];
+
 	if (op != PAKOP_REM) // do not allow removing e.g. "pak"
 		if (FS_PakOperation(pakfile, op)) return true;
 
@@ -1169,10 +1323,12 @@ static void FS_PakOper_Process(pak_operation_t op)
 	int i;
 	int c = Cmd_Argc();
 
+#ifndef SERVERONLY
 	if (cls.state != ca_disconnected && !cls.demoplayback && !cls.mvdplayback) {
 		Com_Printf("This command cannot be used while connected\n");
 		return;
 	}
+#endif
 	if (c < 2) {
 		Com_Printf("Usage: %s <pakname> [<pakname> [<pakname> ...]\n", Cmd_Argv(0));
 		return;
@@ -1192,8 +1348,9 @@ void FS_PakAdd_f(void) { FS_PakOper_Process(PAKOP_ADD); }
 void FS_PakRem_f(void) { FS_PakOper_Process(PAKOP_REM); }
 
 #define CHUNK 16384
+#endif
 
-#ifdef WITH_ZLIB
+#if defined(WITH_ZLIB) && !defined(SERVERONLY)
 
 int FS_GZipPack (char *source_path,
 				  char *destination_path,
@@ -1517,7 +1674,7 @@ int FS_ZlibUnpackToTemp (char *source_path,		// The compressed source file.
 
 #endif // WITH_ZLIB
 
-#ifdef WITH_ZIP
+#if defined(WITH_ZIP) && !defined(SERVERONLY)
 
 #define ZIP_WRITEBUFFERSIZE (8192)
 
@@ -1605,7 +1762,7 @@ int FS_ZipBreakupArchivePath (char *archive_extension,			// The extension of the
 	char *archive_path_found = NULL;
 	char *inzip_path_found = NULL;
 	char regexp[MAX_PATH];
-	int result_length = 0;
+	size_t result_length = 0;
 
 	snprintf(regexp, sizeof(regexp), "(.*?\\.%s)(\\\\|/)(.*)", archive_extension);
 
@@ -1963,23 +2120,32 @@ int FS_ZipGetNextFile (unzFile zip_file, sys_dirent *ent)
 
 void FS_InitModuleFS (void)
 {
-	Cmd_AddCommand("fs_loadpak", FS_PakAdd_f);
-	Cmd_AddLegacyCommand("loadpak", "fs_loadpak");
-	Cmd_AddCommand("fs_removepak", FS_PakRem_f);
-	Cmd_AddLegacyCommand("removepak", "fs_removepak");
 	Cmd_AddCommand("fs_path", FS_Path_f);
-	Cmd_AddLegacyCommand("path", "fs_path");
 	Cmd_AddCommand("fs_restart", FS_ReloadPackFiles_f);
-	Cmd_AddCommand("fs_diff", FS_DiffFile_f); 		// VFS-FIXME <-- Only a debug function
+	Cmd_AddCommand("fs_flush", FS_RefreshFSCache_f);
 	Cmd_AddCommand("fs_dir", FS_Dir_f);
-	Cmd_AddLegacyCommand("dir", "fs_dir");
 	Cmd_AddCommand("fs_locate", FS_Locate_f);
-	Cmd_AddLegacyCommand("locate", "fs_locate");
 	Cmd_AddCommand("fs_search", FS_ListFiles_f);
+#ifdef EZQUAKE_CMDLINE_PARAMS_H
+	Cmd_AddCommand("fs_loadpak", FS_PakAdd_f);
+	Cmd_AddCommand("fs_removepak", FS_PakRem_f);
+	Cmd_AddCommand("fs_diff", FS_DiffFile_f);
+	Cmd_AddLegacyCommand("loadpak", "fs_loadpak");
+	Cmd_AddLegacyCommand("removepak", "fs_removepak");
+	Cmd_AddLegacyCommand("path", "fs_path");
+	Cmd_AddLegacyCommand("dir", "fs_dir");
+	Cmd_AddLegacyCommand("locate", "fs_locate");
+#else
+	Cmd_AddCommand("path", FS_Path_f);
+	Cmd_AddCommand("dir", FS_Dir_f);
+	Cmd_AddCommand("locate", FS_Locate_f);
+#endif
 
 	Cvar_SetCurrentGroup(CVAR_GROUP_FILESYSTEM);
 	Cvar_Register(&fs_cache);
+#ifndef SERVERONLY
 	Cvar_Register(&fs_savegame_home);
+#endif
 	Cvar_ResetCurrentGroup();
 
 	Com_Printf("Initialising quake VFS filesystem\n");
@@ -1997,7 +2163,7 @@ void FS_InitModuleFS (void)
  * 		D-Kure: I have noooo idea what the mac eqivalent functions are.
  *
  * 4) Replace some of the functions (marked with VFS-XXX) with the ezquake equivlant
- * 		D-Kure: This functions seem to be in common.c and are marked 
+ * 		D-Kure: This functions seem to be in common.c and are marked
  * 		        FS_* instead of COM_*.
  *
  * 9) Renaming of lots of the COM_* functions to FS_*
@@ -2125,7 +2291,6 @@ void FS_Dir_f(void)
 FS_Locate_f
 ============
 */
-char * FS_Locate_GetPath (const char *file);
 void FS_Locate_f (void)
 {
 	flocation_t loc;
@@ -2151,22 +2316,6 @@ void FS_Locate_f (void)
 		Com_Printf("Not found\n");
 }
 
-char * FS_Locate_GetPath (const char *file)
-{
-	flocation_t loc;
-	if (FS_FLocateFile(file, FSLFRT_LENGTH, &loc)>=0)
-	{	//loc.search->funcs->PrintPath(loc.search->handle);
-		return (char *) loc.search->handle;
-	}
-	else
-	{
-		return "";
-	}
-}
-
-int fs_hash_dups;
-int fs_hash_files;
-
 void FS_FlushFSHash(void)
 {
 	if (filesystemhash)
@@ -2175,6 +2324,18 @@ void FS_FlushFSHash(void)
 	}
 
 	filesystemchanged = true;
+}
+
+static void FS_RefreshFSCache_f(void)
+{
+	filesystemchanged = true;
+}
+
+static void OnChange_fs_cache(cvar_t *var, char *value, qbool *cancel)
+{
+	if (!var->value && Q_atof(value)) {
+		filesystemchanged = true;
+	}
 }
 
 void FS_RebuildFSHash(void)
@@ -2192,14 +2353,6 @@ void FS_RebuildFSHash(void)
 	fs_hash_dups = 0;
 	fs_hash_files = 0;
 
-	if (fs_purepaths)
-	{	
-		// Go for the pure paths first.
-		for (search = fs_purepaths; search; search = search->nextpure)
-		{
-			search->funcs->BuildHash(search->handle);
-		}
-	}
 	for (search = fs_searchpaths ; search ; search = search->next)
 	{
 		search->funcs->BuildHash(search->handle);
@@ -2212,13 +2365,13 @@ void FS_RebuildFSHash(void)
 
 /*
 ============
-FS_FLocateFile
+FS_LocateFile
 
-Finds the file in the search path.
-Look FSLF_ReturnType_e definition so you know that it returns.
+Finds a file in the search path, optionally using the cache.
+FSLF_ReturnType_e selects how the result is returned.
 ============
 */
-int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc)
+static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc, qbool use_cache)
 {
 	int             depth = 0;
 	int             len;
@@ -2235,7 +2388,7 @@ int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation
 	}
 #endif
 
-	if (fs_cache.value) {
+	if (use_cache && fs_cache.value) {
 		if (filesystemchanged) {
 			FS_RebuildFSHash();
 		}
@@ -2244,24 +2397,6 @@ int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation
 			goto fail;
 		}
 	}
-
-#ifndef SERVERONLY
-	if (fs_purepaths) {
-		for (search = fs_purepaths; search; search = search->nextpure) {
-			if (search->funcs->FindFile(search->handle, loc, filename, pf)) {
-				if (loc) {
-					loc->search = search;
-					len = loc->len;
-				}
-				else {
-					len = 0;
-				}
-				goto out;
-			}
-			depth += (search->funcs != &osfilefuncs || returntype == FSLFRT_DEPTH_ANYPATH);
-		}
-	}
-#endif
 
 	//
 	// search through the path, one element at a time.
@@ -2277,6 +2412,12 @@ int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation
 			}
 
 			goto out;
+		}
+
+		// The indexed directory may contain the name with different case.
+		// Search the remaining paths using the original spelling.
+		if (pf == search->handle && search->funcs == &osfilefuncs) {
+			pf = NULL;
 		}
 
 		depth += (search->funcs == &osfilefuncs || returntype == FSLFRT_DEPTH_ANYPATH);
@@ -2300,66 +2441,9 @@ out:
 	}
 }
 
-char *FS_GetPackHashes(char *buffer, int buffersize, qbool referencedonly)
+int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc)
 {
-	searchpath_t	*search;
-	buffersize--;
-	*buffer = 0;
-
-	if (fs_purepaths)
-	{
-		for (search = fs_purepaths ; search ; search = search->nextpure)
-		{
-			char tmp[64];
-			snprintf(&tmp[0], sizeof(tmp), "%i ", search->crc_check);
-			strlcat(buffer, tmp, buffersize);
-		}
-		return buffer;
-	}
-	else
-	{
-		for (search = fs_searchpaths ; search ; search = search->next)
-		{
-			if (!search->crc_check && search->funcs->GeneratePureCRC)
-				search->crc_check = search->funcs->GeneratePureCRC(search->handle, 0, 0);
-			if (search->crc_check)
-			{
-				char tmp[64];
-				snprintf(&tmp[0], sizeof(tmp), "%i ", search->crc_check);
-				strlcat(buffer, tmp, buffersize);
-			}
-		}
-		return buffer;
-	}
-}
-char *FS_GetPackNames(char *buffer, int buffersize, qbool referencedonly)
-{
-	return "";
-}
-
-
-//true if protection kicks in
-qbool Sys_PathProtection(const char *pattern)
-{
-	if (strchr(pattern, '\\'))
-	{
-		char *s;
-		//Com_Printf("Warning: \\ charactures in filename %s\n", pattern);
-		while((s = strchr(pattern, '\\')))
-			*s = '/';
-	}
-
-	return false; // Ignore the stuff below so we always succed
-
-/*	if (strstr(pattern, ".."))
-		Com_Printf("Error: '..' charactures in filename %s\n", pattern);
-	else if (pattern[0] == '/')
-		Com_Printf("Error: absolute path in filename %s\n", pattern);
-	else if (strstr(pattern, ":")) //win32 drive seperator (or mac path seperator, but / works there and they're used to it)
-		Com_Printf("Error: absolute path in filename %s\n", pattern);
-	else
-		return false;
-	return true;*/
+	return FS_LocateFile(filename, returntype, loc, true);
 }
 
 #ifdef WITH_ZIP
@@ -2541,166 +2625,24 @@ vfsfile_t *VFS_Filter(const char *filename, vfsfile_t *handle)
 	return handle;
 }
 
-int FS_Rename2(char *oldf, char *newf, relativeto_t oldrelativeto, relativeto_t newrelativeto)
-{
-	char oldfullname[MAX_OSPATH];
-	char newfullname[MAX_OSPATH];
-
-	switch (oldrelativeto)
-	{
-	case FS_GAME_OS:
-		if (*com_homedir)
-			snprintf(oldfullname, sizeof(oldfullname), "%s/%s/", com_homedir, com_gamedirfile);
-		else
-			snprintf(oldfullname, sizeof(oldfullname), "%s%s/", com_basedir, com_gamedirfile);
-		break;
-/*	case FS_SKINS:
-		if (*com_homedir)
-			snprintf(oldfullname, sizeof(oldfullname), "%sqw/skins/", com_homedir);
-		else
-			snprintf(oldfullname, sizeof(oldfullname), "%sqw/skins/", com_basedir);
-		break;
- */
-
-	case FS_BASE:
-		if (*com_homedir)
-			snprintf(oldfullname, sizeof(oldfullname), "%s", com_homedir);
-		else
-			snprintf(oldfullname, sizeof(oldfullname), "%s", com_basedir);
-		break;
-	default:
-		Sys_Error("FS_Rename case not handled\n");
-	}
-
-	switch (newrelativeto)
-	{
-	case FS_GAME_OS:
-		if (*com_homedir)
-			snprintf(newfullname, sizeof(newfullname), "%s/%s/", com_homedir, com_gamedirfile);
-		else
-			snprintf(newfullname, sizeof(newfullname), "%s%s/", com_basedir, com_gamedirfile);
-		break;
-
-/*	case FS_SKINS:
-		if (*com_homedir)
-			snprintf(newfullname, sizeof(newfullname), "%s/qw/skins/", com_homedir);
-		else
-			snprintf(newfullname, sizeof(newfullname), "%sqw/skins/", com_basedir);
-		break;
- */
-	case FS_BASE:
-		if (*com_homedir)
-			snprintf(newfullname, sizeof(newfullname), "%s", com_homedir);
-		else
-			snprintf(newfullname, sizeof(newfullname), "%s", com_basedir);
-		break;
-	default:
-		Sys_Error("FS_Rename case not handled\n");
-	}
-
-	strlcat(oldfullname, oldf, sizeof(oldfullname));
-	strlcat(newfullname, newf, sizeof(newfullname));
-
-	FS_CreatePathRelative(newf, newrelativeto);
-	return rename(oldfullname, newfullname);
-}
-int FS_Rename(char *oldf, char *newf, relativeto_t relativeto)
-{
-	char oldfullname[MAX_OSPATH];
-	char newfullname[MAX_OSPATH];
-
-	switch (relativeto)
-	{
-	case FS_GAME_OS:
-		if (*com_homedir)
-			snprintf(oldfullname, sizeof(oldfullname), "%s/%s/", com_homedir, com_gamedirfile);
-		else
-			snprintf(oldfullname, sizeof(oldfullname), "%s%s/", com_basedir, com_gamedirfile);
-		break;
-
-/*	case FS_SKINS:
-		if (*com_homedir)
-			snprintf(oldfullname, sizeof(oldfullname), "%s/qw/skins/", com_homedir);
-		else
-			snprintf(oldfullname, sizeof(oldfullname), "%sqw/skins/", com_basedir);
-		break;
- */
-
-	case FS_BASE:
-		if (*com_homedir)
-			snprintf(oldfullname, sizeof(oldfullname), "%s", com_homedir);
-		else
-			snprintf(oldfullname, sizeof(oldfullname), "%s", com_basedir);
-		break;
-
-	default:
-		Sys_Error("FS_Rename case not handled\n");
-	}
-
-	strlcpy(newfullname, oldfullname, sizeof(newfullname));
-	strlcat(oldfullname, oldf, sizeof(oldfullname));
-	strlcat(newfullname, newf, sizeof(newfullname));
-
-	return rename(oldfullname, newfullname);
-}
-
-int FS_Remove(char *fname, int relativeto)
-{
-	char fullname[MAX_OSPATH];
-
-	switch (relativeto)
-	{
-	case FS_GAME_OS:
-		if (*com_homedir)
-			snprintf(fullname, sizeof(fullname), "%s/%s/%s", com_homedir, com_gamedirfile, fname);
-		else
-			snprintf(fullname, sizeof(fullname), "%s%s/%s", com_basedir, com_gamedirfile, fname);
-		break;
-
-/*	case FS_SKINS:
-		if (*com_homedir)
-			snprintf(fullname, sizeof(fullname), "%s/qw/skins/%s", com_homedir, fname);
-		else
-			snprintf(fullname, sizeof(fullname), "%sqw/skins/%s", com_basedir, fname);
-		break;
- */
-	case FS_BASE:
-		if (*com_homedir)
-			snprintf(fullname, sizeof(fullname), "%s/%s", com_homedir, fname);
-		else
-			snprintf(fullname, sizeof(fullname), "%s%s", com_basedir, fname);
-		break;
-	default:
-		Sys_Error("FS_Rename case not handled\n");
-		return 0;
-	}
-
-	return unlink (fullname);
-}
-
 static void FS_CreatePathRelative(const char *pname, int relativeto)
 {
 	char fullname[MAX_OSPATH];
 	switch (relativeto)
 	{
 	case FS_NONE_OS:
-		if (*com_homedir)
-			snprintf(fullname, sizeof(fullname), "%s/%s", com_homedir, pname);
-		else
-			snprintf(fullname, sizeof(fullname), "%s", pname);
+		snprintf(fullname, sizeof(fullname), "%s", pname);
 		break;
 
 	case FS_GAME_OS:
+#ifdef SERVERONLY
+		// FS_OpenGameOS creates parent directories after validating the path.
+		return;
+#else
 		snprintf(fullname, sizeof(fullname), "%s/%s", com_gamedir, pname);
 		break;
+#endif
 
-	case FS_BASE:
-	case FS_ANY:
-		if (*com_homedir)
-			snprintf(fullname, sizeof(fullname), "%s/%s", com_homedir, pname);
-		else
-			snprintf(fullname, sizeof(fullname), "%s%s", com_basedir, pname);
-		break;
 /*	case FS_SKINS:
 		if (*com_homedir)
 			snprintf(fullname, sizeof(fullname), "%s/qw/skins/%s", com_homedir, pname);
@@ -2720,7 +2662,7 @@ static void FS_CreatePathRelative(const char *pname, int relativeto)
 	FS_CreatePath(fullname);
 }
 
-// Compile this part of code for all wildcard searching 
+// Compile this part of code for all wildcard searching
 // for pak files to be opened
 
 typedef struct {
@@ -2737,7 +2679,7 @@ static int FS_AddWildDataFiles (char *descriptor, int size, void *vparam)
 	searchpath_t	*search;
 	void 			*pak;
 	char			pakfile[MAX_OSPATH];
-	flocation_t loc;
+	flocation_t loc = {0};
 
 	snprintf (pakfile, sizeof (pakfile), "%s%s", param->parentdesc, descriptor);
 
@@ -2754,9 +2696,13 @@ static int FS_AddWildDataFiles (char *descriptor, int size, void *vparam)
 	if (!search->funcs->FindFile(search->handle, &loc, descriptor, NULL))
 		return true;	//not found..
 	vfs = search->funcs->OpenVFS(search->handle, &loc, "rb");
-	pak = funcs->OpenNew (vfs, pakfile);
-	if (!pak)
+	if (!vfs)
 		return true;
+	pak = funcs->OpenNew (vfs, pakfile);
+	if (!pak) {
+		VFS_CLOSE(vfs);
+		return true;
+	}
 
 	snprintf (pakfile, sizeof (pakfile), "%s%s/", param->parentdesc, descriptor);
 	FS_AddPathHandle(pakfile, funcs, pak, true, false, FS_LOAD_FILE_ALL);
@@ -2798,18 +2744,6 @@ static void FS_AddDataFiles(char *pathto, searchpath_t *parent, char *extension,
 	}
 }
 
-void FS_RefreshFSCache_f(void)
-{
-	filesystemchanged=true;
-}
-
-void FS_FlushFSCache(void)
-{
-	if (fs_cache.value != 2)
-		filesystemchanged=true;
-}
-
-
 /*
 ================
 FS_AddGameDirectory
@@ -2820,10 +2754,7 @@ then loads and adds pak1.pak pak2.pak ...
 */
 void FS_AddGameDirectory (char *dir, FS_Load_File_Types loadstuff)
 {
-	size_t size;
-	searchpath_t *search;
 	char *p;
-	char tmp_path[MAX_OSPATH];
 
 	if ((p = strrchr(dir, '/')) != NULL)
 		strlcpy (com_gamedirfile, ++p, sizeof (com_gamedirfile));
@@ -2832,12 +2763,22 @@ void FS_AddGameDirectory (char *dir, FS_Load_File_Types loadstuff)
 
 	if (com_gamedir != dir) strlcpy (com_gamedir, dir, sizeof (com_gamedir));
 
+	FS_AddGameSearchPath(dir, loadstuff);
+}
+
+static void FS_AddGameSearchPath(const char *dir, FS_Load_File_Types loadstuff)
+{
+	size_t size;
+	searchpath_t *search;
+	char *p;
+	char tmp_path[MAX_OSPATH];
+
 	for (search = fs_searchpaths; search; search = search->next)
 	{
 		if (search->funcs != &osfilefuncs)
 			continue;
 
-		if (!strcasecmp(search->handle, com_gamedir))
+		if (!strcasecmp(search->handle, dir))
 			return; //already loaded (base paths?)
 	}
 
@@ -2847,152 +2788,6 @@ void FS_AddGameDirectory (char *dir, FS_Load_File_Types loadstuff)
 	strlcpy (p, dir, size);
 	snprintf(&tmp_path[0], sizeof(tmp_path), "%s/", dir);
 	FS_AddPathHandle (tmp_path, &osfilefuncs, p, false, false, loadstuff);
-}
-
-/*
-================
-FS_AddHomeDirectory
-
-Adds the home directory to the head of the path,
-then loads and adds pak1.pak pak2.pak ...
-================
-*/
-void FS_AddHomeDirectory (char *dir, FS_Load_File_Types loadstuff)
-{
-	size_t size;
-	searchpath_t *search;
-	char *p;
-	char tmp_path[MAX_OSPATH];
-
-	for (search = fs_searchpaths; search; search = search->next)
-	{
-		if (search->funcs != &osfilefuncs)
-			continue;
-
-		if (!strcasecmp(search->handle, com_homedir))
-			return; //already loaded (base paths?)
-	}
-
-	// add the directory to the search path
-	size = strlen (dir) + 1;
-	p = Q_malloc (size);
-	strlcpy (p, dir, size);
-
-	snprintf(&tmp_path[0], sizeof(tmp_path), "%s/", dir);
-	FS_AddPathHandle (tmp_path, &osfilefuncs, p, false, false, loadstuff);
-}
-
-//space-seperate pk3 names followed by space-seperated crcs
-//note that we'll need to reorder and filter out files that don't match the crc.
-void FS_ForceToPure(char *str, const char *crcs, int seed)
-{
-	//pure files are more important than non-pure.
-
-	searchpath_t *sp;
-	searchpath_t *lastpure = NULL;
-	int crc;
-
-	if (!str)
-	{	//pure isn't in use.
-		fs_purepaths = NULL;
-		FS_FlushFSHash();
-		return;
-	}
-
-	for (sp = fs_searchpaths; sp; sp = sp->next)
-	{
-		if (sp->funcs->GeneratePureCRC)
-		{
-			sp->nextpure = (void*)0x1;
-			sp->crc_check = sp->funcs->GeneratePureCRC(sp->handle, seed, 0);
-			sp->crc_reply = sp->funcs->GeneratePureCRC(sp->handle, seed, 1);
-		}
-		else
-		{
-			sp->crc_check = 0;
-			sp->crc_reply = 0;
-		}
-	}
-
-	while(crcs)
-	{
-		crcs = COM_Parse(crcs);
-		crc = atoi(com_token);
-
-		if (!crc)
-			continue;
-
-		for (sp = fs_searchpaths; sp; sp = sp->next)
-		{
-			if (sp->nextpure == (void*)0x1)	//don't add twice.
-				if (sp->crc_check == crc)
-				{
-					if (lastpure)
-						lastpure->nextpure = sp;
-					else
-						fs_purepaths = sp;
-					sp->nextpure = NULL;
-					lastpure = sp;
-					break;
-				}
-		}
-		if (!sp)
-			Com_Printf("Pure crc %i wasn't found\n", crc);
-	}
-
-/* don't add any extras.
-	for (sp = fs_searchpaths; sp; sp = sp->next)
-	{
-		if (sp->nextpure == (void*)0x1)
-		{
-			if (lastpure)
-				lastpure->nextpure = sp;
-			sp->nextpure = NULL;
-			lastpure = sp;
-		}
-	}
-*/
-
-	FS_FlushFSHash();
-}
-
-char *FS_GenerateClientPacksList(char *buffer, int maxlen, int basechecksum)
-{
-	flocation_t loc;
-	int numpaks = 0;
-	searchpath_t *sp;
-	char tmp[64];
-
-	FS_FLocateFile("vm/cgame.qvm", FSLFRT_LENGTH, &loc);
-	
-	snprintf(&tmp[0], sizeof(tmp), "%i ", loc.search->crc_reply);
-	strlcat(buffer, tmp, maxlen);
-
-	basechecksum ^= loc.search->crc_reply;
-
-	FS_FLocateFile("vm/ui.qvm", FSLFRT_LENGTH, &loc);
-
-	snprintf(&tmp[0], sizeof(tmp), "%i ", loc.search->crc_reply);
-	strlcat(buffer, tmp, maxlen);
-
-	basechecksum ^= loc.search->crc_reply;
-
-	strlcat(buffer, "@ ", maxlen);
-
-	for (sp = fs_purepaths; sp; sp = sp->nextpure) {
-		if (sp->crc_reply) {
-			snprintf(&tmp[0], sizeof(tmp), "%i ", sp->crc_reply);
-			strlcat(buffer, tmp, maxlen);
-			basechecksum ^= sp->crc_reply;
-			numpaks++;
-		}
-	}
-
-	basechecksum ^= numpaks;
-	snprintf(&tmp[0], sizeof(tmp), "%i ", basechecksum);
-	strlcat (buffer, tmp, maxlen);
-
-	return buffer;
 }
 
 /*
@@ -3007,43 +2802,53 @@ void FS_ReloadPackFilesFlags(FS_Load_File_Types reloadflags)
 	searchpath_t	*oldpaths;
 	searchpath_t	*oldbase;
 	searchpath_t	*next;
+	searchpath_t	*reversed = NULL;
 
-	//a lame way to fix pure paks
+#ifndef SERVERONLY
 	if (cls.state)
 	{
+		qbool local_server = com_serveractive;
+
+#ifndef CLIENTONLY
+		// ending the game shuts a local server down, leaving nothing to
+		// reconnect to: start its map again, which runs after the reload
+		if (local_server) {
+			Cbuf_AddText(va("map \"%s\"\n", sv.mapname));
+		}
+#endif
 		CL_Disconnect_f();
-		CL_Reconnect_f();
+		if (!local_server) {
+			CL_Reconnect_f();
+		}
 	}
+#endif
 
 	FS_FlushFSHash();
 
 	oldpaths = fs_searchpaths;
 	fs_searchpaths = NULL;
-	fs_purepaths = NULL;
 	oldbase = fs_base_searchpaths;
 	fs_base_searchpaths = NULL;
 
-	//invert the order
-	next = NULL;
-	while(oldpaths)
-	{
-		oldpaths->nextpure = next;
-		next = oldpaths;
-		oldpaths = oldpaths->next;
+	// New paths are prepended, so rebuild from lowest to highest priority.
+	while (oldpaths) {
+		next = oldpaths->next;
+		oldpaths->next = reversed;
+		reversed = oldpaths;
+		oldpaths = next;
 	}
-	oldpaths = next;
+	oldpaths = reversed;
 
-	fs_base_searchpaths = NULL;
+	while (oldpaths) {
+		next = oldpaths->next;
 
-	while(oldpaths)
-	{
-		next = oldpaths->nextpure;
-
-		if (oldbase == oldpaths)
+		if (oldpaths->funcs == &osfilefuncs) {
+			FS_AddGameSearchPath(oldpaths->handle, reloadflags);
+		}
+		// The last base path must already be in the rebuilt list.
+		if (oldbase == oldpaths) {
 			fs_base_searchpaths = fs_searchpaths;
-
-		if (oldpaths->funcs == &osfilefuncs)
-			FS_AddGameDirectory(oldpaths->handle, reloadflags);
+		}
 
 		oldpaths->funcs->ClosePath(oldpaths->handle);
 		Q_free(oldpaths);
@@ -3084,7 +2889,7 @@ void FS_ListFiles_f(void)
 	if (Cmd_Argc() != 2) {
 		Com_Printf("Usage: fs_search <extension>\nLists files in search paths with given extension\n");
 	}
-	else if (!fs_cache.integer) {
+	else if (!fs_cache.value) {
 		Com_Printf("Can't search, fs_cache must be turned on\n");
 	}
 	else {
@@ -3092,12 +2897,16 @@ void FS_ListFiles_f(void)
 		char *ext = Cmd_Argv(1);
 		size_t ext_len = strlen(ext);
 
+		if (filesystemchanged) {
+			FS_RebuildFSHash();
+		}
+
 		for (i = 0; i < filesystemhash->numbuckets; i++) {
 			bucket_t *b = filesystemhash->bucket[i];
 			while (b) {
 				char *key = b->keystring;
 				size_t len = strlen(key);
-				if (strcmp(key+len-ext_len, ext) == 0) {
+				if (len >= ext_len && strcmp(key + (len - ext_len), ext) == 0) {
 					Com_Printf("%s\n", b->keystring);
 				}
 				b = b->next;
@@ -3114,6 +2923,7 @@ void FS_EnumerateFiles (char *match, int (*func)(char *, int, void *), void *par
 			break;
 }
 
+#ifdef EZQUAKE_CMDLINE_PARAMS_H
 // DEBUG FUNCTION
 // ===============
 // FS_DiffFile_f
@@ -3123,7 +2933,7 @@ void FS_EnumerateFiles (char *match, int (*func)(char *, int, void *), void *par
 // just use at a quake conosle fs_diff <file1> <file2>
 // where file1 is a OS based file & file2 is a file
 // placed in a zip, gzip, pak, pk3 etc
-static void FS_DiffFile_f(void) 
+static void FS_DiffFile_f(void)
 {
 	char buf1[CHUNK], buf2[CHUNK];
 	char *filename1, *filename2;
@@ -3136,7 +2946,7 @@ static void FS_DiffFile_f(void)
 		Com_Printf("Usage: %s filename1 filename2\n", Cmd_Argv(0));
 		return;
 	}
-	
+
 	filename1 = Cmd_Argv(1);
 	filename2 = Cmd_Argv(2);
 
@@ -3173,7 +2983,7 @@ static void FS_DiffFile_f(void)
 
 	if (err1 != err2) {
 		differences = 1;
-	} 
+	}
 
 end:
 	if (!differences) {
@@ -3185,6 +2995,8 @@ end:
 	VFS_CLOSE(file2);
 }
 
+#endif
+
 #ifdef SERVERONLY
 /*
 ================
@@ -3194,17 +3006,13 @@ FS_GetCleanPath
 */
 static const char *FS_GetCleanPath(const char *pattern, char *outbuf, int outlen)
 {
-	char *s;
-
-	if (strchr(pattern, '\\'))
-	{
-		strlcpy(outbuf, pattern, outlen);
-		pattern = outbuf;
-
+	if (strchr(pattern, '\\')) {
+		if (strlcpy(outbuf, pattern, outlen) >= (size_t)outlen) {
+			return NULL;
+		}
 		Con_Printf("Warning: \\ characters in filename %s\n", pattern);
-
-		for (s = (char*)pattern; (s = strchr(s, '\\')); s++)
-			*s = '/';
+		FS_NormalizeSlashes(outbuf);
+		pattern = outbuf;
 	}
 
 	if (*pattern == '/' || strstr(pattern, "..") || strstr(pattern, ":"))
@@ -3233,10 +3041,39 @@ qbool FS_UnsafeFilename(const char* fileName)
 		strstr(fileName, "..");
 }
 
+/* Win32 can open a different name after trimming path components or parsing an NTFS stream. */
+qbool FS_HasAmbiguousWindowsPath(const char* name)
+{
+#ifdef _WIN32
+	while (*name) {
+		size_t length = strcspn(name, "/\\:");
+		const char* end = name + length;
+
+		if (*end == ':' || (length && end[-1] == ' ') || (length > 1 && end[-1] == '.')) {
+			return true;
+		}
+		if (!*end) {
+			break;
+		}
+		name = end + 1;
+	}
+#else
+	(void)name;
+#endif
+	return false;
+}
+
 void FS_Shutdown(void)
 {
 	searchpath_t* path;
 	searchpath_t* next;
+
+#if defined(WITH_ZIP) && !defined(SERVERONLY)
+	if (fs_builtin_emoticons.handle) {
+		fs_builtin_emoticons.funcs->ClosePath(fs_builtin_emoticons.handle);
+		memset(&fs_builtin_emoticons, 0, sizeof(fs_builtin_emoticons));
+	}
+#endif
 
 	Hash_ShutdownTable(filesystemhash);
 	filesystemhash = NULL;
@@ -3246,12 +3083,14 @@ void FS_Shutdown(void)
 		next = path->next;
 		Q_free(path);
 	}
+
+	fs_base_searchpaths = fs_searchpaths = NULL;
+	filesystemchanged = true;
 }
 
+#ifndef SERVERONLY
 void FS_SaveGameDirectory(char* buffer, int buffer_size)
 {
-	extern cvar_t fs_savegame_home;
-
 	if (fs_savegame_home.integer) {
 		snprintf(buffer, buffer_size, "%s/%s/save/", com_homedir, com_gamedirfile);
 	}
@@ -3259,3 +3098,4 @@ void FS_SaveGameDirectory(char* buffer, int buffer_size)
 		snprintf(buffer, buffer_size, "%s/save/", com_gamedir);
 	}
 }
+#endif

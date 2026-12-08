@@ -22,6 +22,7 @@ $Id: cl_screen.c,v 1.156 2007-10-29 00:56:47 qqshka Exp $
 /// declarations may be found in screen.h
 
 #include "quakedef.h"
+#include "cl_session.h"
 #include <time.h>
 #include "vx_tracker.h"
 #include "gl_model.h"
@@ -49,17 +50,21 @@ $Id: cl_screen.c,v 1.156 2007-10-29 00:56:47 qqshka Exp $
 #include "r_chaticons.h"
 #include "r_renderer.h"
 #include "r_matrix.h"
+#include "rulesets.h"
 #include "qsound.h"
 
 #ifndef CLIENTONLY
 #include "server.h"
 #endif
+#include "menu_scene.h"
 
 void WeaponStats_CommandInit(void);
 void SCR_DrawHud(void);
 void SCR_DrawClocks(void);
 void R_SetupFrame(void);
+extern cvar_t vid_postprocess_text;
 void SCR_Draw_TeamInfo(void);
+void SCR_Draw_Inlay(void);
 void SCR_Draw_ShowNick(void);
 void SCR_DrawQTVBuffer(void);
 void SCR_DrawFPS(void);
@@ -112,7 +117,7 @@ cvar_t	show_velocity_3d		= {"show_velocity_3d", "0"};
 cvar_t	show_velocity_3d_offset_forward	= {"show_velocity_3d_offset_forward", "2.5"};
 cvar_t	show_velocity_3d_offset_down	= {"show_velocity_3d_offset_down", "5"};
 
-cvar_t	cl_hud					= {"cl_hud", "1"};	// QW262 HUD.
+cvar_t	cl_hud					= {"cl_hud", "0", 0, Rulesets_OnChange_cl_hud};	// QW262 HUD.
 
 cvar_t	gl_triplebuffer			= {"gl_triplebuffer", "1"};
 cvar_t  r_chaticons_alpha		= {"r_chaticons_alpha", "0.8"};
@@ -623,6 +628,8 @@ static void SCR_DrawCursor(void)
 
 	// Always draw the cursor if fullscreen
 	if (IN_QuakeMouseCursorRequired()) {
+		Draw_PushLayer(draw_layer_top);
+
 		float x_coord = scr_pointer_state.x;
 		float y_coord = scr_pointer_state.y;
 
@@ -641,6 +648,8 @@ static void SCR_DrawCursor(void)
 			Draw_AlphaLineRGB(x_coord, y_coord, x_coord, y_coord + 20 * scale, 10 * scale, c);
 			Draw_AlphaLineRGB(x_coord + (20 * scale), y_coord, x_coord, y_coord + (20 * scale), 10 * scale, c);
 		}
+
+		Draw_PopLayer();
 	}
 
 	// remember the position for future
@@ -748,7 +757,9 @@ static void SCR_DrawElements(void)
 	{
 		SCR_UpdateCursor();
 
-		if( !(!scr_menudrawhud.integer && (m_state != m_none)) || (!scr_menudrawhud.integer && (m_state == m_proxy)) )
+		/* A remembered menu state can outlive the menu (for example after
+		 * leaving the HUD editor). Only an open menu may suppress the HUD. */
+		if (scr_menudrawhud.integer || key_dest != key_menu || m_state == m_none || m_state == m_proxy)
 		{
 			if (cl.intermission == 1) {
 				Sbar_IntermissionOverlay();
@@ -845,7 +856,7 @@ qbool SCR_UpdateScreenPrePlayerView (void)
 	extern qbool Minimized;
 	static int oldfovmode = 0;
 
-	if (!scr_initialized) {
+	if (!scr_initialized || !CL_SessionIsActive()) {
 		return false;
 	}
 
@@ -1000,7 +1011,13 @@ void SCR_UpdateScreenHudOnly(void)
 
 		// Actual rendering...
 		if (r_drawhud.integer != 2) {
-			R_FlushImageDraw();
+			// When text is not postprocessed, draw base before postprocess; overlay/top layers follow after.
+			if (!vid_postprocess_text.integer) {
+				R_FlushImageDrawLayer(draw_layer_base, false);
+			}
+			else {
+				R_FlushImageDraw();
+			}
 		}
 		R_TraceLeaveNamedRegion();
 	}
@@ -1011,6 +1028,11 @@ void SCR_UpdateScreenPostPlayerView(void)
 	SCR_UpdateScreenHudOnly();
 
 	renderer.PostProcessScreen();
+	if (r_drawhud.integer && r_drawhud.integer != 2 && !vid_postprocess_text.integer) {
+		// Flush overlay and top layers after postprocess so text stays neutral.
+		R_FlushImageDrawLayer(draw_layer_overlay, false);
+		R_FlushImageDrawLayer(draw_layer_top, true);
+	}
 
 	// Dear ImGui menus go on top of everything, in window coordinates
 	M_ImGui_Frame();

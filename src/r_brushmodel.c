@@ -18,6 +18,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "quakedef.h"
+#include <limits.h>
 #include "gl_model.h"
 #include "r_vao.h"
 #include "r_renderer.h"
@@ -33,6 +34,26 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 unsigned int* modelIndexes;
 unsigned int modelIndexMaximum;
+
+// Keep the usual reserve, growing only for scenes that actually need more indices.
+void R_BrushModelEnsureIndexCapacity(size_t required)
+{
+	size_t capacity;
+	const size_t maximum = INT_MAX / sizeof(*modelIndexes);
+
+	if (required <= modelIndexMaximum) {
+		return;
+	}
+	if (required > maximum) {
+		Host_Error("Brush model index buffer is too large");
+	}
+	capacity = max((size_t)modelIndexMaximum, 1024U);
+	while (capacity < required) {
+		capacity = min(capacity * 2, maximum);
+	}
+	modelIndexes = Q_realloc(modelIndexes, capacity * sizeof(*modelIndexes));
+	modelIndexMaximum = capacity;
+}
 
 static int R_BrushModelMeasureVBOSize(model_t* m);
 static int R_BrushModelPopulateVBO(model_t* m, void* vbo_buffer, int vbo_pos);
@@ -174,6 +195,19 @@ static int R_BrushModelMeasureVBOSize(model_t* m)
 static int R_BrushModelPopulateVBO(model_t* m, void* vbo_buffer, int vbo_pos)
 {
 	int i, j;
+	int* first_surf = Q_malloc(m->numtextures * sizeof(int));
+	int* next_surf = Q_malloc(m->nummodelsurfaces * sizeof(int));
+
+	// Chain surfaces by texture, to avoid scanning them all per texture
+	memset(first_surf, -1, m->numtextures * sizeof(int));
+	for (j = m->nummodelsurfaces - 1; j >= 0; --j) {
+		int miptex = m->surfaces[m->firstmodelsurface + j].texinfo->miptex;
+
+		if (miptex >= 0 && miptex < m->numtextures) {
+			next_surf[j] = first_surf[miptex];
+			first_surf[miptex] = j;
+		}
+	}
 
 	// Order vertices in the VBO by texture & lightmap
 	for (i = 0; i < m->numtextures; ++i) {
@@ -185,16 +219,12 @@ static int R_BrushModelPopulateVBO(model_t* m, void* vbo_buffer, int vbo_pos)
 
 		has_fb = R_TextureReferenceIsValid(m->textures[i]->fb_texturenum);
 		has_luma = has_fb & m->textures[i]->isLumaTexture;
-		for (j = 0; j < m->nummodelsurfaces; ++j) {
+		for (j = first_surf[i]; j >= 0; j = next_surf[j]) {
 			msurface_t* surf = m->surfaces + m->firstmodelsurface + j;
 			qbool isTurbOrSky = surf->flags & (SURF_DRAWTURB | SURF_DRAWSKY);
 			qbool isLitTurb = surf->texinfo->texture->isLitTurb;
 			int lightmap = isTurbOrSky && !isLitTurb ? -1 : surf->lightmaptexturenum;
 			glpoly_t* poly;
-
-			if (surf->texinfo->miptex != i) {
-				continue;
-			}
 
 			// copy verts into buffer (alternate to turn fan into triangle strip)
 			for (poly = surf->polys; poly; poly = poly->next) {
@@ -217,6 +247,8 @@ static int R_BrushModelPopulateVBO(model_t* m, void* vbo_buffer, int vbo_pos)
 		}
 	}
 
+	Q_free(first_surf);
+	Q_free(next_surf);
 	return vbo_pos;
 }
 
@@ -233,7 +265,8 @@ void R_BrushModelDrawEntity(entity_t *e)
 	unsigned int lj;
 	vec3_t mins, maxs;
 	model_t *clmodel;
-	qbool rotated;
+	qbool rotated, world_submodel;
+	float model_scale;
 	float oldMatrix[16];
 	extern cvar_t gl_brush_polygonoffset;
 	qbool caustics = false;
@@ -250,16 +283,17 @@ void R_BrushModelDrawEntity(entity_t *e)
 		return;
 	}
 
+	model_scale = R_EntityScale(e);
 	if (e->angles[0] || e->angles[1] || e->angles[2]) {
 		rotated = true;
-		if (R_CullSphere(e->origin, clmodel->radius)) {
+		if (R_CullSphere(e->origin, model_scale * clmodel->radius)) {
 			return;
 		}
 	}
 	else {
 		rotated = false;
-		VectorAdd(e->origin, clmodel->mins, mins);
-		VectorAdd(e->origin, clmodel->maxs, maxs);
+		VectorMA(e->origin, model_scale, clmodel->mins, mins);
+		VectorMA(e->origin, model_scale, clmodel->maxs, maxs);
 
 		if (R_CullBox(mins, maxs)) {
 			return;
@@ -279,17 +313,26 @@ void R_BrushModelDrawEntity(entity_t *e)
 		modelorg[1] = -DotProduct(temp, right);
 		modelorg[2] = DotProduct(temp, up);
 	}
+	if (model_scale != 1) {
+		// modelorg is the view origin in model space, undo the uniform scale
+		VectorScale(modelorg, 1.0f / model_scale, modelorg);
+	}
 
-	// calculate dynamic lighting for bmodel if it's not an instanced model
-	if (clmodel->firstmodelsurface) {
+	// calculate dynamic lighting for bmodel if it's an inline model of the
+	// world, which shares the world's surfaces and nodes: R_MarkLights marks
+	// the world's surfaces. Any other brush model is instanced, whatever its
+	// first surface. A submodel whose head node is the node count has no
+	// nodes to mark.
+	world_submodel = clmodel->firstmodelsurface && clmodel->surfaces == cl.worldmodel->surfaces;
+	if (world_submodel && clmodel->firstnode < clmodel->numnodes) {
 		for (li = 0; li < MAX_DLIGHTS / 32; li++) {
 			if (cl_dlight_active[li]) {
 				for (lj = 0; lj < 32; lj++) {
-					if ((cl_dlight_active[li] & (1 << lj)) && li * 32 + lj < MAX_DLIGHTS) {
+					if ((cl_dlight_active[li] & (1u << lj)) && li * 32 + lj < MAX_DLIGHTS) {
 						k = li * 32 + lj;
 
 						if (!gl_flashblend.integer || (cl_dlights[k].bubble && gl_flashblend.integer != 2)) {
-							R_MarkLights(&cl_dlights[k], 1 << k, clmodel->nodes + clmodel->firstnode);
+							R_MarkLights(&cl_dlights[k], 1u << k, clmodel->nodes + clmodel->firstnode);
 						}
 					}
 				}
@@ -307,7 +350,7 @@ void R_BrushModelDrawEntity(entity_t *e)
 		// START shaman FIX for no simple textures on world brush models {
 		//draw the textures chains for the model
 		if (clmodel->last_texture_chained >= 0 || clmodel->drawflat_todo) {
-			if (clmodel->firstmodelsurface) {
+			if (world_submodel) {
 				R_RenderAllDynamicLightmaps(clmodel);
 			}
 
@@ -317,8 +360,7 @@ void R_BrushModelDrawEntity(entity_t *e)
 					vec3_t midpoint;
 
 					VectorAdd(clmodel->mins, clmodel->maxs, midpoint);
-					VectorScale(midpoint, 0.5f, midpoint);
-					VectorAdd(midpoint, e->origin, midpoint);
+					VectorMA(e->origin, 0.5f * model_scale, midpoint, midpoint);
 
 					caustics = R_PointIsUnderwater(midpoint);
 				}

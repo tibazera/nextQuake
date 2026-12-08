@@ -32,6 +32,22 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_program.h"
 #include "r_renderer.h"
 
+extern cvar_t cl_spray_colorize;
+
+static void GLM_Set3DSpriteSprayTint(qbool enabled)
+{
+	float tint[4] = { 1, 1, 1, 0 };
+
+	if (enabled && cl_spray_colorize.string[0]) {
+		tint[0] = cl_spray_colorize.color[0] / 255.0f;
+		tint[1] = cl_spray_colorize.color[1] / 255.0f;
+		tint[2] = cl_spray_colorize.color[2] / 255.0f;
+		tint[3] = 1;
+	}
+
+	R_ProgramUniform4fv(r_program_uniform_sprite3d_spray_tint, tint);
+}
+
 static void GLM_Create3DSpriteVAO(void)
 {
 	R_Sprite3DCreateVBO();
@@ -64,7 +80,7 @@ qbool GLM_Compile3DSpriteProgram(void)
 	if (R_ProgramRecompileNeeded(r_program_sprite3d, 0)) {
 		R_ProgramCompile(r_program_sprite3d);
 
-		if (!GL_VersionAtLeast(4, 2) && R_ProgramReady(r_program_sprite3d)) {
+		if (!GL_ShaderBindingsSupported() && R_ProgramReady(r_program_sprite3d)) {
 			R_ProgramUse(r_program_sprite3d);
 			R_ProgramUniform1i(r_program_uniform_sprites_materialtex, 0);
 		}
@@ -158,6 +174,7 @@ void GLM_Draw3DSprites(void)
 		}
 		first_batch = false;
 
+		GLM_Set3DSpriteSprayTint(batch->id == SPRITE3D_DECALS);
 		R_ApplyRenderingState(batch->rendering_state);
 		if (R_TextureReferenceIsValid(batch->texture)) {
 			renderer.TextureUnitBind(0, batch->texture);
@@ -177,6 +194,9 @@ void GLM_Draw3DSprites(void)
 		else if (batch->allSameNumber && batch->numVertices[0] == 4 && batch->primitive_id == r_primitive_triangle_strip) {
 			GLM_DrawSequentialBatch(batch, indexes_start_quads, INDEXES_MAX_QUADS);
 		}
+		else if (batch->allSameNumber && batch->numVertices[0] == 6 && batch->primitive_id == r_primitive_triangle_strip) {
+			GLM_DrawSequentialBatch(batch, indexes_start_beams, INDEXES_MAX_BEAMS);
+		}
 		else if (batch->allSameNumber && batch->numVertices[0] == 9 && GL_Supported(R_SUPPORT_PRIMITIVERESTART)) {
 			GLM_DrawSequentialBatch(batch, indexes_start_sparks, INDEXES_MAX_SPARKS);
 		}
@@ -191,7 +211,7 @@ void GLM_Draw3DSprites(void)
 			renderer.TextureUnitBind(0, batch->textures[0]);
 			while (last < batch->count) {
 				if (!R_TextureReferenceEqual(batch->textures[first], batch->textures[last])) {
-					GL_MultiDrawArrays(glPrimitiveTypes[batch->primitive_id], batch->glFirstVertices, batch->numVertices, last - first);
+					GL_MultiDrawArrays(glPrimitiveTypes[batch->primitive_id], batch->glFirstVertices + first, batch->numVertices + first, last - first);
 
 					renderer.TextureUnitBind(0, batch->textures[last]);
 					first = last;
@@ -199,7 +219,7 @@ void GLM_Draw3DSprites(void)
 				++last;
 			}
 
-			GL_MultiDrawArrays(glPrimitiveTypes[batch->primitive_id], batch->glFirstVertices, batch->numVertices, last - first);
+			GL_MultiDrawArrays(glPrimitiveTypes[batch->primitive_id], batch->glFirstVertices + first, batch->numVertices + first, last - first);
 		}
 
 		R_TraceLeaveNamedRegion();

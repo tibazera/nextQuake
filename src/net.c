@@ -20,16 +20,33 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 // net.c
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // struct in6_pktinfo
+#endif
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 // IPV6_RECVPKTINFO
+#endif
+
 #ifdef SERVERONLY
 #include "qwsvdef.h"
 #else
 #include "quakedef.h"
 #include "server.h"
-#include "utils.h"
-#define MAX_STRINGS 16 // well, this used not only for va, anyway, static buffers is evil...
 #endif
 
+#ifndef SERVERONLY
+#include "utils.h"
+#endif
+#define MAX_STRINGS 16
+#define NET_ADDRSTRLEN (INET6_ADDRSTRLEN + sizeof("%4294967295") + sizeof("[]:65535"))
+
+static socket_t udp6_sockets[] = {INVALID_SOCKET, INVALID_SOCKET};
+static qbool udp6_server_pktinfo;
+
 #ifdef _WIN32
+#include <mswsock.h>
+
+static LPFN_WSARECVMSG net_wsarecvmsg;
 WSADATA winsockdata;
 #define EZ_TCP_WOULDBLOCK (WSAEWOULDBLOCK)
 #else
@@ -39,8 +56,6 @@ WSADATA winsockdata;
 
 #ifndef SERVERONLY
 netadr_t	net_local_cl_ipadr;
-
-void NET_CloseClient (void);
 
 static void cl_net_clientport_changed(cvar_t* var, char* value, qbool* cancel);
 static cvar_t cl_net_clientport = { "cl_net_clientport", "27001", CVAR_AUTO, cl_net_clientport_changed };  // Was PORT_CLIENT in protocol.h
@@ -77,15 +92,15 @@ static int NET_PortPingProbeWorker(void *data);
 static SDL_Thread **NET_PortPingProbeInitWorkers(struct sockaddr_in *addr, int num_threads, portpingprobe_t *results);
 static int NET_PortPingProbeOrchestrator(void *data);
 
+#endif
+
 #define MIN_TCP_TIMEOUT  500
 #define MAX_TCP_TIMEOUT 5000
-
 static cvar_t net_tcp_timeout = { "net_tcp_timeout", "2000" };
-#endif
 
 #ifndef CLIENTONLY
 netadr_t	net_local_sv_ipadr;
-netadr_t	net_local_sv_tcpipadr;
+static socket_t tcp_listeners[NET_TCP_LISTENERS] = {INVALID_SOCKET, INVALID_SOCKET};
 
 cvar_t		sv_local_addr = {"sv_local_addr", "", CVAR_ROM};
 #endif
@@ -95,6 +110,14 @@ sizebuf_t	net_message;
 
 static byte net_message_buffer[MSG_BUF_SIZE];
 
+#ifdef EZQUAKE_CMDLINE_PARAMS_H
+#define NET_IP_ARGUMENT cmdline_param_net_ipaddress
+#define NET_SERVER_PORT_ARGUMENT cmdline_param_net_serverport
+#else
+#define NET_IP_ARGUMENT "-ip"
+#define NET_SERVER_PORT_ARGUMENT "-port"
+#endif
+
 // forward definition.
 qbool NET_GetPacketEx (netsrc_t netsrc, qbool delay);
 void NET_SendPacketEx (netsrc_t netsrc, int length, void *data, netadr_t to, qbool delay);
@@ -103,10 +126,6 @@ void NET_SendPacketEx (netsrc_t netsrc, int length, void *data, netadr_t to, qbo
 #define TCP_LISTEN_BACKLOG 2
 #else
 #define TCP_LISTEN_BACKLOG 1
-#ifndef _WIN32
-extern qbool stdin_ready;
-extern int do_stdin;
-#endif
 #endif
 
 //=============================================================================
@@ -136,122 +155,199 @@ loopback_t	loopbacks[2];
 #ifndef SERVERONLY
 
 typedef struct packet_queue_s {
-	cl_delayed_packet_t packets[CL_MAX_DELAYED_PACKETS];
+	cl_delayed_packet_t* packets;
 	int head;
-	int tail;
-	qbool outgoing;
+	int count;
+	int capacity;
 } packet_queue_t;
 
 static packet_queue_t delay_queue_get;
 static packet_queue_t delay_queue_send;
+static packet_queue_t delay_queue_ready;
 
-static inline void NET_PacketQueueSetNextIndex(int* index)
+// Keep packet timing separate from the simulation clock and prediction frames.
+// This covers the maximum target RTT at over 3000 commands per second.
+#define PACKET_DELAY_SAMPLES 1024
+typedef struct {
+	unsigned sequence;
+	qbool valid;
+	qbool sampled;
+	double queuedtime;
+	double senttime;
+	double reply_delay; // Expected time from actual send to reply delivery, in seconds.
+} packet_delay_sample_t;
+
+static packet_delay_sample_t delay_samples[PACKET_DELAY_SAMPLES];
+static unsigned delay_target_incoming_sequence;
+
+// Estimated round-trip latency excluding artificial packet delay, in milliseconds.
+static float delay_target_natural_latency_ms = -1;
+
+static cl_delayed_packet_t* NET_PacketQueuePeek(packet_queue_t* queue)
 {
-	*index = (*index + 1) % CL_MAX_DELAYED_PACKETS;
+	return queue->count ? &queue->packets[queue->head] : NULL;
+}
+
+static void NET_PacketQueueAdvance(packet_queue_t* queue)
+{
+	if (queue->count) {
+		queue->head = (queue->head + 1) % queue->capacity;
+		--queue->count;
+	}
 }
 
 static qbool NET_PacketQueueRemove(packet_queue_t* queue, sizebuf_t* buffer, netadr_t* from_address)
 {
-	cl_delayed_packet_t* next = &queue->packets[queue->head];
-	double time;
+	cl_delayed_packet_t* next = NET_PacketQueuePeek(queue);
 
-	// Empty queue
-	if (!next->time) {
-		return false;
-	}
-
-	// Not time yet
-	time = Sys_DoubleTime();
-	if (next->time > time) {
+	if (!next || next->time > Sys_DoubleTime()) {
 		return false;
 	}
 
 	SZ_Clear(buffer);
 	SZ_Write(buffer, next->data, next->length);
 	*from_address = next->addr;
-	next->time = 0;
-
-	NET_PacketQueueSetNextIndex(&queue->head);
+	NET_PacketQueueAdvance(queue);
 	return true;
 }
 
-static qbool NET_PacketQueueAdd(packet_queue_t* queue, byte* data, int size, netadr_t addr)
+static void NET_PacketQueueAdd(packet_queue_t* queue, const byte* data, int size, netadr_t addr, double time)
 {
-	cl_delayed_packet_t* next = &queue->packets[queue->tail];
-	float deviation = 0;
-	float ms_delay;
+	cl_delayed_packet_t* next;
 
-	if (cl_delay_packet_dev.integer) {
-		deviation = f_rnd(-bound(0, cl_delay_packet_dev.integer, CL_MAX_PACKET_DELAY_DEVIATION), bound(0, cl_delay_packet_dev.integer, CL_MAX_PACKET_DELAY_DEVIATION));
-	}
+	if (queue->count == queue->capacity) {
+		int capacity = queue->capacity ? queue->capacity * 2 : 16;
+		cl_delayed_packet_t* packets = Q_malloc(capacity * sizeof(*packets));
+		int i;
 
-	// If buffer is full, can't prevent packet loss - drop this packet
-	if (next->time && queue->head == queue->tail) {
-		return false;
-	}
-
-	// calculate delay based on settings
-	if (cls.state != ca_active) {
-		// not yet connected, go as fast as possible
-		ms_delay = 0;
-	}
-	else if (cl_delay_packet_target.integer && *(int*)data != -1) {
-		if (!queue->outgoing) {
-			// dynamically change delay to target a particular latency
-			int sequence_ack;
-			int sequencemod;
-			double expected_latency;
-
-			MSG_BeginReading();
-			MSG_ReadLong(); // sequence =
-			sequence_ack = MSG_ReadLong();
-			sequence_ack &= ~(1 << 31);
-
-			sequencemod = sequence_ack & UPDATE_MASK;
-			expected_latency = (cls.realtime - cl.frames[sequencemod].senttime) * 1000.0;
-
-			ms_delay = max(0, cl_delay_packet_target.value - expected_latency + deviation);
+		for (i = 0; i < queue->count; ++i) {
+			packets[i] = queue->packets[(queue->head + i) % queue->capacity];
 		}
-		else {
-			// push some of the delay onto outgoing
-			ms_delay = cls.latency / 2;
-		}
-	}
-	else {
-		// delay by constant amount
-		ms_delay = bound(0, 0.5 * cl_delay_packet.integer + deviation, CL_MAX_PACKET_DELAY);
+		Q_free(queue->packets);
+		queue->packets = packets;
+		queue->capacity = capacity;
+		queue->head = 0;
 	}
 
+	next = &queue->packets[(queue->head + queue->count) % queue->capacity];
 	memmove(next->data, data, size);
 	next->length = size;
 	next->addr = addr;
-	next->time = Sys_DoubleTime() + 0.001 * ms_delay;
-
-	NET_PacketQueueSetNextIndex(&queue->tail);
-	return true;
+	next->time = time;
+	++queue->count;
 }
 
-static cl_delayed_packet_t* NET_PacketQueuePeek(packet_queue_t* queue)
+static qbool NET_ShouldDelayPacket(const byte* data, int size, netadr_t addr)
 {
-	cl_delayed_packet_t* next = &queue->packets[queue->head];
-
-	// Empty queue
-	if (!next->time)
-		return NULL;
-
-	return next;
+	return cls.state == ca_active && cl_ping.integer && size >= 8
+		&& BuffLittleLong(data) != -1 && NET_CompareAdr(addr, cls.netchan.remote_address);
 }
 
-static void NET_PacketQueueAdvance(packet_queue_t* queue)
+static double NET_PacketDelay(qbool outgoing, const byte* data, double now)
 {
-	cl_delayed_packet_t* head = NET_PacketQueuePeek(queue);
+	unsigned sequence = (unsigned)BuffLittleLong(data) & ~(1u << 31);
+	packet_delay_sample_t* sample;
+	float natural_latency_ms;
+	float deviation = 0;
 
-	if (head != NULL)
-	{
-		head->time = 0;
+	if (outgoing) {
+		double ms_delay;
 
-		NET_PacketQueueSetNextIndex(&queue->head);
+		natural_latency_ms = delay_target_natural_latency_ms >= 0
+			? delay_target_natural_latency_ms : cls.latency * 1000.0;
+		ms_delay = 0.5 * max(0, cl_ping.value - natural_latency_ms);
+		sample = &delay_samples[sequence % PACKET_DELAY_SAMPLES];
+		if (!sample->valid || sample->sequence != sequence) {
+			sample->sequence = sequence;
+			sample->valid = true;
+			sample->sampled = false;
+			sample->queuedtime = now;
+			sample->senttime = -1;
+			sample->reply_delay = 0.001 * max(0, cl_ping.value - ms_delay
+				+ bound(0, cl_ping_dev.integer, CL_MAX_PACKET_DELAY_DEVIATION));
+		}
+		return ms_delay;
 	}
+
+	{
+		unsigned sequence_ack = (unsigned)BuffLittleLong(data + 4) & ~(1u << 31);
+		sample = &delay_samples[sequence_ack % PACKET_DELAY_SAMPLES];
+		// Unknown or overwritten acks must not use another command's timestamps.
+		if (!sample->valid || sample->sequence != sequence_ack || sample->senttime < 0) {
+			return 0;
+		}
+	}
+
+	// Measure from the actual send, including any extra time spent in the queue.
+	natural_latency_ms = (now - sample->senttime) * 1000.0;
+	if (!sample->sampled && sequence > delay_target_incoming_sequence && natural_latency_ms >= 0) {
+		if (delay_target_natural_latency_ms < 0 || natural_latency_ms <= delay_target_natural_latency_ms) {
+			delay_target_natural_latency_ms = natural_latency_ms;
+		}
+		else {
+			delay_target_natural_latency_ms += min(1.0, natural_latency_ms - delay_target_natural_latency_ms);
+		}
+		sample->sampled = true;
+	}
+	delay_target_incoming_sequence = max(delay_target_incoming_sequence, sequence);
+
+	if (cl_ping_dev.integer) {
+		int dev = bound(0, cl_ping_dev.integer, CL_MAX_PACKET_DELAY_DEVIATION);
+		deviation = f_rnd(-dev, dev);
+	}
+	return max(0, cl_ping.value - (now - sample->queuedtime) * 1000.0 + deviation);
+}
+
+static void NET_PacketSent(const byte* data, double now)
+{
+	unsigned sequence = (unsigned)BuffLittleLong(data) & ~(1u << 31);
+	packet_delay_sample_t* sample = &delay_samples[sequence % PACKET_DELAY_SAMPLES];
+
+	if (sample->valid && sample->sequence == sequence && sample->senttime < 0) {
+		sample->senttime = now;
+	}
+}
+
+double CL_PacketDelaySleepTime(double max_sleep)
+{
+	cl_delayed_packet_t* packet = NET_PacketQueuePeek(&delay_queue_send);
+
+	// Only outgoing packets are serviced between client frames.
+	if (cl_ping.integer && packet) {
+		return bound(0, packet->time - Sys_DoubleTime(), max_sleep);
+	}
+	return max_sleep;
+}
+
+qbool CL_PacketDelayPending(unsigned sequence, double now)
+{
+	packet_delay_sample_t* sample = &delay_samples[sequence % PACKET_DELAY_SAMPLES];
+	int i;
+
+	if (!cl_ping.integer || cls.state != ca_active || cls.demoplayback) {
+		return false;
+	}
+	// CL_SendCmd calculates loss before transmitting the command it is building.
+	if (sequence == (unsigned)cls.netchan.outgoing_sequence) {
+		return true;
+	}
+	if (!sample->valid || sample->sequence != sequence) {
+		return false;
+	}
+	if (sample->senttime < 0 || now < sample->senttime + sample->reply_delay) {
+		return true;
+	}
+
+	// A received reply is still pending until the client parses it, even if overdue.
+	for (i = 0; i < delay_queue_get.count; ++i) {
+		cl_delayed_packet_t* packet = &delay_queue_get.packets[(delay_queue_get.head + i) % delay_queue_get.capacity];
+		unsigned ack = (unsigned)BuffLittleLong(packet->data + 4) & ~(1u << 31);
+
+		if (ack == sequence) {
+			return true;
+		}
+	}
+	return false;
 }
 
 #endif
@@ -267,7 +363,7 @@ int NET_UDPSVPort (void)
 }
 #endif
 
-int NET_GetSocket(netsrc_t netsrc, qbool tcp)
+static socket_t NET_GetIPv4Socket(netsrc_t netsrc)
 {
 	if (netsrc == NS_SERVER)
 	{
@@ -275,7 +371,7 @@ int NET_GetSocket(netsrc_t netsrc, qbool tcp)
 		Sys_Error("NET_GetPacket: Bad netsrc");
 		return INVALID_SOCKET;
 #else
-		return tcp ? svs.sockettcp : svs.socketip;
+		return svs.socketip;
 #endif
 	}
 	else
@@ -284,7 +380,7 @@ int NET_GetSocket(netsrc_t netsrc, qbool tcp)
 		Sys_Error("NET_GetPacket: Bad netsrc");
 		return INVALID_SOCKET;
 #else
-		return tcp ? cls.sockettcp : cls.socketip;
+		return cls.socketip;
 #endif
 	}
 }
@@ -294,21 +390,50 @@ int NET_GetSocket(netsrc_t netsrc, qbool tcp)
 // Converters.
 //
 
-void NetadrToSockadr (const netadr_t *a, struct sockaddr_storage *s)
+socklen_t NetadrToSockadr (const netadr_t *a, struct sockaddr_storage *s)
 {
-	memset (s, 0, sizeof(struct sockaddr_in));
-	((struct sockaddr_in*)s)->sin_family = AF_INET;
+	memset(s, 0, sizeof(*s));
+	if (a->type == NA_IPV6) {
+		struct sockaddr_in6 *addr = (struct sockaddr_in6 *)s;
 
-	((struct sockaddr_in*)s)->sin_addr.s_addr = *(int *)&a->ip;
-	((struct sockaddr_in*)s)->sin_port = a->port;
+		addr->sin6_family = AF_INET6;
+		addr->sin6_port = a->port;
+		addr->sin6_scope_id = a->scope_id;
+		memcpy(&addr->sin6_addr, a->ip6, sizeof(a->ip6));
+		return sizeof(*addr);
+	}
+
+	struct sockaddr_in *addr = (struct sockaddr_in *)s;
+	addr->sin_family = AF_INET;
+	addr->sin_port = a->port;
+	memcpy(&addr->sin_addr, a->ip, sizeof(a->ip));
+	return sizeof(*addr);
 }
 
 void SockadrToNetadr (const struct sockaddr_storage *s, netadr_t *a)
 {
-	a->type = NA_IP;
-	*(int *)&a->ip = ((struct sockaddr_in *)s)->sin_addr.s_addr;
-	a->port = ((struct sockaddr_in *)s)->sin_port;
-	return;
+	memset(a, 0, sizeof(*a));
+	if (s->ss_family == AF_INET) {
+		const struct sockaddr_in *addr = (const struct sockaddr_in *)s;
+
+		a->type = NA_IP;
+		a->port = addr->sin_port;
+		memcpy(a->ip, &addr->sin_addr, sizeof(a->ip));
+	}
+	else if (s->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *addr = (const struct sockaddr_in6 *)s;
+
+		a->port = addr->sin6_port;
+		if (IN6_IS_ADDR_V4MAPPED(&addr->sin6_addr)) {
+			a->type = NA_IP;
+			memcpy(a->ip, addr->sin6_addr.s6_addr + 12, sizeof(a->ip));
+		}
+		else {
+			a->type = NA_IPV6;
+			a->scope_id = addr->sin6_scope_id;
+			memcpy(a->ip6, &addr->sin6_addr, sizeof(a->ip6));
+		}
+	}
 }
 
 //=============================================================================
@@ -318,138 +443,201 @@ void SockadrToNetadr (const struct sockaddr_storage *s, netadr_t *a)
 
 qbool NET_CompareBaseAdr (const netadr_t a, const netadr_t b)
 {
-#ifndef SERVERONLY
-	if (a.type == NA_LOOPBACK && b.type == NA_LOOPBACK)
+	if (a.type != b.type) {
+		return false;
+	}
+	if (a.type == NA_LOOPBACK) {
 		return true;
-#endif
-
-	// FIXME: Should we check a.type == b.type here ???
-
-	if (a.ip[0] == b.ip[0] && a.ip[1] == b.ip[1] && a.ip[2] == b.ip[2] && a.ip[3] == b.ip[3])
-		return true;
-	return false;
+	}
+	if (a.type == NA_IPV6) {
+		return a.scope_id == b.scope_id && memcmp(a.ip6, b.ip6, sizeof(a.ip6)) == 0;
+	}
+	return memcmp(a.ip, b.ip, sizeof(a.ip)) == 0;
 }
 
 qbool NET_CompareAdr (const netadr_t a, const netadr_t b)
 {
-#ifndef SERVERONLY
-	if (a.type == NA_LOOPBACK && b.type == NA_LOOPBACK)
-		return true;
-#endif
+	return (a.type == NA_LOOPBACK || a.port == b.port) && NET_CompareBaseAdr(a, b);
+}
 
-	// FIXME: Should we check a.type == b.type here ???
+qbool NET_AdrInList(netadr_t adr, const netadr_t *list, int count)
+{
+	int i;
 
-	if (a.ip[0] == b.ip[0] && a.ip[1] == b.ip[1] && a.ip[2] == b.ip[2] && a.ip[3] == b.ip[3] && a.port == b.port)
-		return true;
+	for (i = 0; i < count; i++) {
+		if (NET_CompareAdr(adr, list[i]))
+			return true;
+	}
 	return false;
 }
 
 //=============================================================================
 //
-// Printors.
+// Address formatting and resolution.
 //
 
-char *NET_AdrToString (const netadr_t a)
-{
-	static char s[MAX_STRINGS][32]; // 22 should be OK too
-	static int idx = 0;
-
-	idx %= MAX_STRINGS;
-
-#ifndef SERVERONLY
-	if (a.type == NA_LOOPBACK) {
-		return "loopback";
-	}
+#ifdef _MSC_VER
+#define NET_THREAD_LOCAL __declspec(thread)
+#else
+#define NET_THREAD_LOCAL _Thread_local
 #endif
-
-	snprintf (s[idx], sizeof(s[0]), "%i.%i.%i.%i:%i", a.ip[0], a.ip[1], a.ip[2], a.ip[3], ntohs(a.port));
-	return s[idx++];
-}
 
 char *NET_BaseAdrToString (const netadr_t a)
 {
-	static char s[MAX_STRINGS][32]; // 22 should be OK too
-	static int idx = 0;
+	static NET_THREAD_LOCAL char s[MAX_STRINGS][NET_ADDRSTRLEN];
+	static NET_THREAD_LOCAL int idx;
+	char *text = s[idx++];
 
-	idx %= MAX_STRINGS;
-
-#ifndef SERVERONLY
+	if (idx == MAX_STRINGS) {
+		idx = 0;
+	}
 	if (a.type == NA_LOOPBACK) {
 		return "loopback";
 	}
-#endif
+	if (a.type == NA_IPV6) {
+		char ip[INET6_ADDRSTRLEN];
 
-	snprintf (s[idx], sizeof(s[0]), "%i.%i.%i.%i", a.ip[0], a.ip[1], a.ip[2], a.ip[3]);
-	return s[idx++];
-}
-
-static qbool NET_StringToSockaddr (const char *s, struct sockaddr_storage *sadr)
-{
-	struct hostent	*h;
-	char	*colon;
-	char	copy[128];
-
-	if (!(*s))
-		return false;
-
-	memset (sadr, 0, sizeof(*sadr));
-
-	((struct sockaddr_in *)sadr)->sin_family = AF_INET;
-	((struct sockaddr_in *)sadr)->sin_port = 0;
-
-	// can't resolve IP by hostname if hostname was truncated
-	if (strlcpy (copy, s, sizeof(copy)) >= sizeof(copy))
-		return false;
-
-	// strip off a trailing :port if present
-	for (colon = copy ; *colon ; colon++)
-	{
-		if (*colon == ':') {
-			*colon = 0;
-			((struct sockaddr_in *)sadr)->sin_port = htons((short)atoi(colon+1));
+		if (!inet_ntop(AF_INET6, a.ip6, ip, sizeof(ip))) {
+			return "";
 		}
-	}
-
-	//this is the wrong way to test. a server name may start with a number.
-	if (copy[0] >= '0' && copy[0] <= '9')
-	{
-		//this is the wrong way to test. a server name may start with a number.
-		*(int *)&((struct sockaddr_in *)sadr)->sin_addr = inet_addr(copy);
+		if (a.scope_id) {
+			snprintf(text, sizeof(s[0]), "%s%%%u", ip, a.scope_id);
+		}
+		else {
+			strlcpy(text, ip, sizeof(s[0]));
+		}
 	}
 	else {
-		if (!(h = gethostbyname(copy))) {
-			return false;
-		}
-
-		if (h->h_addrtype != AF_INET) {
-			return false;
-		}
-
-		*(int *)&((struct sockaddr_in *)sadr)->sin_addr = *(int *)h->h_addr_list[0];
+		snprintf(text, sizeof(s[0]), "%u.%u.%u.%u", a.ip[0], a.ip[1], a.ip[2], a.ip[3]);
 	}
-
-	return true;
+	return text;
 }
 
-qbool NET_StringToAdr (const char *s, netadr_t *a)
+char *NET_AdrToString (const netadr_t a)
 {
-	struct sockaddr_storage sadr;
+	static NET_THREAD_LOCAL char s[MAX_STRINGS][NET_ADDRSTRLEN];
+	static NET_THREAD_LOCAL int idx;
+	char *text = s[idx++];
+	const char *ip = NET_BaseAdrToString(a);
 
+	if (idx == MAX_STRINGS) {
+		idx = 0;
+	}
+	if (a.type == NA_LOOPBACK) {
+		return "loopback";
+	}
+	snprintf(text, sizeof(s[0]), a.type == NA_IPV6 ? "[%s]:%u" : "%s:%u", ip, ntohs(a.port));
+	return text;
+}
+
+static int NET_ResolveAddresses(const char *s, netadr_t *out, int capacity, int family, int socktype, int flags)
+{
+	char host[256];
+	size_t length;
+	char *address = host;
+	char *port = NULL;
+	char *split;
+	struct addrinfo hints = {0}, *results;
+	const struct addrinfo *result;
+	const netadrtype_t types[] = {NA_IP, NA_IPV6};
+	size_t pass;
+	int count = 0;
+
+	length = strlcpy(host, s, sizeof(host));
+	if (length >= sizeof(host)) {
+		return 0;
+	}
+	// Server list files may have CRLF line endings.
+	while (length && isspace((unsigned char)host[length - 1])) {
+		host[--length] = 0;
+	}
+
+	if (host[0] == '[') {
+		split = strchr(host, ']');
+		if (!split || (split[1] && split[1] != ':') || family == AF_INET) {
+			return 0;
+		}
+		*split = 0;
+		address++;
+		port = split[1] ? split + 2 : NULL;
+		flags |= AI_NUMERICHOST;
+	}
+	else if ((split = strchr(host, ':')) && !strchr(split + 1, ':')) {
+		*split = 0;
+		port = split + 1;
+	}
+
+	if (!*address || (port && (!*port || strspn(port, "0123456789") != strlen(port) ||
+	                         strtoul(port, NULL, 10) > 65535))) {
+		return 0;
+	}
+
+	hints.ai_family = family;
+	hints.ai_socktype = socktype;
+	hints.ai_flags = AI_NUMERICSERV | flags;
+	if (getaddrinfo(address, port, &hints, &results)) {
+		return 0;
+	}
+
+	// Keep IPv4 preferred for callers that ask for just one address.
+	for (pass = 0; pass < sizeof(types) / sizeof(types[0]) && count < capacity; pass++) {
+		for (result = results; result && count < capacity; result = result->ai_next) {
+			struct sockaddr_storage storage = {0};
+			netadr_t adr;
+
+			if ((result->ai_family != AF_INET && result->ai_family != AF_INET6) ||
+			    result->ai_addrlen > sizeof(storage)) {
+				continue;
+			}
+			memcpy(&storage, result->ai_addr, result->ai_addrlen);
+			SockadrToNetadr(&storage, &adr);
+			if (adr.type == types[pass] && !NET_AdrInList(adr, out, count))
+				out[count++] = adr;
+		}
+	}
+	freeaddrinfo(results);
+	return count;
+}
+
+static qbool NET_ResolveAddress(const char *s, netadr_t *a, int family, int socktype)
+{
 #ifndef SERVERONLY
 	if (!strcmp(s, "local")) {
-		memset(a, 0, sizeof(*a));
-		a->type = NA_LOOPBACK;
+		*a = (netadr_t){.type = NA_LOOPBACK};
 		return true;
 	}
 #endif
-
-	if (!NET_StringToSockaddr (s, &sadr))
-		return false;
-
-	SockadrToNetadr (&sadr, a);
-
-	return true;
+	return NET_ResolveAddresses(s, a, 1, family, socktype, 0) != 0;
 }
+
+int NET_StringToAdrList(const char *s, netadr_t *out, int capacity)
+{
+	return NET_ResolveAddresses(s, out, capacity, AF_UNSPEC, SOCK_DGRAM, 0);
+}
+
+qbool NET_StringToAdr(const char *s, netadr_t *a)
+{
+	return NET_ResolveAddress(s, a, AF_INET, SOCK_DGRAM);
+}
+
+qbool NET_StringToTCPAdr(const char *s, netadr_t *a)
+{
+	return NET_ResolveAddress(s, a, AF_UNSPEC, SOCK_STREAM);
+}
+
+qbool NET_ParseNumericAdr(const char *s, netadr_t *a)
+{
+	return NET_ResolveAddresses(s, a, 1, AF_UNSPEC, SOCK_DGRAM, AI_NUMERICHOST) != 0;
+}
+
+#ifndef SERVERONLY
+qbool NET_StringToGameAdr(const char *s, netadr_t *a)
+{
+	int family = udp6_sockets[NS_CLIENT] == INVALID_SOCKET ? AF_INET : AF_UNSPEC;
+
+	return NET_ResolveAddress(s, a, family, SOCK_DGRAM);
+}
+#endif
 
 /*
 =============================================================================
@@ -513,7 +701,7 @@ void NET_ClearLoopback (void)
 //
 
 // allocate, may link it in, if requested
-svtcpstream_t *sv_tcp_connection_new(int sock, netadr_t from, char *buf, int buf_len, qbool link)
+svtcpstream_t *sv_tcp_connection_new(socket_t sock, netadr_t from, char *buf, int buf_len, qbool link)
 {
 	svtcpstream_t *st = NULL;
 
@@ -588,18 +776,96 @@ int sv_tcp_connection_count(void)
 
 //=============================================================================
 
-qbool NET_GetUDPPacket (netsrc_t netsrc, netadr_t *from_adr, sizebuf_t *message)
+#ifdef _WIN32
+typedef WSACMSGHDR net_cmsghdr_t;
+#define NET_CMSG_LEN WSA_CMSG_LEN
+#define NET_CMSG_SPACE WSA_CMSG_SPACE
+#define NET_CMSG_FIRSTHDR WSA_CMSG_FIRSTHDR
+#define NET_CMSG_NXTHDR WSA_CMSG_NXTHDR
+#define NET_CMSG_DATA WSA_CMSG_DATA
+#else
+typedef struct cmsghdr net_cmsghdr_t;
+#define NET_CMSG_LEN CMSG_LEN
+#define NET_CMSG_SPACE CMSG_SPACE
+#define NET_CMSG_FIRSTHDR CMSG_FIRSTHDR
+#define NET_CMSG_NXTHDR CMSG_NXTHDR
+#define NET_CMSG_DATA CMSG_DATA
+#endif
+
+typedef union {
+	net_cmsghdr_t alignment;
+	unsigned char data[NET_CMSG_SPACE(sizeof(struct in6_pktinfo))];
+} net_pktinfo_control_t;
+
+static int NET_RecvIPv6Packet(socket_t socket, sizebuf_t *message, struct sockaddr_storage *from,
+                             struct in6_pktinfo *pktinfo)
+{
+	net_pktinfo_control_t control;
+	net_cmsghdr_t *cmsg;
+	int received;
+	int flags;
+#ifdef _WIN32
+	WSABUF payload = { (ULONG)message->maxsize, (char *)message->data };
+	WSAMSG msg = {0};
+	DWORD bytes;
+
+	msg.name = (struct sockaddr *)from;
+	msg.namelen = sizeof(*from);
+	msg.lpBuffers = &payload;
+	msg.dwBufferCount = 1;
+	msg.Control.buf = (char *)control.data;
+	msg.Control.len = sizeof(control.data);
+	if (net_wsarecvmsg(socket, &msg, &bytes, NULL, NULL) == SOCKET_ERROR) {
+		return SOCKET_ERROR;
+	}
+	received = (int)bytes;
+	flags = (int)msg.dwFlags;
+#else
+	struct iovec payload = { message->data, (size_t)message->maxsize };
+	struct msghdr msg = {0};
+
+	msg.msg_name = from;
+	msg.msg_namelen = sizeof(*from);
+	msg.msg_iov = &payload;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control.data;
+	msg.msg_controllen = sizeof(control.data);
+	received = (int)recvmsg(socket, &msg, 0);
+	if (received == SOCKET_ERROR) {
+		return SOCKET_ERROR;
+	}
+	flags = msg.msg_flags;
+#endif
+
+	if (!(flags & MSG_CTRUNC)) {
+		for (cmsg = NET_CMSG_FIRSTHDR(&msg); cmsg; cmsg = NET_CMSG_NXTHDR(&msg, cmsg)) {
+			if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO &&
+			    cmsg->cmsg_len >= NET_CMSG_LEN(sizeof(*pktinfo))) {
+				memcpy(pktinfo, NET_CMSG_DATA(cmsg), sizeof(*pktinfo));
+				break;
+			}
+		}
+	}
+	return received;
+}
+
+static qbool NET_ReadUDPPacket (socket_t socket, netadr_t *from_adr, sizebuf_t *message)
 {
 	int ret, err;
 	struct sockaddr_storage from = {0};
-	socklen_t fromlen;
-	int socket = NET_GetSocket(netsrc, false);
+	struct in6_pktinfo pktinfo = {0};
 
 	if (socket == INVALID_SOCKET)
 		return false;
 
-	fromlen = sizeof(from);
-	ret = recvfrom (socket, (char *)message->data, message->maxsize, 0, (struct sockaddr *)&from, &fromlen);
+	if (udp6_server_pktinfo && socket == udp6_sockets[NS_SERVER]) {
+		ret = NET_RecvIPv6Packet(socket, message, &from, &pktinfo);
+	}
+	else {
+		socklen_t fromlen = sizeof(from);
+
+		ret = recvfrom(socket, (char *)message->data, message->maxsize, 0, (struct sockaddr *)&from, &fromlen);
+	}
 	SockadrToNetadr (&from, from_adr);
 
 	if (ret == -1)
@@ -621,7 +887,7 @@ qbool NET_GetUDPPacket (netsrc_t netsrc, netadr_t *from_adr, sizebuf_t *message)
 			return false;
 		}
 
-		Con_Printf ("NET_GetPacket: recvfrom: (%i): %s\n", err, strerror(err));
+		Con_Printf ("NET_GetPacket: UDP receive failed: (%i): %s\n", err, strerror(err));
 		return false;
 	}
 
@@ -631,9 +897,30 @@ qbool NET_GetUDPPacket (netsrc_t netsrc, netadr_t *from_adr, sizebuf_t *message)
 		return false;
 	}
 
+	if (from_adr->type == NA_IPV6 && pktinfo.ipi6_ifindex && !IN6_IS_ADDR_MULTICAST(&pktinfo.ipi6_addr)) {
+		// Copy the reply source with the peer address, including when it is saved in a netchan.
+		from_adr->reply_ip6 = pktinfo.ipi6_addr;
+		from_adr->reply_ifindex = pktinfo.ipi6_ifindex;
+	}
 	message->cursize = ret;
 
 	return ret;
+}
+
+static qbool NET_GetUDPPacket (netsrc_t netsrc, netadr_t *from, sizebuf_t *message)
+{
+	static qbool prefer_ipv6[2];
+	socket_t ipv4 = NET_GetIPv4Socket(netsrc);
+	socket_t ipv6 = udp6_sockets[netsrc];
+
+	if (ipv6 == INVALID_SOCKET) {
+		return NET_ReadUDPPacket(ipv4, from, message);
+	}
+	if (NET_ReadUDPPacket(prefer_ipv6[netsrc] ? ipv6 : ipv4, from, message)) {
+		prefer_ipv6[netsrc] = !prefer_ipv6[netsrc];
+		return true;
+	}
+	return NET_ReadUDPPacket(prefer_ipv6[netsrc] ? ipv4 : ipv6, from, message);
 }
 
 #ifndef SERVERONLY
@@ -833,8 +1120,11 @@ qbool NET_GetTCPPacket_SV (netsrc_t netsrc, netadr_t *from, sizebuf_t *message)
 qbool NET_GetPacketEx (netsrc_t netsrc, qbool delay)
 {
 #ifndef SERVERONLY
-	if (delay)
-		return NET_PacketQueueRemove(&delay_queue_get, &net_message, &net_from);
+	if (delay) {
+		// Browser replies and other undelayed traffic must bypass game packets.
+		return NET_PacketQueueRemove(&delay_queue_ready, &net_message, &net_from)
+			|| NET_PacketQueueRemove(&delay_queue_get, &net_message, &net_from);
+	}
 #endif
 
 #ifndef SERVERONLY
@@ -865,7 +1155,7 @@ qbool NET_GetPacket (netsrc_t netsrc)
 #ifdef SERVERONLY
 	qbool delay = false;
 #else
-	qbool delay = (netsrc == NS_CLIENT && (cl_delay_packet.integer || cl_delay_packet_target.integer));
+	qbool delay = (netsrc == NS_CLIENT && cl_ping.integer);
 #endif
 
 	return NET_GetPacketEx (netsrc, delay);
@@ -954,26 +1244,82 @@ qbool NET_SendTCPPacket_SV (netsrc_t netsrc, int length, void *data, netadr_t to
 }
 #endif
 
+static int NET_SendIPv6Packet(socket_t socket, int length, void *data, struct sockaddr_storage *addr,
+                              socklen_t addrlen, const netadr_t *to)
+{
+	net_pktinfo_control_t control = {0};
+	net_cmsghdr_t *cmsg;
+	struct in6_pktinfo pktinfo = {0};
+#ifdef _WIN32
+	WSABUF payload = { (ULONG)length, (char *)data };
+	WSAMSG msg = {0};
+	DWORD bytes;
+
+	msg.name = (struct sockaddr *)addr;
+	msg.namelen = addrlen;
+	msg.lpBuffers = &payload;
+	msg.dwBufferCount = 1;
+	msg.Control.buf = (char *)control.data;
+	msg.Control.len = sizeof(control.data);
+#else
+	struct iovec payload = { data, (size_t)length };
+	struct msghdr msg = {0};
+
+	msg.msg_name = addr;
+	msg.msg_namelen = addrlen;
+	msg.msg_iov = &payload;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control.data;
+	msg.msg_controllen = sizeof(control.data);
+#endif
+
+	cmsg = NET_CMSG_FIRSTHDR(&msg);
+	cmsg->cmsg_level = IPPROTO_IPV6;
+	cmsg->cmsg_type = IPV6_PKTINFO;
+	cmsg->cmsg_len = NET_CMSG_LEN(sizeof(pktinfo));
+	pktinfo.ipi6_addr = to->reply_ip6;
+	// A link-local source needs its zone. For global addresses let the routing table pick the interface.
+	if (IN6_IS_ADDR_LINKLOCAL(&to->reply_ip6)) {
+		pktinfo.ipi6_ifindex = to->reply_ifindex;
+	}
+	memcpy(NET_CMSG_DATA(cmsg), &pktinfo, sizeof(pktinfo));
+
+#ifdef _WIN32
+	if (WSASendMsg(socket, &msg, 0, &bytes, NULL, NULL) == SOCKET_ERROR) {
+		return SOCKET_ERROR;
+	}
+	return (int)bytes;
+#else
+	return (int)sendmsg(socket, &msg, 0);
+#endif
+}
+
 qbool NET_SendUDPPacket (netsrc_t netsrc, int length, void *data, netadr_t to)
 {
 	struct sockaddr_storage addr;
+	socklen_t addrlen;
 	int ret;
-	int socket = NET_GetSocket(netsrc, false);
+	socket_t socket = to.type == NA_IPV6 ? udp6_sockets[netsrc] : NET_GetIPv4Socket(netsrc);
 
 	if (socket == INVALID_SOCKET)
 		return false;
 
-	NetadrToSockadr (&to, &addr);
-
-	ret = sendto (socket, data, length, 0, (struct sockaddr *)&addr, sizeof(struct sockaddr_in));
+	addrlen = NetadrToSockadr(&to, &addr);
+	if (netsrc == NS_SERVER && to.type == NA_IPV6 && to.reply_ifindex) {
+		ret = NET_SendIPv6Packet(socket, length, data, &addr, addrlen, &to);
+	}
+	else {
+		ret = sendto(socket, data, length, 0, (struct sockaddr *)&addr, addrlen);
+	}
 	if (ret == -1)
 	{
 		int err = qerrno;
 
-		if (err == EWOULDBLOCK || err == ECONNREFUSED || err == EADDRNOTAVAIL)
+		if (err == EWOULDBLOCK || err == ECONNREFUSED || err == EADDRNOTAVAIL || err == ENOBUFS)
 			; // nothing
 		else
-			Con_Printf ("NET_SendPacket: sendto: (%i): %s %i\n", err, strerror(err), socket);
+			Con_Printf ("NET_SendPacket: UDP send: (%i): %s %llu\n", err, strerror(err), (unsigned long long)socket);
+		return false;
 	}
 
 	return true;
@@ -982,10 +1328,18 @@ qbool NET_SendUDPPacket (netsrc_t netsrc, int length, void *data, netadr_t to)
 void NET_SendPacketEx (netsrc_t netsrc, int length, void *data, netadr_t to, qbool delay)
 {
 #ifndef SERVERONLY
-	if (delay)
-	{
-		NET_PacketQueueAdd (&delay_queue_send, data, length, to);
-		return;
+	if (delay && NET_ShouldDelayPacket(data, length, to)) {
+		double now = Sys_DoubleTime();
+		double ms_delay = NET_PacketDelay(true, data, now);
+
+		// Preserve command order, but send immediately when no delay is needed.
+		if (ms_delay > 0 || delay_queue_send.count) {
+			NET_PacketQueueAdd(&delay_queue_send, data, length, to, now + 0.001 * ms_delay);
+			return;
+		}
+	}
+	if (netsrc == NS_CLIENT && NET_ShouldDelayPacket(data, length, to)) {
+		NET_PacketSent(data, Sys_DoubleTime());
 	}
 #endif
 
@@ -1017,7 +1371,7 @@ void NET_SendPacket (netsrc_t netsrc, int length, void *data, netadr_t to)
 #ifdef SERVERONLY
 	qbool delay = false;
 #else
-	qbool delay = (netsrc == NS_CLIENT && cl_delay_packet.integer);
+	qbool delay = (netsrc == NS_CLIENT && cl_ping.integer);
 #endif
 
 	NET_SendPacketEx (netsrc, length, data, to, delay);
@@ -1055,7 +1409,7 @@ qbool CL_UnqueOutputPacket(qbool sendall)
 
 //=============================================================================
 
-qbool TCP_Set_KEEPALIVE(int sock)
+qbool TCP_Set_KEEPALIVE(socket_t sock)
 {
 	int		iOptVal = 1;
 
@@ -1103,17 +1457,19 @@ qbool TCP_Set_KEEPALIVE(int sock)
 	return true;
 }
 
-int TCP_OpenStream(netadr_t remoteaddr)
+socket_t TCP_OpenStream (netadr_t remoteaddr)
 {
 	unsigned long _true = true;
-	int newsocket;
-	int temp;
+	socket_t newsocket;
+	socklen_t address_size;
 	struct sockaddr_storage qs;
 
-	NetadrToSockadr(&remoteaddr, &qs);
-	temp = sizeof(struct sockaddr_in);
+	if (remoteaddr.type != NA_IP && remoteaddr.type != NA_IPV6) {
+		return INVALID_SOCKET;
+	}
+	address_size = NetadrToSockadr(&remoteaddr, &qs);
 
-	if ((newsocket = socket(((struct sockaddr_in*)&qs)->sin_family, SOCK_STREAM, IPPROTO_TCP)) == INVALID_SOCKET) {
+	if ((newsocket = socket(qs.ss_family, SOCK_STREAM, IPPROTO_TCP)) == INVALID_SOCKET) {
 		Con_Printf("TCP_OpenStream: socket: (%i): %s\n", qerrno, strerror(qerrno));
 		return INVALID_SOCKET;
 	}
@@ -1133,19 +1489,24 @@ int TCP_OpenStream(netadr_t remoteaddr)
 		return INVALID_SOCKET;
 	}
 
-	if (connect (newsocket, (struct sockaddr *)&qs, temp) == INVALID_SOCKET) {
+	if (connect (newsocket, (struct sockaddr *)&qs, address_size) == SOCKET_ERROR) {
 		// Socket is non-blocking, so check if the error is just because it would block
 		if (qerrno == EZ_TCP_WOULDBLOCK) {
 			struct timeval t;
 			fd_set socket_set;
+			int timeout = bound(MIN_TCP_TIMEOUT, Q_atoi(net_tcp_timeout.string), MAX_TCP_TIMEOUT);
 
-			t.tv_sec = bound(MIN_TCP_TIMEOUT, net_tcp_timeout.integer, MAX_TCP_TIMEOUT) / 1000;
-			t.tv_usec = (bound(MIN_TCP_TIMEOUT, net_tcp_timeout.integer, MAX_TCP_TIMEOUT) % 1000) * 1000;
+			t.tv_sec = timeout / 1000;
+			t.tv_usec = (timeout % 1000) * 1000;
 
 			FD_ZERO(&socket_set);
 			FD_SET(newsocket, &socket_set);
 
+#ifdef _WIN32
+			if (select(0, NULL, &socket_set, NULL, &t) <= 0) {
+#else
 			if (select(newsocket + 1, NULL, &socket_set, NULL, &t) <= 0) {
+#endif
 				Con_Printf("TCP_OpenStream: connection timeout\n");
 				closesocket(newsocket);
 				return INVALID_SOCKET;
@@ -1176,17 +1537,51 @@ int TCP_OpenStream(netadr_t remoteaddr)
 	return newsocket;
 }
 
-int TCP_OpenListenSocket (unsigned short int port)
+#ifndef CLIENTONLY
+static socket_t TCP_OpenListenSocket(socket_t game_socket, unsigned short port)
 {
-	int newsocket;
-	struct sockaddr_in address = { 0 };
+	socket_t newsocket;
+	struct sockaddr_storage address = {0};
+	socklen_t address_size = sizeof(address);
 	unsigned long nonblocking = true;
-	int i;
+	int ipv6_only = 1;
 
-	if ((newsocket = socket (PF_INET, SOCK_STREAM, IPPROTO_TCP)) == INVALID_SOCKET) {
+	// Match the game socket's interface and scope, and use the QTV port.
+	if (getsockname(game_socket, (struct sockaddr *)&address, &address_size) == SOCKET_ERROR) {
+		Con_Printf("TCP_OpenListenSocket: getsockname: %d\n", qerrno);
+		return INVALID_SOCKET;
+	}
+	if (address.ss_family == AF_INET6) {
+		((struct sockaddr_in6 *)&address)->sin6_port = htons(port);
+	}
+	else {
+		((struct sockaddr_in *)&address)->sin_port = htons(port);
+	}
+
+	if ((newsocket = Sys_OpenSocket(address.ss_family, SOCK_STREAM, IPPROTO_TCP)) == INVALID_SOCKET) {
 		Con_Printf ("TCP_OpenListenSocket: socket: (%i): %s\n", qerrno, strerror(qerrno));
 		return INVALID_SOCKET;
 	}
+
+	if (address.ss_family == AF_INET6 &&
+	    setsockopt(newsocket, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&ipv6_only, sizeof(ipv6_only)) == SOCKET_ERROR) {
+		Con_Printf("TCP_OpenListenSocket: IPV6_V6ONLY: %d\n", qerrno);
+		closesocket(newsocket);
+		return INVALID_SOCKET;
+	}
+
+#if defined(SERVERONLY) && !defined(_WIN32)
+	{
+		int reuse = 1;
+
+		// A restarted server must be able to listen while old QTV sockets are in TIME_WAIT.
+		if (setsockopt(newsocket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1) {
+			Con_Printf("TCP_OpenListenSocket: SO_REUSEADDR: (%i): %s\n", qerrno, strerror(qerrno));
+			closesocket(newsocket);
+			return INVALID_SOCKET;
+		}
+	}
+#endif
 
 #ifndef _WIN32
 	if ((fcntl (newsocket, F_SETFL, O_NONBLOCK)) == -1) { // O'Rly?! @@@
@@ -1202,34 +1597,13 @@ int TCP_OpenListenSocket (unsigned short int port)
 		return INVALID_SOCKET;
 	}
 
-#ifdef __APPLE__
-	address.sin_len = sizeof(address); // apple are special...
-#endif
-	address.sin_family = AF_INET;
-
-	// check for interface binding option
-	if ((i = COM_CheckParm(cmdline_param_net_ipaddress)) != 0 && i < COM_Argc()) {
-		address.sin_addr.s_addr = inet_addr(COM_Argv(i+1));
-		Con_DPrintf ("Binding to IP Interface Address of %s\n", inet_ntoa(address.sin_addr));
-	}
-	else {
-		address.sin_addr.s_addr = INADDR_ANY;
-	}
-	
-	if (port == PORT_ANY) {
-		address.sin_port = 0;
-	}
-	else {
-		address.sin_port = htons(port);
-	}
-
-	if (bind (newsocket, (void *)&address, sizeof(address)) == -1) {
+	if (bind(newsocket, (const struct sockaddr *)&address, address_size) == SOCKET_ERROR) {
 		Con_Printf ("TCP_OpenListenSocket: bind: (%i): %s\n", qerrno, strerror(qerrno));
 		closesocket(newsocket);
 		return INVALID_SOCKET;
 	}
 
-	if (listen (newsocket, TCP_LISTEN_BACKLOG) == INVALID_SOCKET) {
+	if (listen (newsocket, TCP_LISTEN_BACKLOG) == SOCKET_ERROR) {
 		Con_Printf ("TCP_OpenListenSocket: listen: (%i): %s\n", qerrno, strerror(qerrno));
 		closesocket(newsocket);
 		return INVALID_SOCKET;
@@ -1243,58 +1617,187 @@ int TCP_OpenListenSocket (unsigned short int port)
 
 	return newsocket;
 }
+#endif
 
-int UDP_OpenSocket (unsigned short int port)
+static socket_t UDP_BindSocket(const struct sockaddr *address, socklen_t address_size, qbool optional)
 {
-	int newsocket;
-	struct sockaddr_in address;
-	unsigned long _true = true;
-	int i;
+	socket_t socket = Sys_OpenSocket(address->sa_family, SOCK_DGRAM, IPPROTO_UDP);
+	int ipv6_only = 1;
+#ifdef _WIN32
+	unsigned long nonblocking = 1;
+#endif
 
-	if ((newsocket = socket (PF_INET, SOCK_DGRAM, IPPROTO_UDP)) == INVALID_SOCKET) {
-		Con_Printf ("UDP_OpenSocket: socket: (%i): %s\n", qerrno, strerror(qerrno));
+	if (socket == INVALID_SOCKET) {
+		if (!optional) {
+			Con_Printf("UDP socket: %d\n", qerrno);
+		}
+		return INVALID_SOCKET;
+	}
+
+	if (address->sa_family == AF_INET6 &&
+	    setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&ipv6_only, sizeof(ipv6_only)) == SOCKET_ERROR) {
+		if (!optional) {
+			Con_Printf("UDP IPV6_V6ONLY: %d\n", qerrno);
+		}
+		closesocket(socket);
+		return INVALID_SOCKET;
+	}
+
+	#ifdef _WIN32
+	if (ioctlsocket(socket, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+#else
+	if (fcntl(socket, F_SETFL, O_NONBLOCK) == SOCKET_ERROR) {
+#endif
+		if (!optional) {
+			Con_Printf("UDP nonblocking setup: %d\n", qerrno);
+		}
+		closesocket(socket);
+		return INVALID_SOCKET;
+	}
+
+	if (bind(socket, address, address_size) == SOCKET_ERROR) {
+		if (!optional) {
+			Con_Printf("UDP bind: %d\n", qerrno);
+		}
+		closesocket(socket);
+		return INVALID_SOCKET;
+	}
+	return socket;
+}
+
+socket_t UDP_OpenSocket(unsigned short port)
+{
+	struct sockaddr_in address = {0};
+	int i = COM_CheckParm(NET_IP_ARGUMENT);
+
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = i && i + 1 < COM_Argc() ? inet_addr(COM_Argv(i + 1)) : INADDR_ANY;
+	address.sin_port = port == PORT_ANY ? 0 : htons(port);
+	return UDP_BindSocket((const struct sockaddr *)&address, sizeof(address), false);
+}
+
+static qbool NET_IPv6BindAddress(int ip6, netadr_t *address)
+{
+	*address = (netadr_t){.type = NA_IPV6};
+	return !ip6 || (ip6 + 1 < COM_Argc() && COM_Argv(ip6 + 1)[0] != '[' && strchr(COM_Argv(ip6 + 1), ':') &&
+	                NET_ResolveAddress(COM_Argv(ip6 + 1), address, AF_INET6, SOCK_DGRAM) &&
+	                address->type == NA_IPV6 && !address->port);
+}
+
+#ifndef SERVERONLY
+socket_t UDP_OpenSocketForFamily(int family, unsigned short port)
+{
+	socket_t sock;
+
+	if (family == AF_INET) {
+		sock = UDP_OpenSocket(port);
+	}
+	else if (family == AF_INET6) {
+		netadr_t bind_address;
+		struct sockaddr_storage address;
+		socklen_t size;
+		int ip6 = COM_CheckParm(cmdline_param_net_ip6address);
+
+		if ((!ip6 && COM_CheckParm(NET_IP_ARGUMENT)) || !NET_IPv6BindAddress(ip6, &bind_address))
+			return INVALID_SOCKET;
+		bind_address.port = port == PORT_ANY ? 0 : htons(port);
+		size = NetadrToSockadr(&bind_address, &address);
+		sock = UDP_BindSocket((const struct sockaddr *)&address, size, !ip6);
+	}
+	else {
 		return INVALID_SOCKET;
 	}
 
 #ifndef _WIN32
-	if ((fcntl (newsocket, F_SETFL, O_NONBLOCK)) == -1) { // O'Rly?! @@@
-		Con_Printf ("UDP_OpenSocket: fcntl: (%i): %s\n", qerrno, strerror(qerrno));
-		closesocket(newsocket);
+	// Browser queries wait on this descriptor with select().
+	if (sock >= FD_SETSIZE) {
+		closesocket(sock);
 		return INVALID_SOCKET;
 	}
 #endif
+	return sock;
+}
+#endif
 
-	if (ioctlsocket (newsocket, FIONBIO, &_true) == -1) { // make asynchronous
-		Con_Printf ("UDP_OpenSocket: ioctl: (%i): %s\n", qerrno, strerror(qerrno));
-		closesocket(newsocket);
-		return INVALID_SOCKET;
+static qbool NET_OpenGameUDP(unsigned short port, socket_t *ipv4, socket_t *ipv6)
+{
+	struct sockaddr_in bound_address;
+	socklen_t address_size = sizeof(bound_address);
+	netadr_t bind_address;
+	struct sockaddr_storage address;
+	int ip6 = COM_CheckParm(cmdline_param_net_ip6address);
+
+	*ipv4 = INVALID_SOCKET;
+	*ipv6 = INVALID_SOCKET;
+	if (!NET_IPv6BindAddress(ip6, &bind_address)) {
+		Con_Printf("-ip6 requires an IPv6 address without a port\n");
+		return false;
 	}
 
-	address.sin_family = AF_INET;
+	*ipv4 = UDP_OpenSocket(port);
+	if (*ipv4 == INVALID_SOCKET) {
+		return false;
+	}
+	// A configured IPv4 interface retains its IPv4-only behavior unless
+	// an IPv6 interface is also specified.
+	if (!ip6 && COM_CheckParm(NET_IP_ARGUMENT)) {
+		return true;
+	}
+	if (getsockname(*ipv4, (struct sockaddr *)&bound_address, &address_size) != SOCKET_ERROR) {
+		bind_address.port = bound_address.sin_port;
+		address_size = NetadrToSockadr(&bind_address, &address);
+		*ipv6 = UDP_BindSocket((const struct sockaddr *)&address, address_size, !ip6);
+	}
+	if (ip6 && *ipv6 == INVALID_SOCKET) {
+		Con_Printf("Couldn't bind IPv6 game socket to %s\n", NET_AdrToString(bind_address));
+		closesocket(*ipv4);
+		*ipv4 = INVALID_SOCKET;
+		return false;
+	}
+	return true;
+}
 
-	// check for interface binding option
-	if ((i = COM_CheckParm(cmdline_param_net_ipaddress)) != 0 && i < COM_Argc()) {
-		address.sin_addr.s_addr = inet_addr(COM_Argv(i+1));
-		Con_DPrintf ("Binding to IP Interface Address of %s\n", inet_ntoa(address.sin_addr));
+#ifndef CLIENTONLY
+qbool NET_GetServerIPv6Endpoint(const char *configured, netadr_t peer, netadr_t *endpoint)
+{
+	struct sockaddr_storage bound;
+	socklen_t bound_size = sizeof(bound);
+	struct in6_addr ip;
+	unsigned short port;
+
+	if (udp6_sockets[NS_SERVER] == INVALID_SOCKET ||
+	    getsockname(udp6_sockets[NS_SERVER], (struct sockaddr *)&bound, &bound_size) == SOCKET_ERROR) {
+		return false;
 	}
-	else {
-		address.sin_addr.s_addr = INADDR_ANY;
+	SockadrToNetadr(&bound, endpoint);
+	port = endpoint->port;
+	if (*configured && (!strchr(configured, ':') || strchr(configured, '%') ||
+	                    !NET_ResolveAddress(configured, endpoint, AF_INET6, SOCK_DGRAM))) {
+		return false;
+	}
+	if (endpoint->type != NA_IPV6 || endpoint->scope_id) {
+		return false;
 	}
 
-	if (port == PORT_ANY) {
-		address.sin_port = 0;
+	memcpy(&ip, endpoint->ip6, sizeof(ip));
+	// The server cannot tell the client which interface to use for a link-local address.
+	if (IN6_IS_ADDR_UNSPECIFIED(&ip) || IN6_IS_ADDR_MULTICAST(&ip) ||
+	    IN6_IS_ADDR_LINKLOCAL(&ip) || (IN6_IS_ADDR_LOOPBACK(&ip) && !NET_CompareBaseAdr(*endpoint, peer))) {
+		return false;
 	}
-	else {
-		address.sin_port = htons(port);
+	if (!endpoint->port) {
+		endpoint->port = port;
 	}
+	return true;
+}
+#endif
 
-	if (bind (newsocket, (void *)&address, sizeof(address)) == -1) {
-		Con_Printf ("UDP_OpenSocket: bind: (%i): %s\n", qerrno, strerror(qerrno));
-		closesocket(newsocket);
-		return INVALID_SOCKET;
+static void NET_CloseUDPSocket(socket_t *socket)
+{
+	if (*socket != INVALID_SOCKET) {
+		closesocket(*socket);
+		*socket = INVALID_SOCKET;
 	}
-
-	return newsocket;
 }
 
 qbool NET_Sleep(int msec, qbool stdinissocket)
@@ -1312,9 +1815,16 @@ qbool NET_Sleep(int msec, qbool stdinissocket)
 	}
 
 #ifndef CLIENTONLY
-	if (svs.socketip != INVALID_SOCKET) {
-		FD_SET(svs.socketip, &fdset); // network socket
-		maxfd = max(svs.socketip, maxfd);
+	socket_t sockets[] = {svs.socketip, udp6_sockets[NS_SERVER]};
+	size_t i;
+
+	for (i = 0; i < sizeof(sockets) / sizeof(sockets[0]); ++i) {
+		if (sockets[i] != INVALID_SOCKET) {
+			FD_SET(sockets[i], &fdset);
+#ifndef _WIN32
+			maxfd = max(sockets[i], maxfd);
+#endif
+		}
 	}
 #endif
 
@@ -1335,11 +1845,11 @@ qbool NET_Sleep(int msec, qbool stdinissocket)
 	return stdin_ready;
 }
 
-void NET_GetLocalAddress (int socket, netadr_t *out)
+void NET_GetLocalAddress (socket_t socket, netadr_t *out)
 {
 	char buff[512];
 	struct sockaddr_storage address;
-	size_t namelen;
+	socklen_t namelen;
 	netadr_t adr = {0};
 	qbool notvalid = false;
 
@@ -1351,9 +1861,10 @@ void NET_GetLocalAddress (int socket, netadr_t *out)
 		NET_StringToAdr ("127.0.0.1", &adr);
 
 	namelen = sizeof(address);
-	if (getsockname (socket, (struct sockaddr *)&address, (socklen_t *)&namelen) == -1) {
+	if (getsockname (socket, (struct sockaddr *)&address, &namelen) == -1) {
 		notvalid = true;
-		NET_StringToSockaddr("0.0.0.0", (struct sockaddr_storage *)&address);
+		memset(&address, 0, sizeof(address));
+		address.ss_family = AF_INET;
 //		Sys_Error ("NET_Init: getsockname:", strerror(qerrno));
 	}
 
@@ -1375,7 +1886,7 @@ void NET_Init (void)
 	WORD wVersionRequested;
 	int r;
 
-	wVersionRequested = MAKEWORD(1, 1);
+	wVersionRequested = MAKEWORD(2, 2);
 	r = WSAStartup (wVersionRequested, &winsockdata);
 	if (r)
 		Sys_Error ("Winsock initialization failed.");
@@ -1385,6 +1896,7 @@ void NET_Init (void)
 	SZ_Init (&net_message, net_message_buffer, sizeof(net_message_buffer));
 
 	Con_DPrintf("UDP Initialized\n");
+	Cvar_Register(&net_tcp_timeout);
 
 #ifndef SERVERONLY
 	cls.socketip = INVALID_SOCKET;
@@ -1393,7 +1905,6 @@ void NET_Init (void)
 // <--TCPCONNECT
 
 	Cvar_Register(&cl_net_clientport);
-	Cvar_Register(&net_tcp_timeout);
 
 	Cvar_Register(&cl_portpingprobe_delay);
 	Cvar_Register(&cl_portpingprobe_enable);
@@ -1401,16 +1912,13 @@ void NET_Init (void)
 	Cvar_Register(&cl_portpingprobe_port_probes);
 	NET_SetPortPingProbeStatus(PORTPINGPROBE_READY);
 
-	delay_queue_send.outgoing = true;
+	CL_ClearQueuedPackets();
 #endif
 
 #ifndef CLIENTONLY
 	Cvar_Register (&sv_local_addr);
 
 	svs.socketip = INVALID_SOCKET;
-// TCPCONNECT -->
-	svs.sockettcp = INVALID_SOCKET;
-// <--TCPCONNECT
 #endif
 
 #ifdef SERVERONLY
@@ -1428,6 +1936,7 @@ void NET_Shutdown (void)
 
 #ifndef SERVERONLY
 	NET_CloseClient();
+	CL_ClearQueuedPackets();
 #endif
 
 #ifdef _WIN32
@@ -1438,7 +1947,7 @@ void NET_Shutdown (void)
 #ifndef SERVERONLY
 static void cl_net_clientport_changed(cvar_t* var, char* value, qbool* cancel)
 {
-	int new_socket = INVALID_SOCKET;
+	socket_t new_socket, new_socket6;
 	int new_port = atoi(value);
 	qbool set_auto = false;
 
@@ -1450,7 +1959,7 @@ static void cl_net_clientport_changed(cvar_t* var, char* value, qbool* cancel)
 
 #ifndef CLIENTONLY
 	// FIXME: Technically this could be changed on the command line or dynamically allocated
-	//        no damage done if they do this when disconnected 
+	//        no damage done if they do this when disconnected
 	if (new_port == PORT_SERVER) {
 		*cancel = true;
 		Con_Printf("Port %i is reserved for the internal server.\n", new_port);
@@ -1465,31 +1974,17 @@ static void cl_net_clientport_changed(cvar_t* var, char* value, qbool* cancel)
 		return;
 	}
 
-	if (new_port > 0) {
-		new_socket = UDP_OpenSocket(new_port);
-
-		if (new_socket == INVALID_SOCKET) {
-			Con_Printf("Unable to open new socket on port %d\n", new_port);
-			*cancel = true;
-			return;
-		}
-	}
-	if (new_socket == INVALID_SOCKET) {
-		new_socket = UDP_OpenSocket(PORT_ANY);
-		set_auto = true;
-	}
-	
-	if (new_socket == INVALID_SOCKET) {
-		Con_Printf("Unable to open new socket\n");
+	set_auto = new_port <= 0;
+	if (!NET_OpenGameUDP(set_auto ? PORT_ANY : new_port, &new_socket, &new_socket6)) {
+		Con_Printf("Unable to open new client sockets for port %d\n", new_port);
 		*cancel = true;
 		return;
 	}
 
-	if (cls.socketip != INVALID_SOCKET) {
-		closesocket(cls.socketip);
-	}
-
+	NET_CloseUDPSocket(&cls.socketip);
+	NET_CloseUDPSocket(&udp6_sockets[NS_CLIENT]);
 	cls.socketip = new_socket;
+	udp6_sockets[NS_CLIENT] = new_socket6;
 	NET_GetLocalAddress(cls.socketip, &net_local_cl_ipadr);
 	if (set_auto) {
 		Com_Printf("Client port allocated: %i\n", ntohs(net_local_cl_ipadr.port));
@@ -1516,10 +2011,10 @@ void NET_InitClient(void)
 	}
 
 	if (cls.socketip == INVALID_SOCKET && port > 0)
-		cls.socketip = UDP_OpenSocket(port);
+		NET_OpenGameUDP(port, &cls.socketip, &udp6_sockets[NS_CLIENT]);
 
 	if (cls.socketip == INVALID_SOCKET) {
-		cls.socketip = UDP_OpenSocket(PORT_ANY); // any dynamic port
+		NET_OpenGameUDP(PORT_ANY, &cls.socketip, &udp6_sockets[NS_CLIENT]);
 		set_auto = true;
 	}
 
@@ -1547,10 +2042,8 @@ void NET_InitClient(void)
 
 void NET_CloseClient (void)
 {
-	if (cls.socketip != INVALID_SOCKET) {
-		closesocket(cls.socketip);
-		cls.socketip = INVALID_SOCKET;
-	}
+	NET_CloseUDPSocket(&cls.socketip);
+	NET_CloseUDPSocket(&udp6_sockets[NS_CLIENT]);
 
 // TCPCONNECT -->
 	// FIXME: is it OK? Probably we should send disconnect?
@@ -1563,51 +2056,117 @@ void NET_CloseClient (void)
 
 qbool CL_QueInputPacket(void)
 {
-	if (!NET_GetPacketEx(NS_CLIENT, false))
-		return false;
+	qbool queued = false;
 
-	return NET_PacketQueueAdd(&delay_queue_get, net_message.data, net_message.cursize, net_from);
+	while (NET_GetPacketEx(NS_CLIENT, false)) {
+		double now = Sys_DoubleTime();
+		qbool delay = NET_ShouldDelayPacket(net_message.data, net_message.cursize, net_from);
+		double ms_delay = delay ? NET_PacketDelay(false, net_message.data, now) : 0;
+
+		NET_PacketQueueAdd(delay ? &delay_queue_get : &delay_queue_ready,
+			net_message.data, net_message.cursize, net_from, now + 0.001 * ms_delay);
+		queued = true;
+	}
+	return queued;
+}
+
+static void CL_ResetPacketDelayTarget(void)
+{
+	delay_target_natural_latency_ms = -1;
+	delay_target_incoming_sequence = 0;
+	memset(delay_samples, 0, sizeof(delay_samples));
 }
 
 void CL_ClearQueuedPackets(void)
 {
+	Q_free(delay_queue_get.packets);
+	Q_free(delay_queue_send.packets);
+	Q_free(delay_queue_ready.packets);
 	memset(&delay_queue_get, 0, sizeof(delay_queue_get));
 	memset(&delay_queue_send, 0, sizeof(delay_queue_send));
-	delay_queue_send.outgoing = true;
+	memset(&delay_queue_ready, 0, sizeof(delay_queue_ready));
+	CL_ResetPacketDelayTarget();
 }
 #endif
 
 #ifndef CLIENTONLY
-//
-// Open server TCP port.
-// NOTE: Zero port will actually close already opened port.
-//
-void NET_InitServer_TCP(unsigned short int port)
+socket_t NET_GetTCPListenSocket(int index)
 {
-	// close socket first.
-	if (svs.sockettcp != INVALID_SOCKET)
-	{
+	return tcp_listeners[index];
+}
+
+qbool NET_HasTCPListenSocket(void)
+{
+	return tcp_listeners[0] != INVALID_SOCKET || tcp_listeners[1] != INVALID_SOCKET;
+}
+
+static socket_t NET_TCPGameSocket(int index)
+{
+	return index == 0 ? svs.socketip : udp6_sockets[NS_SERVER];
+}
+
+qbool NET_TCPListenSocketMissing(void)
+{
+	int i;
+
+	for (i = 0; i < NET_TCP_LISTENERS; i++) {
+		if (tcp_listeners[i] == INVALID_SOCKET && NET_TCPGameSocket(i) != INVALID_SOCKET) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void NET_OpenServer_TCP(unsigned short port)
+{
+	int i;
+
+	for (i = 0; i < NET_TCP_LISTENERS; i++) {
+		socket_t game_socket = NET_TCPGameSocket(i);
+
+		if (tcp_listeners[i] == INVALID_SOCKET && game_socket != INVALID_SOCKET) {
+			tcp_listeners[i] = TCP_OpenListenSocket(game_socket, port);
+			Con_Printf("%s server TCP port %u (IPv%d)\n",
+			           tcp_listeners[i] != INVALID_SOCKET ? "Opening" : "Failed to open",
+			           (unsigned int)port, i == 0 ? 4 : 6);
+		}
+	}
+}
+
+// Changing the port closes both listeners. A zero port disables them.
+void NET_InitServer_TCP(unsigned short port)
+{
+	int i;
+
+	if (NET_HasTCPListenSocket()) {
 		Con_Printf("Server TCP port closed\n");
-		closesocket(svs.sockettcp);
-		svs.sockettcp = INVALID_SOCKET;
-		net_local_sv_tcpipadr.type = NA_INVALID;
 	}
-
-	if (port)
-	{
-		svs.sockettcp = TCP_OpenListenSocket (port);
-
-		if (svs.sockettcp != INVALID_SOCKET)
-		{
-			// get local address.
-			NET_GetLocalAddress (svs.sockettcp, &net_local_sv_tcpipadr);
-			Con_Printf("Opening server TCP port %u\n", (unsigned int)port);
-		}
-		else
-		{
-			Con_Printf("Failed to open server TCP port %u\n", (unsigned int)port);
+	for (i = 0; i < NET_TCP_LISTENERS; i++) {
+		if (tcp_listeners[i] != INVALID_SOCKET) {
+			closesocket(tcp_listeners[i]);
+			tcp_listeners[i] = INVALID_SOCKET;
 		}
 	}
+	if (port) {
+		NET_OpenServer_TCP(port);
+	}
+}
+
+static qbool NET_EnableIPv6PacketInfo(socket_t socket)
+{
+	int enable = 1;
+#ifdef _WIN32
+	GUID recvmsg_id = WSAID_WSARECVMSG;
+	DWORD bytes;
+
+	if (WSAIoctl(socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &recvmsg_id, sizeof(recvmsg_id),
+	             &net_wsarecvmsg, sizeof(net_wsarecvmsg), &bytes, NULL, NULL) == SOCKET_ERROR) {
+		return false;
+	}
+	return setsockopt(socket, IPPROTO_IPV6, IPV6_PKTINFO, (const char *)&enable, sizeof(enable)) != SOCKET_ERROR;
+#else
+	return setsockopt(socket, IPPROTO_IPV6, IPV6_RECVPKTINFO, &enable, sizeof(enable)) != SOCKET_ERROR;
+#endif
 }
 
 void NET_InitServer (void)
@@ -1615,13 +2174,20 @@ void NET_InitServer (void)
 	int port = PORT_SERVER;
 	int p;
 
-	p = COM_CheckParm (cmdline_param_net_serverport);
+	p = COM_CheckParm (NET_SERVER_PORT_ARGUMENT);
 	if (p && p < COM_Argc()) {
 		port = atoi(COM_Argv(p+1));
 	}
 
 	if (svs.socketip == INVALID_SOCKET) {
-		svs.socketip = UDP_OpenSocket (port);
+		NET_OpenGameUDP(port, &svs.socketip, &udp6_sockets[NS_SERVER]);
+		if (udp6_sockets[NS_SERVER] != INVALID_SOCKET) {
+			udp6_server_pktinfo = NET_EnableIPv6PacketInfo(udp6_sockets[NS_SERVER]);
+			if (!udp6_server_pktinfo) {
+				Con_Printf("Couldn't enable IPv6 packet information (%d). Use -ip6 with a specific address on multi-address servers.\n",
+				           qerrno);
+			}
+		}
 	}
 
 	if (svs.socketip != INVALID_SOCKET) {
@@ -1650,10 +2216,9 @@ void NET_InitServer (void)
 
 void NET_CloseServer (void)
 {
-	if (svs.socketip != INVALID_SOCKET) {
-		closesocket(svs.socketip);
-		svs.socketip = INVALID_SOCKET;
-	}
+	NET_CloseUDPSocket(&svs.socketip);
+	NET_CloseUDPSocket(&udp6_sockets[NS_SERVER]);
+	udp6_server_pktinfo = false;
 
 	net_local_sv_ipadr.type = NA_LOOPBACK; // FIXME: why not NA_INVALID?
 
@@ -1663,6 +2228,7 @@ void NET_CloseServer (void)
 }
 #endif
 
+#ifndef SERVERONLY
 static void cl_portpingprobe_probes_changed(cvar_t *var, char *val, qbool *cancel)
 {
 	int probes = Q_atoi(val);
@@ -1691,7 +2257,8 @@ static double NET_PortPing(const struct sockaddr_in *srv_adr, const int probe_po
 	struct sockaddr_in cli_addr;
 	double start;
 	char buf;
-	int sock, ret = -1;
+	socket_t sock;
+	int ret = -1;
 #ifdef _WIN32
 	static int timeout_ms = -1;
 
@@ -1701,7 +2268,7 @@ static double NET_PortPing(const struct sockaddr_in *srv_adr, const int probe_po
 	}
 #endif
 
-	if ((sock = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
+	if ((sock = socket(AF_INET, SOCK_DGRAM, 0)) == INVALID_SOCKET)
 	{
 		Com_Printf("NET_PortPing: Unable to initialize socket\n");
 		return -1;
@@ -1873,9 +2440,15 @@ static int NET_PortPingProbeOrchestrator(void *data)
 	}
 
 	// Ensure that the target address is valid before we proceed.
-	if (!NET_StringToAdr(args->target_addr, &net_addr))
+	if (!NET_ResolveAddress(args->target_addr, &net_addr, AF_UNSPEC, SOCK_DGRAM))
 	{
 		Com_Printf("NET_PortPingProbeOrchestrator: Invalid address %s\n", args->target_addr);
+		goto cleanup;
+	}
+	// The source-port probe is IPv4-only. Connect normally to IPv6 servers.
+	if (net_addr.type == NA_IPV6) {
+		Cbuf_AddText(va("connect %s\n", args->original_addr));
+		status = PORTPINGPROBE_COMPLETED;
 		goto cleanup;
 	}
 	memset(&addr, 0, sizeof(addr));
@@ -1996,3 +2569,4 @@ int NET_GetPortPingProbeProgress(void)
 {
 	return ((float)SDL_AtomicGet(&portpingprobe_progress) / (cl_portpingprobe_probes.integer * cl_portpingprobe_port_probes.integer)) * 100;
 }
+#endif

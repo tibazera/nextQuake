@@ -146,15 +146,15 @@ static void VK_SpriteSetViewportScissor(VkCommandBuffer commandBuffer)
 	VK_InitialiseStructure(viewport);
 	viewport.x = 0.0f;
 	viewport.y = 0.0f;
-	viewport.width = (float)vk_options.swapChain.imageSize.width;
-	viewport.height = (float)vk_options.swapChain.imageSize.height;
+	viewport.width = (float)vk_options.swapChain.renderSize.width;
+	viewport.height = (float)vk_options.swapChain.renderSize.height;
 	viewport.minDepth = 0.0f;
 	viewport.maxDepth = 1.0f;
 
 	VK_InitialiseStructure(scissor);
 	scissor.offset.x = 0;
 	scissor.offset.y = 0;
-	scissor.extent = vk_options.swapChain.imageSize;
+	scissor.extent = vk_options.swapChain.renderSize;
 
 	vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 	vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
@@ -396,7 +396,7 @@ void VK_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float scale, vec
 		return;
 	}
 
-	vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, simpletexture, 0);
+	vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, simpletexture);
 	if (vert) {
 		R_Sprite3DRender(vert, origin, up, right, scale, -scale, -scale, scale, 1.0f, 1.0f, 0);
 	}
@@ -439,7 +439,7 @@ void VK_DrawSpriteModel(entity_t* e)
 		VectorCopy(vright, right);
 	}
 
-	vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, frame->gl_texturenum, 0);
+	vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, frame->gl_texturenum);
 	if (vert) {
 		R_Sprite3DRender(vert, e->origin, up, right, frame->up, frame->down, frame->left, frame->right, 1.0f, 1.0f, 0);
 	}

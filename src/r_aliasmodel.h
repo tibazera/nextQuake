@@ -13,7 +13,8 @@ void GLM_DrawAliasModelFrame(
 	texture_ref texture, qbool outline, int effects, int render_effects, float lerp_fraction
 );
 
-void* Mod_LoadAllSkins(model_t* loadmodel, int numskins, daliasskintype_t* pskintype);
+void Mod_CheckAliasData(const model_t* mod, const void* data, int count, size_t size, const byte* end);
+void* Mod_LoadAllSkins(model_t* loadmodel, int numskins, daliasskintype_t* pskintype, const byte* end);
 
 extern cvar_t gl_powerupshells_base1level, gl_powerupshells_base2level;
 extern cvar_t gl_powerupshells_effect1level, gl_powerupshells_effect2level;
@@ -39,6 +40,7 @@ extern texture_ref shelltexture;
 
 void GLC_StateBeginMD3Draw(float alpha, qbool textured, qbool weapon, qbool additive_pass);
 void R_StateBeginDrawAliasModel(const entity_t* e, aliashdr_t* paliashdr);
+qbool R_PointInsideModelBounds(entity_t* ent, vec3_t point);
 
 // gl_mesh.c
 void R_AliasModelPopulateVBO(model_t* mod, vbo_model_vert_t* aliasModelBuffer, int position);
@@ -54,6 +56,11 @@ void R_DrawAliasModel(entity_t *ent, qbool outline);
 
 qbool R_FilterEntity(entity_t* ent);
 qbool R_CullAliasModel(entity_t* ent, maliasframedesc_t* oldframe, maliasframedesc_t* frame);
+
+// Vulkan still lerps alias models along per-vertex directions
+#ifndef AM_VERTEX_NOLERP
+#define AM_VERTEX_NOLERP 1
+#endif
 
 void R_AliasModelPrepare(entity_t* ent, int framecount, int* frame1, int* frame2, float* lerpfrac, qbool* outline);
 int R_AliasFramePose(const maliasframedesc_t* frame);

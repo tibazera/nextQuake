@@ -29,6 +29,7 @@
 #include "common.h"
 #include "version.h"
 
+#ifndef SERVERONLY
 #include <jansson.h>
 #include <SDL_mutex.h>
 #include <SDL_thread.h>
@@ -44,8 +45,8 @@ static qbool version_refreshing = false;
 static SDL_mutex *version_mutex = NULL;
 
 static void VersionCheck_OnConfigChange(cvar_t *var, char *string, qbool *cancel);
-static cvar_t allow_update_check  = {"sys_update_check",  "1", CVAR_NONE, VersionCheck_OnConfigChange};
-
+static cvar_t allow_update_check  = {"sys_update_check",  "1", CVAR_NOTFROMSERVER, VersionCheck_OnConfigChange};
+#endif
 /*
 =======================
 CL_Version_f
@@ -168,7 +169,7 @@ char *VersionStringColour(void)
 {
 	static char str[64];
 
-	snprintf (str, sizeof(str), "&c1e1%s&r %s", VERSION_NUMBER, VERSION);
+	snprintf (str, sizeof(str), "&c6ff%s&r %s", VERSION_NUMBER, VERSION);
 
 	return str;
 }
@@ -182,6 +183,16 @@ char *VersionStringFull (void)
 	return str;
 }
 
+char *VersionHash (void)
+{
+	static char str[64];
+
+	snprintf (str, sizeof(str), "%s", VERSION);
+
+	return str;
+}
+
+#ifndef SERVERONLY
 typedef struct version_context_St
 {
 	char *buffer;
@@ -389,3 +400,4 @@ qbool VersionCheck_GetLatest(char dest[VERSION_MAX_LEN])
 
 	return VersionCheck_IsOutdated(dest);
 }
+#endif

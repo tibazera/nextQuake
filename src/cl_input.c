@@ -15,15 +15,22 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // cl.input.c  -- builds an intended movement command to send to the server
 
 #include "quakedef.h"
+#include "cl_session.h"
 #include "movie.h"
 #include "gl_model.h"
 #include "teamplay.h"
+#include "utils.h"
 #include "input.h"
+#include "keys.h"
 #include "pmove.h"		// PM_FLY etc
 #include "rulesets.h"
+#include "cl_easyaircontrol.h"
+#include "cl_mouseaccel.h"
 
 static void IN_AttackUp_CommonHide(void);
+void IN_SafeSwitch(void);
 
+cvar_t cl_autohop = { "cl_autohop", "0", 0, Rulesets_OnChange_cl_autohop };
 cvar_t cl_anglespeedkey = { "cl_anglespeedkey","1.5" };
 cvar_t cl_backspeed = { "cl_backspeed","400" };
 cvar_t cl_c2spps = { "cl_c2spps","0" };
@@ -31,14 +38,19 @@ cvar_t cl_c2sImpulseBackup = { "cl_c2sImpulseBackup","3" };
 cvar_t cl_c2sdupe = { "cl_c2sdupe", "0" };
 cvar_t cl_forwardspeed = { "cl_forwardspeed","400" };
 cvar_t cl_smartjump = { "cl_smartjump", "1" };
-cvar_t cl_iDrive = { "cl_iDrive", "0", 0, Rulesets_OnChange_cl_iDrive };
+cvar_t cl_socd = { "cl_socd", "1", 0, Rulesets_OnChange_cl_iDrive };
 cvar_t cl_movespeedkey = { "cl_movespeedkey","2.0" };
 cvar_t cl_nodelta = { "cl_nodelta","0" };
 cvar_t cl_pitchspeed = { "cl_pitchspeed","150" };
 cvar_t cl_upspeed = { "cl_upspeed","400" };
 cvar_t cl_safestrafe = {"cl_safestrafe", "0"};
+cvar_t cl_safestrafe_print = {"cl_safestrafe_print", "0"};
+cvar_t cl_safeswitch = {"cl_safeswitch", "0"};
+cvar_t cl_safeswitch_order = {"cl_safeswitch_order", ""};
 cvar_t cl_sidespeed = { "cl_sidespeed","400" };
+cvar_t cl_smartspawn = {"cl_smartspawn", "0"};
 cvar_t cl_yawspeed = { "cl_yawspeed","140" };
+cvar_t cl_delay_input = { "cl_delay_input", "0" };
 cvar_t cl_weaponhide = { "cl_weaponhide", "0" };
 cvar_t cl_weaponpreselect = { "cl_weaponpreselect", "0" };
 cvar_t cl_weaponforgetorder = { "cl_weaponforgetorder", "0" };
@@ -57,6 +69,37 @@ cvar_t m_accel = { "m_accel", "0" };
 cvar_t m_accel_offset = { "m_accel_offset", "0" };
 cvar_t m_accel_power = { "m_accel_power", "2" };
 cvar_t m_accel_senscap = { "m_accel_senscap", "0" };
+cvar_t m_accel_type = { "m_accel_type", "0" };
+cvar_t m_accel_legacy = { "m_accel_legacy", "0" };
+cvar_t m_accel_classic_offset = { "m_accel_classic_offset", "0" };
+cvar_t m_accel_classic_accel = { "m_accel_classic_accel", "0" };
+cvar_t m_accel_classic_exponent = { "m_accel_classic_exponent", "2.0" };
+cvar_t m_accel_classic_cap = { "m_accel_classic_cap", "0" };
+cvar_t m_accel_linear_offset = { "m_accel_linear_offset", "0" };
+cvar_t m_accel_linear_accel = { "m_accel_linear_accel", "0" };
+cvar_t m_accel_linear_cap = { "m_accel_linear_cap", "0" };
+cvar_t m_accel_natural_offset = { "m_accel_natural_offset", "0" };
+cvar_t m_accel_natural_accel = { "m_accel_natural_accel", "0" };
+cvar_t m_accel_natural_limit = { "m_accel_natural_limit", "2.0" };
+cvar_t m_accel_jump_input = { "m_accel_jump_input", "0" };
+cvar_t m_accel_jump_output = { "m_accel_jump_output", "2.0" };
+cvar_t m_accel_jump_smooth = { "m_accel_jump_smooth", "0.5" };
+cvar_t m_accel_sync_speed = { "m_accel_sync_speed", "6.0" };
+cvar_t m_accel_sync_motivity = { "m_accel_sync_motivity", "1.5" };
+cvar_t m_accel_sync_smooth = { "m_accel_sync_smooth", "0.5" };
+cvar_t m_accel_sync_gamma = { "m_accel_sync_gamma", "1.0" };
+cvar_t m_accel_sync_min = { "m_accel_sync_min", "0.1" };
+cvar_t m_accel_sync_max = { "m_accel_sync_max", "5.0" };
+cvar_t m_accel_power_scale = { "m_accel_power_scale", "1.0" };
+cvar_t m_accel_power_exponent = { "m_accel_power_exponent", "0.05" };
+cvar_t m_accel_power_offset = { "m_accel_power_offset", "0" };
+cvar_t m_accel_power_cap = { "m_accel_power_cap", "0" };
+cvar_t m_accel_custom_points = { "m_accel_custom_points", "", CVAR_NONE, OnChange_m_accel_custom_points };
+cvar_t m_accel_smooth = { "m_accel_smooth", "0" };
+cvar_t m_accel_smooth_halflife = { "m_accel_smooth_halflife", "0" };
+cvar_t m_accel_cap_type = { "m_accel_cap_type", "0" };
+cvar_t m_accel_distance_mode = { "m_accel_distance_mode", "0" };
+cvar_t m_showspeed = { "m_showspeed", "0" };
 
 #ifdef JSS_CAM
 cvar_t cam_zoomspeed = { "cam_zoomspeed", "300" };
@@ -64,6 +107,7 @@ cvar_t cam_zoomaccel = { "cam_zoomaccel", "2000" };
 #endif
 
 extern cvar_t cl_independentPhysics;
+extern cvar_t cl_easyaircontrol;
 extern qbool physframe;
 extern double physframetime;
 
@@ -89,10 +133,32 @@ state bit 2 is edge triggered on the down to up transition
 kbutton_t in_mlook, in_klook;
 kbutton_t in_left, in_right, in_forward, in_back;
 kbutton_t in_lookup, in_lookdown, in_moveleft, in_moveright;
-kbutton_t in_strafe, in_speed, in_use, in_jump, in_attack, in_attack2;
+kbutton_t in_strafe, in_speed, in_use, in_jump, in_autohop, in_attack, in_attack2;
+
+static int in_ar_weapon_orders[MAX_ANTIROLLOVER_LEVELS][MAXWEAPONS];
+static int in_ar_keycodes[MAX_ANTIROLLOVER_LEVELS];
+static int in_ar_count;
+
 kbutton_t in_up, in_down;
 
+
 int in_impulse;
+
+void CL_ClearSessionInput(void)
+{
+	extern int mx, my;
+	/* +mlook can be a persistent config setting rather than a held key. */
+	kbutton_t *buttons[] = { &in_klook, &in_left, &in_right,
+		&in_forward, &in_back, &in_lookup, &in_lookdown, &in_moveleft,
+		&in_moveright, &in_strafe, &in_speed, &in_use, &in_jump,
+		&in_autohop, &in_attack, &in_attack2, &in_up, &in_down };
+	int i;
+	for (i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i)
+		memset(buttons[i], 0, sizeof(*buttons[i]));
+	in_ar_count = 0;
+	in_impulse = 0;
+	mx = my = 0;
+}
 
 #define VOID_KEY (-1)
 #define NULL_KEY (-2)
@@ -262,7 +328,9 @@ void IN_AttackDown(void)
 {
 	int best;
 	if (cl_weaponpreselect.value && (best = IN_BestWeapon(false)))
+	{
 		in_impulse = best;
+	}
 
 	KeyDown(&in_attack);
 }
@@ -282,17 +350,17 @@ static void IN_AntiRolloverFireKeyDown(int key_code)
 		int i;
 
 		// shouldn't happen, but prevent duplicates
-		for (i = 0; i < cl.ar_count; ++i) {
-			if (cl.ar_keycodes[i] == key_code) {
+		for (i = 0; i < in_ar_count; ++i) {
+			if (in_ar_keycodes[i] == key_code) {
 				return;
 			}
 		}
 
 		// add to the stack
-		if (cl.ar_count < sizeof(cl.ar_keycodes) / sizeof(cl.ar_keycodes[0])) {
-			cl.ar_keycodes[cl.ar_count] = key_code;
-			memcpy(cl.ar_weapon_orders[cl.ar_count], cl.weapon_order, sizeof(cl.ar_weapon_orders[cl.ar_count]));
-			++cl.ar_count;
+		if (in_ar_count < sizeof(in_ar_keycodes) / sizeof(in_ar_keycodes[0])) {
+			in_ar_keycodes[in_ar_count] = key_code;
+			memcpy(in_ar_weapon_orders[in_ar_count], cl.weapon_order, sizeof(in_ar_weapon_orders[in_ar_count]));
+			++in_ar_count;
 		}
 	}
 }
@@ -300,15 +368,16 @@ static void IN_AntiRolloverFireKeyDown(int key_code)
 static void IN_AntiRolloverFireKeyUp(int key_code)
 {
 	int i;
+	qbool removed = false;
 
-	if (cl.ar_count > 0 && cl.ar_keycodes[cl.ar_count - 1] == key_code) {
+	if (in_ar_count > 0 && in_ar_keycodes[in_ar_count - 1] == key_code) {
 		// Found in most recent position: use weaponlist from previously pressed button
-		--cl.ar_count;
+		--in_ar_count;
 
-		if (cl.ar_count > 0) {
-			int prev = cl.ar_count - 1;
+		if (in_ar_count > 0) {
+			int prev = in_ar_count - 1;
 
-			memcpy(cl.weapon_order, cl.ar_weapon_orders[prev], sizeof(cl.weapon_order));
+			memcpy(cl.weapon_order, in_ar_weapon_orders[prev], sizeof(cl.weapon_order));
 			in_impulse = IN_BestWeapon(false);
 			KeyDown_common(&in_attack, NULL_KEY);
 		}
@@ -319,13 +388,18 @@ static void IN_AntiRolloverFireKeyUp(int key_code)
 	}
 	else {
 		// Not the most recent, so just remove from the list silently
-		for (i = 0; i < cl.ar_count - 1; ++i) {
-			if (cl.ar_keycodes[i] == key_code) {
-				memcpy(&cl.ar_keycodes[i], &cl.ar_keycodes[i + 1], sizeof(cl.ar_keycodes[0]) * (cl.ar_count - 1 - i));
-				memcpy(&cl.ar_weapon_orders[i], &cl.ar_weapon_orders[i + 1], sizeof(cl.ar_weapon_orders[0]) * (cl.ar_count - 1 - i));
+		for (i = 0; i < in_ar_count - 1; ++i) {
+			if (in_ar_keycodes[i] == key_code) {
+				memcpy(&in_ar_keycodes[i], &in_ar_keycodes[i + 1], sizeof(in_ar_keycodes[0]) * (in_ar_count - 1 - i));
+				memcpy(&in_ar_weapon_orders[i], &in_ar_weapon_orders[i + 1], sizeof(in_ar_weapon_orders[0]) * (in_ar_count - 1 - i));
 				--i;
-				--cl.ar_count;
+				--in_ar_count;
+				removed = true;
 			}
+		}
+
+		if (!removed && in_ar_count <= 0 && KeyUp_common(&in_attack, NULL_KEY)) {
+			IN_AttackUp_CommonHide();
 		}
 	}
 }
@@ -414,35 +488,61 @@ void IN_Attack2Down(void) { KeyDown(&in_attack2); }
 void IN_Attack2Up(void) { KeyUp(&in_attack2); }
 
 
-void IN_JumpDown(void)
+static qbool IN_ShouldJumpBeMoveUp(void)
 {
-	qbool up;
 	int pmt;
 
 	if (cls.state != ca_active || !cl_smartjump.value)
-		up = false;
+		return false;
 	else if (cls.demoplayback && !cls.mvdplayback)
-		up = false; // use jump instead of up in demos unless its MVD and I have no idea why QWD have this restriction.
+		return false; // use jump instead of up in demos unless its MVD and I have no idea why QWD have this restriction.
 	else if (cl.spectator)
-		up = (Cam_TrackNum() == -1); // NOTE: cl.spectator is non false during MVD playback, so this code executed.
+		return (Cam_TrackNum() == -1); // NOTE: cl.spectator is non false during MVD playback, so this code executed.
 	else if (cl.stats[STAT_HEALTH] <= 0)
-		up = false;
+		return false;
 	else if (cl.validsequence && (
 		((pmt = cl.frames[cl.validsequence & UPDATE_MASK].playerstate[cl.playernum].pm_type) == PM_FLY)
 		|| pmt == PM_SPECTATOR || pmt == PM_OLD_SPECTATOR))
-		up = true;
+		return true;
 	else if (cl.waterlevel >= 2 && !(cl.teamfortress && (in_forward.state & 1)))
-		up = true;
+		return true;
 	else
-		up = false;
-
-	KeyDown(up ? &in_up : &in_jump);
+		return false;
 }
+
+void IN_JumpDown(void)
+{
+	kbutton_t *jumporautohop = cl_autohop.integer ? &in_autohop : &in_jump;
+	qbool up = IN_ShouldJumpBeMoveUp();
+	KeyDown(up ? &in_up : jumporautohop);
+
+	if (cl_autohop.integer)
+	{
+		if (!up)
+			in_autohop.state |= 8; // Pogo: ON
+		else
+			in_autohop.state &= ~8; // Pogo: OFF
+	}
+}
+
 void IN_JumpUp(void)
 {
+	kbutton_t *jumporautohop = cl_autohop.integer ? &in_autohop : &in_jump;
+
 	if (cl_smartjump.value)
 		KeyUp(&in_up);
-	KeyUp(&in_jump);
+
+	KeyUp(jumporautohop);
+
+	if (cl_autohop.integer)
+		in_autohop.state &= ~8; // Pogo: OFF
+}
+
+void IN_ResetAutohopState(void)
+{
+	KeyUp_common(&in_jump, VOID_KEY);
+	KeyUp_common(&in_autohop, VOID_KEY);
+	in_autohop.state &= ~8;
 }
 
 // called within 'impulse' or 'weapon' commands, remembers it's first 10 (MAXWEAPONS) arguments
@@ -455,14 +555,14 @@ void IN_RememberWpOrder(void)
 		cl.weapon_order[i] = (i < c) ? Q_atoi(Cmd_Argv(i + 1)) : 0;
 }
 
-static int IN_BestWeapon_Common(int implicit, int* weapon_order, qbool persist, qbool rendering_only);
+static int IN_BestWeapon_Common(int implicit, int* weapon_order, qbool persist, qbool rendering_only, qbool ignore_lg);
 
 // picks the best available (carried & having some ammunition) weapon according to users current preference
 // or if the intersection (whished * carried) is empty
 // select the top wished weapon
 int IN_BestWeapon(qbool rendering_only)
 {
-	return IN_BestWeapon_Common(cl.weapon_order[0], cl.weapon_order, cl_weaponforgetorder.integer != 1, rendering_only);
+	return IN_BestWeapon_Common(cl.weapon_order[0], cl.weapon_order, cl_weaponforgetorder.integer != 1, rendering_only, false);
 }
 
 // picks the best available (carried & having some ammunition) weapon according to users current preference
@@ -470,11 +570,11 @@ int IN_BestWeapon(qbool rendering_only)
 // select the current weapon
 int IN_BestWeaponReal(qbool rendering_only)
 {
-	return IN_BestWeapon_Common(in_impulse, cl.weapon_order, cl_weaponforgetorder.integer != 1, rendering_only);
+	return IN_BestWeapon_Common(in_impulse, cl.weapon_order, cl_weaponforgetorder.integer != 1, rendering_only, false);
 }
 
 // finds the best weapon from the carried weapons; if none is found, returns implicit
-static int IN_BestWeapon_Common(int implicit, int* weapon_order, qbool persist, qbool rendering_only)
+static int IN_BestWeapon_Common(int implicit, int* weapon_order, qbool persist, qbool rendering_only, qbool ignore_lg)
 {
 	int i, imp, items;
 	int best = implicit;
@@ -516,7 +616,7 @@ static int IN_BestWeapon_Common(int implicit, int* weapon_order, qbool persist, 
 				best = 7;
 			break;
 		case 8:
-			if (items & IT_LIGHTNING && cl.stats[STAT_CELLS] >= 1)
+			if (items & IT_LIGHTNING && cl.stats[STAT_CELLS] >= 1 && !ignore_lg)
 				best = 8;
 		}
 	}
@@ -578,7 +678,7 @@ void IN_Weapon(void)
 			0
 		};
 
-		cl.weapon_order[0] = best = IN_BestWeapon_Common(1, temp_order, false, false);
+		cl.weapon_order[0] = best = IN_BestWeapon_Common(1, temp_order, false, false, false);
 	}
 	else if (first == 12) {
 		int best_temp = IN_BestWeapon(false);
@@ -595,7 +695,7 @@ void IN_Weapon(void)
 			0
 		};
 
-		cl.weapon_order[0] = best = IN_BestWeapon_Common(1, temp_order, false, false);
+		cl.weapon_order[0] = best = IN_BestWeapon_Common(1, temp_order, false, false, false);
 	}
 	else {
 		// read user input
@@ -630,6 +730,65 @@ void IN_Weapon(void)
 			in_impulse = best;
 
 		break;
+	}
+}
+
+void IN_SafeSwitch(void)
+{
+	static qbool underwater;
+	int best, mode, i, c;
+
+	if (!cl_safeswitch.value || (cl_safeswitch.value == 2 && !check_ktx_ca_wo()))
+		return;
+
+	if (cl.teamfortress)
+		return;
+
+	if (underwater && cl.waterlevel < 1)
+	{
+		underwater = false; // we are now out of water
+		return;
+	}
+
+	if (!underwater && cl.waterlevel >= 2)
+	{
+		underwater = true; // we are now underwater
+
+		if (cl.weapon_order[0] != 8) // is LG selected?
+			return;
+
+		if (cl_safeswitch_order.string[0])
+		{
+			Cmd_TokenizeString(cl_safeswitch_order.string);
+			c = Cmd_Argc() - 1;
+
+			for (i = 0; i < MAXWEAPONS; i++)
+				cl.weapon_order[i] = (i < c) ? Q_atoi(Cmd_Argv(i)) : 0;
+		}
+
+		best = IN_BestWeapon_Common(1, cl.weapon_order, false, false, true);
+
+		mode = (int)cl_weaponpreselect.value;
+
+		if (mode == 3) {
+			mode = (cl.deathmatch == 1) ? 1 : 0;
+		}
+		else if (mode == 4) {
+			mode = (cl.deathmatch == 1) ? 2 : 0;
+		}
+
+		switch (mode) 	{
+		case 2:
+			if ((in_attack.state & 3) && best) // user is holding +attack and there is some weapon available
+				in_impulse = best;
+			break;
+		case 1: break;	// don't select weapon immediately
+		default: case 0:	// no pre-selection
+			if (best)
+				in_impulse = best;
+
+			break;
+		}
 	}
 }
 
@@ -763,7 +922,7 @@ void CL_BaseMove(usercmd_t* cmd)
 
 	VectorCopy(cl.viewangles, cmd->angles);
 
-	if (cl_iDrive.integer) {
+	if (cl_socd.integer) {
 		float s1, s2;
 
 		if (in_strafe.state & 1) {
@@ -771,10 +930,22 @@ void CL_BaseMove(usercmd_t* cmd)
 			s2 = CL_KeyState(&in_left, false);
 
 			if (s1 && s2) {
-				if (in_right.downtime > in_left.downtime)
-					s2 = 0;
-				if (in_right.downtime < in_left.downtime)
-					s1 = 0;
+				if (in_right.downtime > in_left.downtime) {
+					if (cl_socd.integer == 1)
+						s2 = 0;
+					else if (cl_socd.integer == 2)
+						s1 = 0;	// Prioritize moveleft
+					else
+						s2 = 0;	// Prioritize moveright	
+				}
+				if (in_right.downtime < in_left.downtime) {
+					if (cl_socd.integer == 1)
+						s1 = 0;
+					else if (cl_socd.integer == 2)
+						s1 = 0; // Prioritize moveleft
+					else
+						s2 = 0;	// Prioritize moveright
+				}
 			}
 
 			cmd->sidemove += sidespeed * s1;
@@ -785,10 +956,22 @@ void CL_BaseMove(usercmd_t* cmd)
 		s2 = CL_KeyState(&in_moveleft, false);
 
 		if (s1 && s2) {
-			if (in_moveright.downtime > in_moveleft.downtime)
-				s2 = 0;
-			if (in_moveright.downtime < in_moveleft.downtime)
-				s1 = 0;
+			if (in_moveright.downtime > in_moveleft.downtime) {
+				if (cl_socd.integer == 1)
+					s2 = 0;
+				else if (cl_socd.integer == 2)
+					s1 = 0;	// Prioritize moveleft
+				else
+					s2 = 0;	// Prioritize moveright	
+			}
+			if (in_moveright.downtime < in_moveleft.downtime){
+				if (cl_socd.integer == 1)
+					s1 = 0;
+				else if (cl_socd.integer == 2)
+					s1 = 0;	// Prioritize moveleft
+				else
+					s2 = 0;	// Prioritize moveright	
+			}
 		}
 
 		cmd->sidemove += sidespeed * s1;
@@ -898,6 +1081,7 @@ void CL_FinishMove(usercmd_t* cmd)
 {
 	int i, ms;
 	float frametime;
+	qbool game_input_active;
 	static double extramsec = 0;
 	extern cvar_t allow_scripts;
 
@@ -906,20 +1090,47 @@ void CL_FinishMove(usercmd_t* cmd)
 		frametime = Movie_InputFrametime();
 	}
 
+	// don't allow +attack if console is open
+	// avoids weird problems with prediction
+	game_input_active = (key_dest == key_game);
+
+	if (!game_input_active) {
+		// Dropping game input should also drop held fire state so it cannot resume when the console closes.
+		if (in_attack.state & 1)
+			KeyUp_common(&in_attack, NULL_KEY);
+		if (in_attack2.state & 1)
+			KeyUp_common(&in_attack2, NULL_KEY);
+	}
+
 	// figure button bits
-	if (in_attack.state & 3)
-		cmd->buttons |= 1;
+	if (game_input_active && (in_attack.state & 3)) {
+		if (cl_smartspawn.integer && !cl.spectator && (cl.stats[STAT_HEALTH] <= 0)) {
+			// Treat +attack as +jump while player is dead with cl_smartspawn
+			// and immediately -attack to prevent shooting.
+			cmd->buttons |= BUTTON_JUMP;
+			IN_AttackUp();
+		} else {
+			cmd->buttons |= BUTTON_ATTACK;
+		}
+	}
 	in_attack.state &= ~2;
 
 	if (in_jump.state & 3)
 		cmd->buttons |= 2;
 	in_jump.state &= ~2;
 
+	if (in_autohop.state & 1) {
+		if (in_autohop.state & 8 || cl.onground)
+			cmd->buttons |= BUTTON_JUMP;
+		in_autohop.state ^= 8; // Toggle Pogo state.
+	}
+	in_autohop.state &= ~2;
+
 	if (in_use.state & 3)
 		cmd->buttons |= 4;
 	in_use.state &= ~2;
 
-	if (in_attack2.state & 3)
+	if (game_input_active && (in_attack2.state & 3))
 		cmd->buttons |= 8;
 	in_attack2.state &= ~2;
 
@@ -946,16 +1157,13 @@ void CL_FinishMove(usercmd_t* cmd)
 		)
 		) {
 		cmd->impulse = 0;
-#ifdef MVD_PEXT1_WEAPONPREDICTION
 		cmd->impulse_pred = 0;
-#endif
 	}
 	else {
 		cmd->impulse = in_impulse;
-#ifdef MVD_PEXT1_WEAPONPREDICTION
 		cmd->impulse_pred = in_impulse;
-#endif
 	}
+
 	// } shaman RFE 1030281
 	in_impulse = 0;
 
@@ -994,6 +1202,49 @@ void CL_SendClientCommand(qbool reliable, char* format, ...)
 
 int cmdtime_msec = 0;
 
+static void CL_PrintSafestrafeFrames(const usercmd_t *cmd)
+{
+	static int last_enabled = 0;
+
+	if (!cl_safestrafe_print.integer) {
+		last_enabled = 0;
+		return;
+	}
+
+	if (!last_enabled) {
+		cl.safestrafe.print_frames_since = 0;
+		cl.safestrafe.print_last_dir = 0;
+		last_enabled = 1;
+	}
+
+	int current_dir = (cmd->sidemove > 0) - (cmd->sidemove < 0);
+
+	if (cl.safestrafe.print_last_dir != 0) {
+		cl.safestrafe.print_frames_since++;
+	}
+
+	// Hard cap to avoid treating long idle gaps as direction changes.
+	if (current_dir == 0 && cl.safestrafe.print_last_dir != 0 &&
+		cl.safestrafe.print_frames_since > 10) {
+		cl.safestrafe.print_last_dir = 0;
+		cl.safestrafe.print_frames_since = 0;
+		return;
+	}
+
+	if (current_dir != 0) {
+		if (cl.safestrafe.print_last_dir != 0 &&
+			current_dir != cl.safestrafe.print_last_dir) {
+			int frames_between = cl.safestrafe.print_frames_since - 1;
+			if (frames_between < 0)
+				frames_between = 0;
+			Com_Printf("frames between strafes: %d\n", frames_between);
+		}
+
+		cl.safestrafe.print_last_dir = current_dir;
+		cl.safestrafe.print_frames_since = 0;
+	}
+}
+
 void CL_ApplySafestrafe(usercmd_t *cmd)
 {
 	int required_frames = max(movevars.safestrafe, cl_safestrafe.value);
@@ -1021,7 +1272,9 @@ void CL_ApplySafestrafe(usercmd_t *cmd)
 	if (current_dir != 0 && previous_dir != 0 && 
 	    current_dir != previous_dir) {
 		// Direct direction change - enforce stop frames
-		cl.safestrafe.pending_frames = required_frames;
+		cl.safestrafe.pending_frames = required_frames - 1;
+		if (cl.safestrafe.pending_frames < 0)
+			cl.safestrafe.pending_frames = 0;
 		cl.safestrafe.pending_direction = current_move;
 		cl.safestrafe.stop_frames = 1;
 		cmd->sidemove = 0;
@@ -1030,10 +1283,12 @@ void CL_ApplySafestrafe(usercmd_t *cmd)
 		// Starting movement after stop
 		if (cl.safestrafe.stop_frames < required_frames) {
 			// Not enough stop frames
-			cl.safestrafe.pending_frames = 
-				required_frames - cl.safestrafe.stop_frames;
 			cl.safestrafe.pending_direction = current_move;
 			cl.safestrafe.stop_frames++;
+			cl.safestrafe.pending_frames = 
+				required_frames - cl.safestrafe.stop_frames;
+			if (cl.safestrafe.pending_frames < 0)
+				cl.safestrafe.pending_frames = 0;
 			cmd->sidemove = 0;
 		}
 		else {
@@ -1054,8 +1309,10 @@ void CL_SendCmd(void)
 {
 	sizebuf_t buf;
 	byte data[1024];
+
 	usercmd_t* cmd, * oldcmd;
 	int i, checksumIndex, lost;
+
 	qbool dontdrop;
 	static float pps_balance = 0;
 	static int dropcount = 0;
@@ -1087,7 +1344,10 @@ void CL_SendCmd(void)
 
 	// allow mice or other external controllers to add to the move
 
-	if (cl_independentPhysics.value == 0 || (physframe && cl_independentPhysics.value != 0)) {
+	qbool physics_frame = (cl_independentPhysics.value == 0 ||
+		(physframe && cl_independentPhysics.value != 0));
+
+	if (physics_frame) {
 		IN_Move(cmd);
 	}
 
@@ -1096,21 +1356,31 @@ void CL_SendCmd(void)
 		Cam_Track(cmd);
 	}
 
+	if (cl_easyaircontrol.value && !(cl.onground) && !(cl.waterlevel >= 2) && cl.standby)
+		CL_EasyAirControl(cmd);
+
 	// Apply safestrafe if enabled on server
-	if ((movevars.safestrafe > 0 || cl_safestrafe.value > 0) && !cl.spectator) {
+	if ((movevars.safestrafe > 0 || cl_safestrafe.value > 0) && !cl.spectator)
 		CL_ApplySafestrafe(cmd);
-	}
+
+	CL_PrintSafestrafeFrames(cmd);
 
 	CL_FinishMove(cmd);
 	cmdtime_msec += cmd->msec;
 
 	Cam_FinishMove(cmd);
+	if (!CL_SessionIsActive()) {
+		cmd->forwardmove = cmd->sidemove = cmd->upmove = 0;
+		cmd->buttons = cmd->impulse = cmd->impulse_pred = 0;
+	}
 
 	if (cls.mvdplayback) {
 		CL_CalcPlayerFPS(&cl.players[cl.playernum], cmd->msec);
 		cls.netchan.outgoing_sequence++;
 		return;
 	}
+
+	CL_SpraysUploadNext();
 
 	SZ_Init(&buf, data, sizeof(data));
 
@@ -1168,7 +1438,8 @@ void CL_SendCmd(void)
 		cls.netchan.outgoing_sequence);
 
 	// request delta compression of entities
-	if (cls.netchan.outgoing_sequence - cl.validsequence >= UPDATE_BACKUP - 1) {
+	if (!(cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)
+		&& cls.netchan.outgoing_sequence - cl.validsequence >= UPDATE_BACKUP - 1) {
 		cl.validsequence = 0;
 		cl.delta_sequence = 0;
 	}
@@ -1290,12 +1561,19 @@ void CL_InitInput(void)
 	Cvar_Register(&cl_forwardspeed);
 	Cvar_Register(&cl_backspeed);
 	Cvar_Register(&cl_safestrafe);
+	Cvar_Register(&cl_safestrafe_print);
+	Cvar_Register(&cl_safeswitch);
+	Cvar_Register(&cl_safeswitch_order);
 	Cvar_Register(&cl_sidespeed);
+	Cvar_Register(&cl_smartspawn);
 	Cvar_Register(&cl_movespeedkey);
 	Cvar_Register(&cl_yawspeed);
 	Cvar_Register(&cl_pitchspeed);
+	Cvar_Register(&cl_autohop);
 	Cvar_Register(&cl_anglespeedkey);
-	Cvar_Register(&cl_iDrive);
+	Cvar_Register(&cl_socd);
+	Cvar_Register(&cl_easyaircontrol);
+	Cvar_Register(&cl_delay_input);
 
 	Cvar_SetCurrentGroup(CVAR_GROUP_INPUT_MISC);
 	Cvar_Register(&lookspring);
@@ -1315,6 +1593,37 @@ void CL_InitInput(void)
 	Cvar_Register(&m_accel_power);
 	Cvar_Register(&m_accel_offset);
 	Cvar_Register(&m_accel_senscap);
+	Cvar_Register(&m_accel_type);
+	Cvar_Register(&m_accel_legacy);
+	Cvar_Register(&m_accel_classic_offset);
+	Cvar_Register(&m_accel_classic_accel);
+	Cvar_Register(&m_accel_classic_exponent);
+	Cvar_Register(&m_accel_classic_cap);
+	Cvar_Register(&m_accel_linear_offset);
+	Cvar_Register(&m_accel_linear_accel);
+	Cvar_Register(&m_accel_linear_cap);
+	Cvar_Register(&m_accel_natural_offset);
+	Cvar_Register(&m_accel_natural_accel);
+	Cvar_Register(&m_accel_natural_limit);
+	Cvar_Register(&m_accel_jump_input);
+	Cvar_Register(&m_accel_jump_output);
+	Cvar_Register(&m_accel_jump_smooth);
+	Cvar_Register(&m_accel_sync_speed);
+	Cvar_Register(&m_accel_sync_motivity);
+	Cvar_Register(&m_accel_sync_smooth);
+	Cvar_Register(&m_accel_sync_gamma);
+	Cvar_Register(&m_accel_sync_min);
+	Cvar_Register(&m_accel_sync_max);
+	Cvar_Register(&m_accel_power_scale);
+	Cvar_Register(&m_accel_power_exponent);
+	Cvar_Register(&m_accel_power_offset);
+	Cvar_Register(&m_accel_power_cap);
+	Cvar_Register(&m_accel_custom_points);
+	Cvar_Register(&m_accel_smooth);
+	Cvar_Register(&m_accel_smooth_halflife);
+	Cvar_Register(&m_accel_cap_type);
+	Cvar_Register(&m_accel_distance_mode);
+	Cvar_Register(&m_showspeed);
 
 	Cvar_SetCurrentGroup(CVAR_GROUP_NETWORK);
 	Cvar_Register(&cl_nodelta);

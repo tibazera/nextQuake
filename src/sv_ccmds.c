@@ -50,7 +50,10 @@ void SV_Quit (qbool restart)
 {
 	SV_Shutdown ("Server shutdown.\n");
 #ifdef SERVERONLY
-	Sys_Quit (restart);
+	if (restart) {
+		Sys_Restart();
+	}
+	Sys_Quit();
 #else
 	Host_Quit(); // will also call SV_Shutdown(), but it is not an issue.
 #endif
@@ -610,6 +613,7 @@ void SV_RemoveDirectory_f (void)
 	SV_ReplaceChar(dirname, '\\', '/');
 
 	if (	!strncmp(dirname, "../", 3) || strstr(dirname, "/../") || *dirname == '/'
+	        ||	!strncmp(dirname, "..", 3)
 #ifdef _WIN32
 	        ||	( dirname[1] == ':' && ((*dirname >= 'a' && *dirname <= 'z') ||
 	                                   (*dirname >= 'A' && *dirname <= 'Z'))
@@ -651,6 +655,7 @@ void SV_RemoveFile_f (void)
 	if (	!strncmp(dirname, "../", 3) || strstr(dirname, "/../")
 	        ||	*dirname == '/'             || strchr(filename, '/')
 	        ||	( (i = strlen(filename)) < 3 ? 0 : !strncmp(filename + i - 3, "/..", 4) )
+	        ||	!strncmp(dirname, "..", 3)
 #ifdef _WIN32
 	        ||	( dirname[1] == ':' && ((*dirname >= 'a' && *dirname <= 'z') ||
 	                                   (*dirname >= 'A' && *dirname <= 'Z'))
@@ -768,7 +773,7 @@ void SV_LocalCommand_f (void)
 	}
 	strlcat (str, va("> %s 2>&1\n", temp_file), sizeof(str));
 
-	if (system(str) == -1)
+	if (Sys_RunCommand(str) == -1)
 		Con_Printf("command failed\n");
 	else
 	{
@@ -1111,11 +1116,8 @@ void SV_ListPenalty_f (void)
 		case ft_cuff: strlcpy(s, "Cuff", sizeof(s)); break;
 		default: strlcpy(s, "Unknown", sizeof(s)); break;
 		}
-		Con_Printf ("%i: %s for %i.%i.%i.%i (remaining: %d)\n", i, s,
-		            penfilters[i].ip[0],
-		            penfilters[i].ip[1],
-		            penfilters[i].ip[2],
-		            penfilters[i].ip[3],
+		Con_Printf ("%i: %s for %s (remaining: %d)\n", i, s,
+		            NET_BaseAdrToString(penfilters[i].address),
 		            (penfilters[i].time) ? (int)(penfilters[i].time - realtime) : 0);
 	}
 }
@@ -1215,7 +1217,7 @@ void SV_Status_f (void)
 				s = NET_BaseAdrToString(cl->netchan.remote_address);
 				Con_Printf ("%-16s %4i %5i %6i %-22s ", cl->name, (int)SV_CalcPing(cl),
 						(int)cl->edict->v->frags, cl->userid, (int)sv_use_dns.value ? SV_Resolve(s) : s);
-				if (cl->realip.ip[0])
+				if (cl->realip.type == NA_IPV6 || cl->realip.ip[0])
 					Con_Printf ("%-15s", NET_BaseAdrToString (cl->realip));
 				Con_Printf (cl->spectator ? (char *) "(s)" : (char *) "");
 
@@ -1253,7 +1255,7 @@ void SV_Status_f (void)
 							(int)cl->edict->v->frags, Q_yelltext((unsigned char*)va("%d", cl->userid)),
 							cl->spectator ? " (s)" : "", (int)sv_use_dns.value ? SV_Resolve(s) : s);
 
-				if (cl->realip.ip[0])
+				if (cl->realip.type == NA_IPV6 || cl->realip.ip[0])
 					Con_Printf ("%-36s\n", NET_BaseAdrToString (cl->realip));
 
 				switch (cl->state)
@@ -1675,12 +1677,6 @@ void SV_Gamedir_f (void)
 
 	dir = Cmd_Argv(1);
 
-	if (strstr(dir, "..") || strchr(dir, '/') || strchr(dir, '\\') || strchr(dir, ':') )
-	{
-		Con_Printf ("Gamedir should be a single filename, not a path\n");
-		return;
-	}
-
 #ifndef SERVERONLY
 	if (CL_ClientState())
 	{
@@ -1689,8 +1685,9 @@ void SV_Gamedir_f (void)
 	}
 #endif
 
-	FS_SetGamedir (dir, false);
-	Info_SetValueForStarKey (svs.info, "*gamedir", dir, MAX_SERVERINFO_STRING);
+	if (FS_SetGamedir(dir, false)) {
+		Info_SetValueForStarKey (svs.info, "*gamedir", dir, MAX_SERVERINFO_STRING);
+	}
 }
 
 /*

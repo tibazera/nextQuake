@@ -53,6 +53,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define CVAR_USERINFONORESET (1<<20) // won't be reset by cfg_reset/cfg_load when 
 #define CVAR_LATCH_SOUND     (1<<21) // will only change when C code next does a Cvar_Register()... will trigger sound restart if modified on startup
 #define CVAR_RELOAD_GFX      (1<<22) // changes immediately but takes effect as textures load, prompt for vid_reload
+#define CVAR_NOTFROMSERVER   (1<<23) // ignored when set by the server (svc_stufftext) or by gamecode (progs cvar_set)
+#define CVAR_NOUNSAFEEXPAND  (1<<24) // not expanded in, or read by, commands from the server or gamecode, nor read by progs builtins
 
 #define CVAR_LATCH (CVAR_LATCH_GFX | CVAR_LATCH_SOUND)
 
@@ -71,7 +73,9 @@ typedef struct cvar_s {
 	char    *defaultvalue;
 	char    *latchedString;
 	char    *autoString;        // Must be set via Cvar_AutoSet()
+#endif
 	int     integer;            // may be set in Cvar_Set(), Cvar_Register(), Cvar_Create()
+#ifndef SERVERONLY
 	byte    color[4];           // gets set in Cvar_Set, Cvar_Register, Cvar_Create
 	qbool   modified;           // set to true in Cvar_Set(), Cvar_Register(), Cvar_Create(), reset to false manually in C code
 	qbool   teamplay;           // is this variable protected so that it can be only used within messaging?
@@ -83,6 +87,8 @@ typedef struct cvar_s {
 	struct cvar_s *hash_next;
 	struct cvar_s *next;
 } cvar_t;
+
+extern cvar_t sys_nostdout;
 
 #ifndef SERVERONLY
 typedef struct cvar_group_s {
@@ -138,6 +144,12 @@ char *Cvar_String (const char *var_name);
 // was handled. (print or change)
 qbool Cvar_Command (void);
 
+// true (after printing a warning) when a server command targets a CVAR_NOTFROMSERVER cvar
+qbool Cvar_BlockedFromServer(cvar_t *var);
+
+// true when a server or gamecode command must not read the value of a CVAR_NOUNSAFEEXPAND cvar
+qbool Cvar_HiddenFromServer(cvar_t *var);
+
 cvar_t *Cvar_Find (const char *name);
 qbool Cvar_Delete (const char *name);
 
@@ -175,13 +187,6 @@ void Cvar_ResetCurrentGroup(void);
 
 qbool Cvar_CreateTempVar (void);	// when parsing config.cfg
 void Cvar_CleanUpTempVars (void);	// clean up afterwards
-#else
-// ezquake compatibility - integrate into mvdsv?
-#define IsRegexp(...) false
-#define ReSearchInit(...) false
-#define ReSearchInitEx(...) false
-#define ReSearchMatch(...) false
-#define ReSearchDone(...)
 #endif
 
 char* Cvar_ServerInfoValue(char* key, char* value);

@@ -88,7 +88,6 @@ typedef struct {
 	glHardwareType_t			hardwareType;
 
 	qbool					initialized;
-
 	int gl_max_size_default;
 	int max_3d_texture_size;
 	int max_texture_depth;

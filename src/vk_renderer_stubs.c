@@ -306,4 +306,14 @@ void GLM_MakeAlias3DisplayLists(model_t* model)
 	}
 }
 
+// ponytail: FTE particle scripts not rendered on Vulkan; port glm_scenetris.c when wanted
+qbool VK_SceneTrisSupported(void)
+{
+	return false;
+}
+
+void VK_DrawSceneTrisInline(void)
+{
+}
+
 #endif

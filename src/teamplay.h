@@ -168,7 +168,7 @@ int BestWeaponFromStatItems (int stat);
 #define it_rune1	(1 << 28)
 #define it_rune2	(1 << 29)
 #define it_rune3	(1 << 30)
-#define it_rune4	((unsigned int) (1 << 31))
+#define it_rune4	(1u << 31)
 #define NUM_ITEMFLAGS 32
  
 #define it_runes	(it_rune1|it_rune2|it_rune3|it_rune4)
@@ -236,3 +236,5 @@ void TP_LocFiles_NewMap(void);
 void TP_LocFiles_Shutdown(void);
 
 char *TP_ItemName(int item_flag);
+
+void TP_AutoShowNick(void);

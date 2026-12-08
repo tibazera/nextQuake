@@ -660,6 +660,18 @@ void VK_BeginFrame(void)
 	if (waitResult != VK_SUCCESS) {
 		Sys_Error("vulkan: frame fence wait failed: %d", waitResult);
 	}
+	// This slot's previous submission is done: images still pointing at its fence
+	// have nothing left to wait for. Without this, an image last used by this
+	// slot would wait on the slot's *next* submission once the fence is reused.
+	{
+		uint32_t i;
+
+		for (i = 0; i < (uint32_t)vk_options.swapChain.imageCount; ++i) {
+			if (vk_options.frame.imageInFlightFences[i] == frameFence) {
+				vk_options.frame.imageInFlightFences[i] = VK_NULL_HANDLE;
+			}
+		}
+	}
 
 	// Finite timeout, not UINT64_MAX: with non-blocking present modes
 	// (IMMEDIATE/MAILBOX) the CPU can render faster than the compositor
@@ -806,6 +818,17 @@ void VK_BeginFrame(void)
 	// composite pass that reads it back and writes the swapchain image runs
 	// at the end of VK_EndFrame, after this render pass ends.
 	vk_options.swapChain.postProcessActive = VK_PostProcessActive();
+	if (vk_options.swapChain.postProcessActive) {
+		VkExtent2D wanted = VK_SceneSizeWanted();
+
+		// vid_framebuffer_scale changed: rebuild the scene targets (rare, user action)
+		if (wanted.width != vk_options.swapChain.sceneSize.width || wanted.height != vk_options.swapChain.sceneSize.height) {
+			vkDeviceWaitIdle(vk_options.logicalDevice);
+			VK_CreatePostProcessResources();
+			vk_options.swapChain.postProcessActive = true;
+		}
+	}
+	vk_options.swapChain.sceneSplit = false;
 
 	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 	renderPassInfo.renderPass = VK_MainRenderPass();
@@ -817,12 +840,67 @@ void VK_BeginFrame(void)
 	}
 	renderPassInfo.renderArea.offset.x = 0;
 	renderPassInfo.renderArea.offset.y = 0;
-	renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
+	renderPassInfo.renderArea.extent = vk_options.swapChain.postProcessActive ? vk_options.swapChain.sceneSize : vk_options.swapChain.imageSize;
 	renderPassInfo.clearValueCount = sizeof(clearValues) / sizeof(clearValues[0]);
 	renderPassInfo.pClearValues = clearValues;
+	vk_options.swapChain.renderSize = renderPassInfo.renderArea.extent;
 
 	vkCmdBeginRenderPass(commandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 	vk_options.frame.active = true;
+}
+
+// Composite pass: the offscreen scene target is filtered into the swapchain image.
+static void VK_CompositeScene(VkCommandBuffer commandBuffer)
+{
+	VkFramebuffer compositeFramebuffer = VK_PostProcessCompositeFramebuffer(vk_options.frame.imageIndex);
+	VkRenderPassBeginInfo compositePassInfo = { 0 };
+
+	if (compositeFramebuffer == VK_NULL_HANDLE) {
+		return;
+	}
+
+	VK_PostProcessTransitionForSampling(commandBuffer, vk_options.frame.imageIndex);
+
+	compositePassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	compositePassInfo.renderPass = VK_PostProcessRenderPass();
+	compositePassInfo.framebuffer = compositeFramebuffer;
+	compositePassInfo.renderArea.extent = vk_options.swapChain.imageSize;
+	vk_options.swapChain.renderSize = vk_options.swapChain.imageSize;
+
+	vkCmdBeginRenderPass(commandBuffer, &compositePassInfo, VK_SUBPASS_CONTENTS_INLINE);
+	VK_PostProcessComposite(commandBuffer, vk_options.frame.imageIndex);
+	vkCmdEndRenderPass(commandBuffer);
+}
+
+// R_Set2D: with a scaled scene, finish the 3D pass here, upscale it into the
+// swapchain image, and reopen a full-resolution pass for the HUD and menus.
+static void VK_Begin2DRendering(void)
+{
+	VkCommandBuffer commandBuffer;
+	VkRenderPassBeginInfo passInfo = { 0 };
+	VkClearValue clearValues[2] = { { { { 0 } } } };
+
+	if (!vk_options.frame.active || vk_options.swapChain.sceneSplit || !vk_options.swapChain.postProcessActive) {
+		return;
+	}
+	if (vk_options.swapChain.sceneSize.width == vk_options.swapChain.imageSize.width && vk_options.swapChain.sceneSize.height == vk_options.swapChain.imageSize.height) {
+		return;
+	}
+
+	commandBuffer = vk_options.frame.commandBuffers[vk_options.frame.imageIndex];
+	vkCmdEndRenderPass(commandBuffer);
+	VK_CompositeScene(commandBuffer);
+
+	clearValues[1].depthStencil.depth = glConfig.reversed_depth ? 0.0f : 1.0f;
+	passInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	passInfo.renderPass = VK_MainLoadRenderPass();
+	passInfo.framebuffer = vk_options.swapChain.framebuffers[vk_options.frame.imageIndex];
+	passInfo.renderArea.extent = vk_options.swapChain.imageSize;
+	passInfo.clearValueCount = 2;
+	passInfo.pClearValues = clearValues;
+	vkCmdBeginRenderPass(commandBuffer, &passInfo, VK_SUBPASS_CONTENTS_INLINE);
+	vk_options.swapChain.renderSize = vk_options.swapChain.imageSize;
+	vk_options.swapChain.sceneSplit = true;
 }
 
 VkCommandBuffer VK_CurrentCommandBuffer(void)
@@ -854,25 +932,8 @@ void VK_EndFrame(void)
 	commandBuffer = vk_options.frame.commandBuffers[vk_options.frame.imageIndex];
 	vkCmdEndRenderPass(commandBuffer);
 
-	if (vk_options.swapChain.postProcessActive) {
-		VkFramebuffer compositeFramebuffer = VK_PostProcessCompositeFramebuffer(vk_options.frame.imageIndex);
-
-		if (compositeFramebuffer != VK_NULL_HANDLE) {
-			VkRenderPassBeginInfo compositePassInfo = { 0 };
-
-			VK_PostProcessTransitionForSampling(commandBuffer, vk_options.frame.imageIndex);
-
-			compositePassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-			compositePassInfo.renderPass = VK_PostProcessRenderPass();
-			compositePassInfo.framebuffer = compositeFramebuffer;
-			compositePassInfo.renderArea.offset.x = 0;
-			compositePassInfo.renderArea.offset.y = 0;
-			compositePassInfo.renderArea.extent = vk_options.swapChain.imageSize;
-
-			vkCmdBeginRenderPass(commandBuffer, &compositePassInfo, VK_SUBPASS_CONTENTS_INLINE);
-			VK_PostProcessComposite(commandBuffer, vk_options.frame.imageIndex);
-			vkCmdEndRenderPass(commandBuffer);
-		}
+	if (vk_options.swapChain.postProcessActive && !vk_options.swapChain.sceneSplit) {
+		VK_CompositeScene(commandBuffer);
 	}
 
 	VK_ProfileFrameEnd(commandBuffer, frameIndex);
@@ -1234,7 +1295,7 @@ void VK_PopulateConfig(void)
 #define VK_DrawWaterSurfaces              VK_DrawWaterSurfaces
 #define VK_ScreenDrawStart                VK_NoOperation
 #define VK_EnsureFinished                 VK_NoOperation
-#define VK_Begin2DRendering               VK_NoOperation
+#define VK_Begin2DRendering               VK_Begin2DRendering
 #define VK_IsFramebufferEnabled3D         VK_False
 #define VK_RenderView                     VK_RenderView
 #define VK_PreRenderView                  VK_PreRenderView

@@ -22,6 +22,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef SERVERONLY
 #include "qwsvdef.h"
+#include "utils.h"
 
 #define VAR_HASHPOOL_SIZE 32
 #else
@@ -54,8 +55,19 @@ static void Cvar_AddCvarToGroup(cvar_t *var);
 #endif
 
 static cvar_t *cvar_hash[VAR_HASHPOOL_SIZE];
+cvar_t sys_nostdout = {"sys_nostdout", "0", CVAR_NO_RESET | CVAR_NOTFROMSERVER};
 cvar_t *cvar_vars;
 static char	*cvar_null_string = "";
+
+static qbool Cvar_AllowsUserCvar(const char *name)
+{
+	if (!name) {
+		return false;
+	}
+
+	// Keep backwards compatibility with teamplay configs that rely on "set nick".
+	return !strcasecmp(name, "nick");
+}
 
 // Use this to walk through all vars
 cvar_t* Cvar_Next(cvar_t *var)
@@ -231,8 +243,8 @@ void Cvar_SetEx(cvar_t *var, char *value, qbool ignore_callback)
 	// assign new value
 	var->string = new_val;
 	var->value = Q_atof (var->string);
-#ifndef SERVERONLY
 	var->integer = Q_atoi (var->string);
+#ifndef SERVERONLY
 	if (var->flags & CVAR_TRACKERCOLOR) {
 		TrackerStringToRGB_W(var->string, var->color);
 	}
@@ -343,7 +355,7 @@ void Cvar_Register(cvar_t *var)
 		return;
 
 #ifdef SERVERONLY
-	char* value;
+	char *value;
 
 	// first check to see if it has already been defined
 	if (old) {
@@ -358,7 +370,7 @@ void Cvar_Register(cvar_t *var)
 	}
 
 	// link the variable in
-	key = Com_HashKey(var->name);
+	key = Com_HashKey(var->name) % VAR_HASHPOOL_SIZE;
 	var->hash_next = cvar_hash[key];
 	cvar_hash[key] = var;
 	var->next = cvar_vars;
@@ -454,6 +466,7 @@ void Cvar_Register(cvar_t *var)
 #endif // !SERVERONLY
 }
 
+#ifndef SERVERONLY
 static void Cvar_ApplyLatchedUpdate(cvar_t* var)
 {
 	if (var->latchedString) {
@@ -467,6 +480,26 @@ static void Cvar_ApplyLatchedUpdate(cvar_t* var)
 		var->modified = true;
 	}
 }
+#endif
+
+// A command from the server (svc_stufftext and server-defined aliases, both executed
+// through cbuf_svc) must not touch a cvar flagged CVAR_NOTFROMSERVER.
+qbool Cvar_BlockedFromServer(cvar_t *var)
+{
+	if (var && (var->flags & CVAR_NOTFROMSERVER) && cbuf_current == &cbuf_svc) {
+		Con_Printf("Server tried setting %s cvar\n", var->name);
+		return true;
+	}
+	return false;
+}
+
+// A command from the server (cbuf_svc), from gamecode (cbuf_server) or from a demo
+// (cbuf_demo_extension) must not read a cvar flagged CVAR_NOUNSAFEEXPAND.
+qbool Cvar_HiddenFromServer(cvar_t *var)
+{
+	return var && (var->flags & CVAR_NOUNSAFEEXPAND) &&
+		(cbuf_current == &cbuf_svc || cbuf_current == &cbuf_server || cbuf_current == &cbuf_demo_extension);
+}
 
 qbool Cvar_Command (void)
 {
@@ -475,6 +508,10 @@ qbool Cvar_Command (void)
 	// check variables
 	if (!(v = Cvar_Find (Cmd_Argv(0))))
 		return false;
+
+	if (Cvar_BlockedFromServer(v)) {
+		return true;
+	}
 
 	if (Cmd_Argc() == 1) {
 #ifndef SERVERONLY
@@ -552,7 +589,7 @@ static void Cvar_Toggle_f_base (qbool use_regex)
 			}
 
 			for (var = cvar_vars; var; var = var->next) {
-				if (ReSearchMatch(var->name)) {
+				if (ReSearchMatch(var->name) && !Cvar_BlockedFromServer(var)) {
 					Cvar_Set(var, var->value ? "0" : "1");
 				}
 			}
@@ -564,6 +601,9 @@ static void Cvar_Toggle_f_base (qbool use_regex)
 
 			if (!(var)) {
 				Con_Printf("Unknown variable \"%s\"\n", name);
+				continue;
+			}
+			if (Cvar_BlockedFromServer(var)) {
 				continue;
 			}
 			Cvar_Set(var, var->value ? "0" : "1");
@@ -661,6 +701,7 @@ void Cvar_CvarList_re_f (void)
 	Cvar_CvarList (true);
 }
 
+#ifndef SERVERONLY
 static void Cvar_CvarEdit_f(void)
 {
 	cvar_t* cvar;
@@ -688,6 +729,7 @@ static void Cvar_CvarEdit_f(void)
 	memcpy(key_lines[edit_line] + 1, str2wcs(final_string), (strlen(final_string) + 1) * sizeof(wchar));
 	Q_free(s);
 }
+#endif
 
 cvar_t *Cvar_Create(const char *name, const char *string, int cvarflags)
 {
@@ -715,13 +757,13 @@ cvar_t *Cvar_Create(const char *name, const char *string, int cvarflags)
 	v->string = Q_strdup_named(string, name);
 	v->value = Q_atof(v->string);
 	v->flags = cvarflags;
+	v->integer = Q_atoi(v->string);
 #ifndef SERVERONLY
 	v->flags |= CVAR_USER_CREATED;
 	v->defaultvalue = Q_strdup_named(string, name);
 	if (cbuf_current == &cbuf_server) {
 		v->flags |= CVAR_MOD_CREATED;
 	}
-	v->integer = Q_atoi(v->string);
 	StringToRGB_W(v->string, v->color);
 	v->modified = true;
 #endif
@@ -793,10 +835,13 @@ void Cvar_Set_f (void)
 	var = Cvar_Find (var_name);
 
 	if (var) {
+		if (Cvar_BlockedFromServer(var)) {
+			return;
+		}
 		Cvar_Set(var, Cmd_Argv(2));
 	}
 	else {
-		if (Cmd_Exists(var_name)) {
+		if (Cmd_Exists(var_name) && !Cvar_AllowsUserCvar(var_name)) {
 			Con_Printf("\"%s\" is a command\n", var_name);
 			return;
 		}
@@ -820,6 +865,9 @@ void Cvar_Inc_f(void)
 	var = Cvar_Find(Cmd_Argv(1));
 	if (!var) {
 		Con_Printf("Unknown variable \"%s\"\n", Cmd_Argv(1));
+		return;
+	}
+	if (Cvar_BlockedFromServer(var)) {
 		return;
 	}
 	delta = (c == 3) ? atof(Cmd_Argv(2)) : 1;
@@ -874,14 +922,16 @@ void Cvar_Reset(qbool use_regex)
 
 		if (use_regex && re_search) {
 			for (var = cvar_vars; var; var = var->next) {
-				if (ReSearchMatch(var->name)) {
+				if (ReSearchMatch(var->name) && strcmp(var->string, var->defaultvalue) && !Cvar_BlockedFromServer(var)) {
 					Cvar_ResetVar(var);
 				}
 			}
 		}
 		else {
 			if ((var = Cvar_Find(name))) {
-				Cvar_ResetVar(var);
+				if (strcmp(var->string, var->defaultvalue) && !Cvar_BlockedFromServer(var)) {
+					Cvar_ResetVar(var);
+				}
 			}
 			else {
 				Com_Printf("%s : No variable with name %s\n", Cmd_Argv(0), name);
@@ -1126,6 +1176,9 @@ void Cvar_Set_tp_f(void)
 	var = Cvar_Find(var_name);
 
 	if (var) {
+		if (Cvar_BlockedFromServer(var)) {
+			return;
+		}
 		if (!var->teamplay) {
 			Com_Printf("\"%s\" is not a teamplay variable\n", var->name);
 			return;
@@ -1135,7 +1188,7 @@ void Cvar_Set_tp_f(void)
 		}
 	}
 	else {
-		if (Cmd_Exists(var_name)) {
+		if (Cmd_Exists(var_name) && !Cvar_AllowsUserCvar(var_name)) {
 			Com_Printf("\"%s\" is a command\n", var_name);
 			return;
 		}
@@ -1166,11 +1219,15 @@ static void Cvar_Set_ex_f(void)
 	var = Cvar_Find(var_name);
 
 	if (!var) {
-		if (Cmd_Exists(var_name)) {
+		if (Cmd_Exists(var_name) && !Cvar_AllowsUserCvar(var_name)) {
 			Com_Printf("\"%s\" is a command\n", var_name);
 			return;
 		}
 		var = Cvar_Create(var_name, "", 0);
+	}
+
+	if (Cvar_BlockedFromServer(var)) {
+		return;
 	}
 
 	Cmd_ExpandString(Cmd_Argv(2), text_exp);
@@ -1200,7 +1257,7 @@ void Cvar_Set_Alias_Str_f (void)
 	v = Cmd_AliasString( alias_name );
 
 	if ( !var) {
-		if (Cmd_Exists(var_name)) {
+		if (Cmd_Exists(var_name) && !Cvar_AllowsUserCvar(var_name)) {
 			Com_Printf ("\"%s\" is a command\n", var_name);
 			return;
 		}
@@ -1213,6 +1270,9 @@ void Cvar_Set_Alias_Str_f (void)
 	}
 	else if (!v) {
 		Com_Printf ("Unknown alias \"%s\"\n", alias_name);
+		return;
+	}
+	else if (Cvar_BlockedFromServer(var)) {
 		return;
 	}
 	else {
@@ -1240,7 +1300,7 @@ void Cvar_Set_Bind_Str_f(void)
 	keynum = Key_StringToKeynum(key_name);
 
 	if (!var) {
-		if (Cmd_Exists(var_name)) {
+		if (Cmd_Exists(var_name) && !Cvar_AllowsUserCvar(var_name)) {
 			Com_Printf("\"%s\" is a command\n", var_name);
 			return;
 		}
@@ -1253,6 +1313,9 @@ void Cvar_Set_Bind_Str_f(void)
 	}
 	else if (keynum == -1) {
 		Com_Printf("Unknown key \"%s\"\n", key_name);
+		return;
+	}
+	else if (Cvar_BlockedFromServer(var)) {
 		return;
 	}
 	else {
@@ -1351,6 +1414,10 @@ void Cvar_Set_Calc_f(void)
 
 	if (!var)
 		var = Cvar_Create (var_name, Cmd_Argv (2), 0);
+
+	if (Cvar_BlockedFromServer(var)) {
+		return;
+	}
 
 	a2 = Cmd_Argv (2);
 	a3 = Cmd_Argv (3);
@@ -1517,6 +1584,10 @@ void Cvar_Set_Eval_f(void)
 		if (!var)
 			var = Cvar_Create (var_name, Cmd_Argv (1), 0);
 
+		if (Cvar_BlockedFromServer(var)) {
+			return;
+		}
+
 		expression = Cmd_MakeArgs(2);
 
 		result = Expr_Eval(expression, NULL, &errn);
@@ -1572,7 +1643,9 @@ void Cvar_CleanUpTempVars (void)
 void Cvar_Init(void)
 {
 	Cmd_AddCommand("cvarlist", Cvar_CvarList_f);
+#ifndef SERVERONLY
 	Cmd_AddCommand("cvaredit", Cvar_CvarEdit_f);
+#endif
 	Cmd_AddCommand("cvarlist_re", Cvar_CvarList_re_f);
 	Cmd_AddCommand("toggle", Cvar_Toggle_f);
 	Cmd_AddCommand("set", Cvar_Set_f);
@@ -1599,14 +1672,22 @@ void Cvar_Init(void)
 
 	Cvar_ResetCurrentGroup();
 #endif
+
+	// Both client and server must honor -nostdout before filesystem startup prints to the terminal.
+	Cvar_Register(&sys_nostdout);
+	if (COM_CheckParm(cmdline_param_client_nostdoutput)) {
+		Cvar_Set(&sys_nostdout, "1");
+	}
 }
 
 void Cvar_Shutdown(void)
 {
 	cvar_t *cvar;
 	cvar_t *next;
+#ifndef SERVERONLY
 	cvar_group_t* group;
 	cvar_group_t* next_group;
+#endif
 
 	for (cvar = cvar_vars; cvar; cvar = next) {
 		next = cvar->next;
@@ -1634,6 +1715,7 @@ void Cvar_Shutdown(void)
 #endif
 }
 
+#ifndef SERVERONLY
 void Cvar_ExecuteQueuedChanges(void)
 {
 	cvar_t* cvar;
@@ -1697,3 +1779,4 @@ qbool Cvar_AnyModified(int flags)
 	}
 	return false;
 }
+#endif

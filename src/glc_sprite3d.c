@@ -30,8 +30,25 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "glc_vao.h"
 #include "tr_types.h"
 #include "glc_local.h"
+#include "r_program.h"
 #include "r_renderer.h"
 #include "r_texture.h"
+
+extern cvar_t cl_spray_colorize;
+
+static void GLC_Set3DSpriteSprayTint(qbool enabled)
+{
+	float tint[4] = { 1, 1, 1, 0 };
+
+	if (enabled && cl_spray_colorize.string[0]) {
+		tint[0] = cl_spray_colorize.color[0] / 255.0f;
+		tint[1] = cl_spray_colorize.color[1] / 255.0f;
+		tint[2] = cl_spray_colorize.color[2] / 255.0f;
+		tint[3] = 1;
+	}
+
+	R_ProgramUniform4fv(r_program_uniform_sprites_glc_sprayTint, tint);
+}
 
 static void GLC_Create3DSpriteVAO(void)
 {
@@ -124,6 +141,9 @@ static void GLC_Draw3DSpritesVertexArray(gl_sprite3d_batch_t* batch)
 	else if (GL_DrawElementsBaseVertexAvailable() && batch->allSameNumber && batch->numVertices[0] == 4 && batch->primitive_id == r_primitive_triangle_strip) {
 		GLC_DrawSequentialBatch(batch, indexes_start_quads, INDEXES_MAX_QUADS);
 	}
+	else if (GL_DrawElementsBaseVertexAvailable() && batch->allSameNumber && batch->numVertices[0] == 6 && batch->primitive_id == r_primitive_triangle_strip) {
+		GLC_DrawSequentialBatch(batch, indexes_start_beams, INDEXES_MAX_BEAMS);
+	}
 	else if (GL_DrawElementsBaseVertexAvailable() && batch->allSameNumber && batch->numVertices[0] == 9 && GL_Supported(R_SUPPORT_PRIMITIVERESTART)) {
 		GLC_DrawSequentialBatch(batch, indexes_start_sparks, INDEXES_MAX_SPARKS);
 	}
@@ -149,7 +169,7 @@ static void GLC_Draw3DSpritesVertexArray(gl_sprite3d_batch_t* batch)
 
 		while (last < batch->count) {
 			if (!R_TextureReferenceEqual(batch->textures[first], batch->textures[last])) {
-				GL_MultiDrawArrays(glPrimitiveTypes[batch->primitive_id], batch->glFirstVertices, batch->numVertices, last - first);
+				GL_MultiDrawArrays(glPrimitiveTypes[batch->primitive_id], batch->glFirstVertices + first, batch->numVertices + first, last - first);
 
 				if (R_TextureReferenceIsValid(batch->textures[last])) {
 					renderer.TextureUnitBind(0, batch->textures[last]);
@@ -162,7 +182,7 @@ static void GLC_Draw3DSpritesVertexArray(gl_sprite3d_batch_t* batch)
 			++last;
 		}
 
-		GL_MultiDrawArrays(glPrimitiveTypes[batch->primitive_id], batch->glFirstVertices, batch->numVertices, last - first);
+		GL_MultiDrawArrays(glPrimitiveTypes[batch->primitive_id], batch->glFirstVertices + first, batch->numVertices + first, last - first);
 	}
 }
 
@@ -227,6 +247,10 @@ void GLC_Draw3DSpritesInline(void)
 			continue;
 		}
 
+		if (R_ProgramInUse() == r_program_sprites_glc) {
+			GLC_Set3DSpriteSprayTint(batch->id == SPRITE3D_DECALS);
+		}
+
 		if (buffers.supported) {
 			GLC_Draw3DSpritesVertexArray(batch);
 		}
@@ -244,7 +268,7 @@ void GLC_Draw3DSpritesInline(void)
 void GLC_DrawSimpleItem(model_t* model, int skin, vec3_t org, float sprsize, vec3_t up, vec3_t right)
 {
 	texture_ref simpletexture = model->simpletexture[skin];
-	r_sprite3d_vert_t* vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, simpletexture, 0);
+	r_sprite3d_vert_t* vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, simpletexture);
 
 	if (vert) {
 		R_Sprite3DRender(vert, org, up, right, sprsize, -sprsize, -sprsize, sprsize, 1, 1, 0);
@@ -286,7 +310,12 @@ void GLC_DrawSpriteModel(entity_t* e)
 		VectorCopy(vright, right);
 	}
 
-	vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, frame->gl_texturenum, 0);
+	if (e->scale && e->scale != 1) {
+		VectorScale(up, e->scale, up);
+		VectorScale(right, e->scale, right);
+	}
+
+	vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, frame->gl_texturenum);
 	if (vert) {
 		vec3_t points[4];
 

@@ -2552,3 +2552,8 @@ void VID_SafeAreaInsets(float *left, float *right)
 	}
 }
 #endif
+// cl_sessions (several game windows driven by one process) is desktop-only;
+// a session coordinator never runs here.
+void VID_CoordinatorFrame(void)
+{
+}

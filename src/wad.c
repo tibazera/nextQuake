@@ -97,7 +97,7 @@ void W_LoadWadFile(const char *filename)
 	// only one .wad can be loaded at a time
 	W_FreeWadFile();
 
-	wad_base = FS_LoadHeapFile(filename, &wad_filesize);
+	wad_base = FS_LoadGameHeapFile(filename, &wad_filesize);
 
 	if (!wad_base) {
 		if (!strcmp(filename, "gfx.wad"))
@@ -133,7 +133,7 @@ void W_LoadWadFile(const char *filename)
 	}
 }
 
-lumpinfo_t *W_GetLumpinfo(const char *name)
+static lumpinfo_t *W_FindLumpinfo(const char *name)
 {
 	int i;
 	lumpinfo_t	*lump_p;
@@ -146,8 +146,22 @@ lumpinfo_t *W_GetLumpinfo(const char *name)
 		}
 	}
 
-	Sys_Error("W_GetLumpinfo: %s not found", name);
 	return NULL;
+}
+
+lumpinfo_t *W_GetLumpinfo(const char *name)
+{
+	lumpinfo_t* lump = W_FindLumpinfo(name);
+
+	if (!lump) {
+		Sys_Error("W_GetLumpinfo: %s not found", name);
+	}
+	return lump;
+}
+
+qbool W_LumpExists(const char *name)
+{
+	return W_FindLumpinfo(name) != NULL;
 }
 
 void* W_GetLumpName(const char *name)
@@ -275,10 +289,10 @@ void WAD3_LoadWadFile(const char *filename)
 	if (wad3_numlumps == TEXWAD_MAXIMAGES)
 		return;
 
-	if (!(file = FS_OpenVFS(va("textures/halflife/%s", filename), "rb", FS_ANY)))
-		if (!(file = FS_OpenVFS(va("textures/wad3/%s", filename), "rb", FS_ANY)))
-			if (!(file = FS_OpenVFS(va("textures/%s", filename), "rb", FS_ANY)))
-				if (!(file = FS_OpenVFS(filename, "rb", FS_ANY))) {
+	if (!(file = FS_OpenVFS(va("textures/halflife/%s", filename), "rb", FS_GAME)))
+		if (!(file = FS_OpenVFS(va("textures/wad3/%s", filename), "rb", FS_GAME)))
+			if (!(file = FS_OpenVFS(va("textures/%s", filename), "rb", FS_GAME)))
+				if (!(file = FS_OpenVFS(filename, "rb", FS_GAME))) {
 					Com_Printf("WAD3_LoadWadFile: couldn't load halflife wad \"%s\"", filename);
 					return;
 				}

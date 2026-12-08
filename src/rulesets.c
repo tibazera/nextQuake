@@ -23,9 +23,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "rulesets.h"
 #include "input.h"
 
-/* FIXME: Figure out a nicer way to do all this */
+extern cvar_t allow_triggers;
 
-static void Rulesets_OnChange_ruleset (cvar_t *var, char *value, qbool *cancel);
+/* FIXME: Figure out a nicer way to do all this */
 
 typedef struct rulesetDef_s {
 	ruleset_t ruleset;
@@ -35,6 +35,8 @@ typedef struct rulesetDef_s {
 	qbool restrictParticles;
 	qbool restrictPlay;
 	qbool restrictLogging;
+	qbool restrictInlay;
+	qbool restrictPogo;
 	qbool restrictRollAngle;
 	qbool restrictIPC;
 	qbool restrictExec;
@@ -44,22 +46,22 @@ typedef struct rulesetDef_s {
 } rulesetDef_t;
 
 static rulesetDef_t rulesetDef = {
-	rs_default,    // ruleset
-	72.0,          // maxfps
-	false,         // restrict triggers
-	false,         // restrict /packet command
-	false,         // restrict particles
-	false,         // restrict sound
-	false,         // restrict logging
-	false,         // restrict rollangle
-	false,         // restrict IPC
-	false,         // restrict /exec command
-	false,         // restrict /set_calc command
-	false,         // restrict /set_eval command
-	false          // restrict /set_ex command
+	rs_modern, 		// ruleset
+	77.0,			// maxfps
+	false,			// restrict triggers
+	true,			// restrict /packet command
+	false,			// restrict particles
+	true,			// restrict play
+	true,			// restrict logging
+	false,			// restrict inlay
+	false,			// retrict pogo
+	true,			// restrict rollangle
+	true,			// restrict IPC
+	false,			// restrict exec
+	false,			// restrict setCalc
+	true,			// restrict setEval
+	true			// restrict setEx
 };
-
-cvar_t ruleset = {"ruleset", "default", 0, Rulesets_OnChange_ruleset};
 
 qbool RuleSets_DisallowExternalTexture(struct model_s *mod)
 {
@@ -122,7 +124,7 @@ float RuleSets_ModelOutlineScale(void) {
 		case rs_qcon:
 			return bound(0.0f, gl_outline_scale_model.value, 1.0f);
 		default:
-			return bound(0.0f, gl_outline_scale_model.value, 5.0f);
+			return bound(0.0f, gl_outline_scale_model.value, 1.0f);
 	}
 }
 
@@ -143,6 +145,7 @@ qbool Rulesets_AllowTimerefresh(void)
 		case rs_smackdown:
 		case rs_smackdrive:
 		case rs_thunderdome:
+		case rs_modern:
 		case rs_qcon:
 			return (cl.standby || cl.spectator || cls.demoplayback);
 		default:
@@ -157,6 +160,7 @@ qbool Rulesets_AllowNoShadows(void)
 		case rs_smackdown:
 		case rs_smackdrive:
 		case rs_thunderdome:
+		case rs_modern:
 		case rs_qcon:
 			return false;
 		default:
@@ -183,7 +187,7 @@ float Rulesets_MaxFPS(void)
 
 qbool Rulesets_RestrictTriggers(void)
 {
-	return rulesetDef.restrictTriggers;
+	return !allow_triggers.integer;
 }
 
 qbool Rulesets_RestrictPlay(const char* name)
@@ -217,6 +221,16 @@ qbool Rulesets_RestrictParticles(void)
 	return !cl.spectator && !cls.demoplayback && !cl.standby && rulesetDef.restrictParticles && !r_refdef2.allow_cheats;
 }
 
+qbool Rulesets_RestrictInlay(void)
+{
+	return rulesetDef.restrictInlay;
+}
+
+qbool Rulesets_RestrictPogo(void)
+{
+	return rulesetDef.restrictPogo;
+}
+
 qbool Rulesets_RestrictIPC(void)
 {
 	return cls.state == ca_active && !cl.spectator && !cls.demoplayback && !cl.standby && rulesetDef.restrictIPC && cls.server_adr.type != NA_LOOPBACK;;
@@ -248,6 +262,7 @@ qbool Rulesets_RestrictTCL(void)
 		case rs_smackdown:
 		case rs_smackdrive:
 		case rs_thunderdome:
+		case rs_modern:
 		case rs_qcon:
 			return true;
 		case rs_mtfl:
@@ -267,376 +282,12 @@ const char *Rulesets_Ruleset(void)
 			return "thunderdome";
 		case rs_qcon:
 			return "qcon";
+		case rs_modern:
+			return "modern2020";
 		case rs_smackdrive:
 			return "smackdrive";
 		default:
 			return "default";
-	}
-}
-
-static void Rulesets_Smackdown(qbool enable)
-{
-	extern cvar_t cl_independentPhysics, cl_c2spps;
-	extern cvar_t cl_hud;
-	extern cvar_t cl_rollalpha;
-	extern cvar_t r_shiftbeam;
-	extern cvar_t allow_scripts;
-	extern cvar_t cl_iDrive;
-	extern cvar_t scr_allowsnap;
-	int i;
-
-	locked_cvar_t disabled_cvars[] = {
-		{&allow_scripts, "0"},  // disable movement scripting
-		{&cl_iDrive, "0"},      // disable strafing aid
-		{&cl_hud, "0"},         // allows you place any text on the screen & filter incoming messages (hud strings)
-		{&cl_rollalpha, "20"},  // allows you to not dodge while seeing enemies dodging
-		{&r_shiftbeam, "0"},    // perphaps some people would think this allows you to aim better (maybe should be added for demo playback and spectating only)
-		{&scr_allowsnap, "1"}
-	};
-
-	if (enable) {
-		for (i = 0; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++) {
-			Cvar_RulesetSet(disabled_cvars[i].var, disabled_cvars[i].value, 2);
-			Cvar_Set(disabled_cvars[i].var, disabled_cvars[i].value);
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) | CVAR_ROM);
-		}
-
-		if (cl_independentPhysics.value) {
-			Cvar_Set(&cl_c2spps, "0"); // people were complaining that player move is jerky with this. however this has not much to do with independent physics, but people are too paranoid about it
-			Cvar_SetFlags(&cl_c2spps, Cvar_GetFlags(&cl_c2spps) | CVAR_ROM);
-		}
-
-		rulesetDef.maxfps = 77;
-		rulesetDef.restrictTriggers = true;
-		rulesetDef.restrictPacket = true; // packet command could have been exploited for external timers
-		rulesetDef.restrictParticles = true;
-		rulesetDef.restrictLogging = true;
-		rulesetDef.restrictRollAngle = true;
-		rulesetDef.ruleset = rs_smackdown;
-		rulesetDef.restrictIPC = true;
-		rulesetDef.restrictExec = true;
-		rulesetDef.restrictSetCalc = true;
-		rulesetDef.restrictSetEval = true;
-		rulesetDef.restrictSetEx = true;
-		rulesetDef.restrictPlay = true;
-	} else {
-		for (i = 0; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++)
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) & ~CVAR_ROM);
-
-		if (cl_independentPhysics.value)
-			Cvar_SetFlags(&cl_c2spps, Cvar_GetFlags(&cl_c2spps) & ~CVAR_ROM);
-
-		rulesetDef.maxfps = 72.0;
-		rulesetDef.restrictTriggers = false;
-		rulesetDef.restrictPacket = false;
-		rulesetDef.restrictParticles = false;
-		rulesetDef.restrictLogging = false;
-		rulesetDef.restrictRollAngle = false;
-		rulesetDef.ruleset = rs_default;
-		rulesetDef.restrictIPC = false;
-		rulesetDef.restrictExec = false;
-		rulesetDef.restrictSetCalc = false;
-		rulesetDef.restrictSetEval = false;
-		rulesetDef.restrictSetEx = false;
-		rulesetDef.restrictPlay = false;
-	}
-}
-
-static void Rulesets_Qcon(qbool enable)
-{
-	extern cvar_t cl_independentPhysics, cl_c2spps;
-	extern cvar_t cl_hud;
-	extern cvar_t cl_rollalpha;
-	extern cvar_t r_shiftbeam;
-	extern cvar_t allow_scripts;
-	extern cvar_t cl_iDrive;
-	int i;
-
-	locked_cvar_t disabled_cvars[] = {
-		{&allow_scripts, "0"},  // disable movement scripting
-		{&cl_iDrive, "0"},      // disable strafing aid
-		{&cl_hud, "0"},         // allows you place any text on the screen & filter incoming messages (hud strings)
-		{&cl_rollalpha, "20"},  // allows you to not dodge while seeing enemies dodging
-		{&r_shiftbeam, "0"}     // perphaps some people would think this allows you to aim better (maybe should be added for demo playback and spectating only)
-	};
-
-	if (enable) {
-		for (i = 0; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++) {
-			Cvar_RulesetSet(disabled_cvars[i].var, disabled_cvars[i].value, 2);
-			Cvar_Set(disabled_cvars[i].var, disabled_cvars[i].value);
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) | CVAR_ROM);
-		}
-
-		if (cl_independentPhysics.value) {
-			Cvar_Set(&cl_c2spps, "0"); // people were complaining that player move is jerky with this. however this has not much to do with independent physics, but people are too paranoid about it
-			Cvar_SetFlags(&cl_c2spps, Cvar_GetFlags(&cl_c2spps) | CVAR_ROM);
-		}
-
-		rulesetDef.maxfps = 77;
-		rulesetDef.restrictTriggers = true;
-		rulesetDef.restrictPacket = true; // packet command could have been exploited for external timers
-		rulesetDef.restrictParticles = true;
-		rulesetDef.restrictPlay = true;
-		rulesetDef.restrictLogging = true;
-		rulesetDef.restrictRollAngle = true;
-		rulesetDef.ruleset = rs_qcon;
-		rulesetDef.restrictIPC = true;
-		rulesetDef.restrictExec = true;
-		rulesetDef.restrictSetCalc = true;
-		rulesetDef.restrictSetEval = true;
-		rulesetDef.restrictSetEx = true;
-	} else {
-		for (i = 0; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++)
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) & ~CVAR_ROM);
-
-		if (cl_independentPhysics.value)
-			Cvar_SetFlags(&cl_c2spps, Cvar_GetFlags(&cl_c2spps) & ~CVAR_ROM);
-
-		rulesetDef.maxfps = 72.0;
-		rulesetDef.restrictTriggers = false;
-		rulesetDef.restrictPacket = false;
-		rulesetDef.restrictParticles = false;
-		rulesetDef.restrictPlay = false;
-		rulesetDef.restrictLogging = false;
-		rulesetDef.restrictRollAngle = false;
-		rulesetDef.ruleset = rs_default;
-		rulesetDef.restrictIPC = false;
-		rulesetDef.restrictExec = false;
-		rulesetDef.restrictSetCalc = false;
-		rulesetDef.restrictSetEval = false;
-		rulesetDef.restrictSetEx = false;
-	}
-}
-static void Rulesets_Thunderdome(qbool enable)
-{
-	extern cvar_t cl_independentPhysics, cl_c2spps;
-	extern cvar_t cl_hud;
-	extern cvar_t r_shiftbeam;
-	extern cvar_t allow_scripts;
-	extern cvar_t cl_iDrive;
-	int i;
-
-	locked_cvar_t disabled_cvars[] = {
-		{&allow_scripts, "0"},  // disable movement scripting
-		{&cl_iDrive, "0"},      // disable strafing aid
-		{&cl_hud, "0"},         // allows you place any text on the screen & filter incoming messages (hud strings)
-		{&r_shiftbeam, "0"}     // perphaps some people would think this allows you to aim better (maybe should be added for demo playback and spectating only)
-	};
-
-	if (enable) {
-		for (i = 0; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++) {
-			Cvar_RulesetSet(disabled_cvars[i].var, disabled_cvars[i].value, 2);
-			Cvar_Set(disabled_cvars[i].var, disabled_cvars[i].value);
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) | CVAR_ROM);
-		}
-
-		if (cl_independentPhysics.value) {
-			Cvar_Set(&cl_c2spps, "0"); // people were complaining that player move is jerky with this. however this has not much to do with independent physics, but people are too paranoid about it
-			Cvar_SetFlags(&cl_c2spps, Cvar_GetFlags(&cl_c2spps) | CVAR_ROM);
-		}
-
-		rulesetDef.maxfps = 77;
-		rulesetDef.restrictTriggers = true;
-		rulesetDef.restrictPacket = true; // packet command could have been exploited for external timers
-		rulesetDef.restrictParticles = false;
-		rulesetDef.restrictLogging = true;
-		rulesetDef.restrictRollAngle = true;
-		rulesetDef.ruleset = rs_thunderdome;
-		rulesetDef.restrictIPC = true;
-		rulesetDef.restrictExec = true;
-		rulesetDef.restrictSetCalc = true;
-		rulesetDef.restrictSetEval = true;
-		rulesetDef.restrictSetEx = true;
-		rulesetDef.restrictPlay = true;
-	} else {
-		for (i = 0; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++)
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) & ~CVAR_ROM);
-
-		if (cl_independentPhysics.value)
-			Cvar_SetFlags(&cl_c2spps, Cvar_GetFlags(&cl_c2spps) & ~CVAR_ROM);
-
-		rulesetDef.maxfps = 72.0;
-		rulesetDef.restrictTriggers = false;
-		rulesetDef.restrictPacket = false;
-		rulesetDef.restrictParticles = false;
-		rulesetDef.restrictLogging = false;
-		rulesetDef.restrictRollAngle = false;
-		rulesetDef.ruleset = rs_default;
-		rulesetDef.restrictIPC = false;
-		rulesetDef.restrictExec = false;
-		rulesetDef.restrictSetCalc = false;
-		rulesetDef.restrictSetEval = false;
-		rulesetDef.restrictSetEx = false;
-		rulesetDef.restrictPlay = false;
-	}
-}
-static void Rulesets_MTFL(qbool enable)
-{
-	/* TODO:
-	   f_flashout trigger
-	   block all other ways to made textures flat(simple)
-	   ?disable external textures for detpacks, grenades, sentry, disp, etc?
-	 */
-	extern cvar_t cl_c2spps, r_fullbrightSkins;
-	extern cvar_t amf_detpacklights;
-	extern cvar_t gl_picmip, gl_max_size, r_drawflat;
-	extern cvar_t gl_textureless;
-
-	int i = 0;
-
-	locked_cvar_t disabled_cvars[] = {
-		{&r_drawflat, "0"},
-		{&amf_detpacklights, "0"},
-		{&gl_textureless, "0"},
-		{&r_fullbrightSkins, "0"},
-		{&cl_c2spps, "0"},
-	};
-
-	limited_cvar_max_t limited_max_cvars[] = {
-		{&gl_picmip, "3"},
-	};
-
-	limited_cvar_min_t limited_min_cvars[] = {
-		{&gl_max_size, "512"},
-	};
-
-	if (enable) {
-		for (; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++) {
-			Cvar_RulesetSet(disabled_cvars[i].var, disabled_cvars[i].value, 2);
-			Cvar_Set(disabled_cvars[i].var, disabled_cvars[i].value);
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) | CVAR_ROM);
-		}
-
-		for (i = 0; i < (sizeof(limited_max_cvars) / sizeof(limited_max_cvars[0])); i++) {
-			Cvar_RulesetSet(limited_max_cvars[i].var, limited_max_cvars[i].maxrulesetvalue, 1);
-			Cvar_SetFlags(limited_max_cvars[i].var, Cvar_GetFlags(limited_max_cvars[i].var) | CVAR_RULESET_MAX);
-		}
-
-		for (i = 0; i < (sizeof(limited_min_cvars) / sizeof(limited_min_cvars[0])); i++) {
-			Cvar_RulesetSet(limited_min_cvars[i].var, limited_min_cvars[i].minrulesetvalue, 0);
-			Cvar_SetFlags(limited_min_cvars[i].var, Cvar_GetFlags(limited_min_cvars[i].var) | CVAR_RULESET_MIN);
-		}
-
-		rulesetDef.restrictRollAngle = false;
-		rulesetDef.ruleset = rs_mtfl;
-		v_gamma.modified = true;
-	} else {
-		for (i = 0; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++)
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) & ~CVAR_ROM);
-
-		for (i = 0; i < (sizeof(limited_max_cvars) / sizeof(limited_max_cvars[0])); i++)
-			Cvar_SetFlags(limited_max_cvars[i].var, Cvar_GetFlags(limited_max_cvars[i].var) & ~CVAR_RULESET_MAX);
-
-		for (i = 0; i < (sizeof(limited_min_cvars) / sizeof(limited_min_cvars[0])); i++)
-			Cvar_SetFlags(limited_min_cvars[i].var, Cvar_GetFlags(limited_min_cvars[i].var) & ~CVAR_RULESET_MIN);
-
-		rulesetDef.ruleset = rs_default;
-		rulesetDef.restrictRollAngle = false;
-		v_gamma.modified = true;
-	}
-}
-
-static void Rulesets_Smackdrive(qbool enable)
-{
-	extern cvar_t cl_independentPhysics, cl_c2spps;
-	extern cvar_t cl_hud;
-	extern cvar_t cl_rollalpha;
-	extern cvar_t r_shiftbeam;
-	extern cvar_t allow_scripts;
-	extern cvar_t scr_allowsnap;
-	int i;
-
-	locked_cvar_t disabled_cvars[] = {
-		{&allow_scripts, "0"},  // disable movement scripting
-		{&cl_hud, "0"},         // allows you place any text on the screen & filter incoming messages (hud strings)
-		{&cl_rollalpha, "20"},  // allows you to not dodge while seeing enemies dodging
-		{&r_shiftbeam, "0"},    // perphaps some people would think this allows you to aim better (maybe should be added for demo playback and spectating only)
-		{&scr_allowsnap, "1"}
-	};
-
-	if (enable) {
-		for (i = 0; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++) {
-			Cvar_RulesetSet(disabled_cvars[i].var, disabled_cvars[i].value, 2);
-			Cvar_Set(disabled_cvars[i].var, disabled_cvars[i].value);
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) | CVAR_ROM);
-		}
-
-		if (cl_independentPhysics.value) {
-			Cvar_Set(&cl_c2spps, "0"); // people were complaining that player move is jerky with this. however this has not much to do with independent physics, but people are too paranoid about it
-			Cvar_SetFlags(&cl_c2spps, Cvar_GetFlags(&cl_c2spps) | CVAR_ROM);
-		}
-
-		rulesetDef.maxfps = 77;
-		rulesetDef.restrictTriggers = true;
-		rulesetDef.restrictPacket = true; // packet command could have been exploited for external timers
-		rulesetDef.restrictParticles = true;
-		rulesetDef.restrictLogging = true;
-		rulesetDef.restrictRollAngle = true;
-		rulesetDef.ruleset = rs_smackdrive;
-		rulesetDef.restrictIPC = true;
-		rulesetDef.restrictExec = true;
-		rulesetDef.restrictSetCalc = true;
-		rulesetDef.restrictSetEval = true;
-		rulesetDef.restrictSetEx = true;
-		rulesetDef.restrictPlay = true;
-	} else {
-		for (i = 0; i < (sizeof(disabled_cvars) / sizeof(disabled_cvars[0])); i++)
-			Cvar_SetFlags(disabled_cvars[i].var, Cvar_GetFlags(disabled_cvars[i].var) & ~CVAR_ROM);
-
-		if (cl_independentPhysics.value)
-			Cvar_SetFlags(&cl_c2spps, Cvar_GetFlags(&cl_c2spps) & ~CVAR_ROM);
-
-		rulesetDef.maxfps = 72.0;
-		rulesetDef.restrictTriggers = false;
-		rulesetDef.restrictPacket = false;
-		rulesetDef.restrictParticles = false;
-		rulesetDef.restrictLogging = false;
-		rulesetDef.restrictRollAngle = false;
-		rulesetDef.ruleset = rs_default;
-		rulesetDef.restrictIPC = false;
-		rulesetDef.restrictExec = false;
-		rulesetDef.restrictSetCalc = false;
-		rulesetDef.restrictSetEval = false;
-		rulesetDef.restrictSetEx = false;
-		rulesetDef.restrictPlay = false;
-	}
-}
-
-static void Rulesets_Default(void)
-{
-	rulesetDef.ruleset = rs_default;
-}
-
-void Rulesets_Init(void)
-{
-	int temp;
-
-	Cvar_SetCurrentGroup(CVAR_GROUP_USERINFO);
-	Cvar_Register(&ruleset);
-
-	if ((temp = COM_CheckParm(cmdline_param_client_ruleset)) && temp + 1 < COM_Argc()) {
-		if (!strcasecmp(COM_Argv(temp + 1), "smackdown")) {
-			Cvar_Set(&ruleset, "smackdown");
-			return;
-		} else if (!strcasecmp(COM_Argv(temp + 1), "thunderdome")) {
-			Cvar_Set(&ruleset, "thunderdome");
-			return;
-		} else if (!strcasecmp(COM_Argv(temp + 1), "mtfl")) {
-			Cvar_Set(&ruleset, "mtfl");
-			return;
-		} else if (!strcasecmp(COM_Argv(temp + 1), "qcon")) {
-			Cvar_Set(&ruleset, "qcon");
-			return;
-		} else if (!strcasecmp(COM_Argv(temp + 1), "smackdrive")) {
-			Cvar_Set(&ruleset, "smackdrive");
-			return;
-		} else if (!strcasecmp(COM_Argv(temp + 1), "default")){
-			Cvar_Set(&ruleset, "default");
-			return;
-		} else {
-			Rulesets_Default();
-			return;
-		}
 	}
 }
 
@@ -695,7 +346,7 @@ void Rulesets_OnChange_allow_scripts (cvar_t *var, char *value, qbool *cancel)
 	}
 }
 
-void Rulesets_OnChange_cl_delay_packet(cvar_t *var, char *value, qbool *cancel)
+void Rulesets_OnChange_cl_ping(cvar_t *var, char *value, qbool *cancel)
 {
 	int ival = Q_atoi(value);
 
@@ -704,19 +355,13 @@ void Rulesets_OnChange_cl_delay_packet(cvar_t *var, char *value, qbool *cancel)
 		return;
 	}
 
-	if (var == &cl_delay_packet && (ival < 0 || ival > CL_MAX_PACKET_DELAY * 2)) {
-		Com_Printf("%s must be between 0 and %d\n", var->name, CL_MAX_PACKET_DELAY * 2);
-		*cancel = true;
-		return;
-	}
-
-	if (var == &cl_delay_packet_dev && (ival < 0 || ival > CL_MAX_PACKET_DELAY_DEVIATION)) {
+	if (var == &cl_ping_dev && (ival < 0 || ival > CL_MAX_PACKET_DELAY_DEVIATION)) {
 		Com_Printf("%s must be between 0 and %d\n", var->name, CL_MAX_PACKET_DELAY_DEVIATION);
 		*cancel = true;
 		return;
 	}
 
-	if (var == &cl_delay_packet_target && (ival < 0 || ival > CL_MAX_PACKET_DELAY_TARGET)) {
+	if (var == &cl_ping && (ival < 0 || ival > CL_MAX_PACKET_DELAY_TARGET)) {
 		Com_Printf("%s must be between 0 and %d\n", var->name, CL_MAX_PACKET_DELAY_TARGET);
 		*cancel = true;
 		return;
@@ -725,18 +370,14 @@ void Rulesets_OnChange_cl_delay_packet(cvar_t *var, char *value, qbool *cancel)
 	if (cls.state == ca_active) {
 		if ((cl.standby) || (cl.teamfortress)) {
 			char announce[128];
-			int delay_target_ms = (var == &cl_delay_packet_target ? ival : cl_delay_packet_target.integer);
-			int delay_deviation = (var == &cl_delay_packet_dev ? ival : cl_delay_packet_dev.integer);
-			int delay_constant = (var == &cl_delay_packet ? ival : cl_delay_packet.integer);
+			int delay_target_ms = (var == &cl_ping ? ival : cl_ping.integer);
+			int delay_deviation = (var == &cl_ping_dev ? ival : cl_ping_dev.integer);
 
 			if (delay_target_ms) {
-				snprintf(announce, sizeof(announce), "say delay packet: target ping %d ms (%dms dev)\n", delay_target_ms, delay_deviation);
-			}
-			else if (delay_constant) {
-				snprintf(announce, sizeof(announce), "say delay packet: adding %d ms (%dms dev)\n", delay_constant, delay_deviation);
+				snprintf(announce, sizeof(announce), "say target ping: %d ms (%dms dev)\n", delay_target_ms, delay_deviation);
 			}
 			else {
-				snprintf(announce, sizeof(announce), "say delay packet: off\n");
+				snprintf(announce, sizeof(announce), "say target ping: off\n");
 			}
 
 			// allow in standby or teamfortress. For teamfortress, more often than not
@@ -752,6 +393,17 @@ void Rulesets_OnChange_cl_delay_packet(cvar_t *var, char *value, qbool *cancel)
 	else {
 		// allow in not fully connected state
 	}
+
+	if (*cancel) {
+		return;
+	}
+
+	if (var == &cl_ping && !!cl_ping.integer != !!ival) {
+		if (!ival) {
+			CL_UnqueOutputPacket(true);
+		}
+		CL_ClearQueuedPackets();
+	}
 }
 
 void Rulesets_OnChange_cl_iDrive(cvar_t *var, char *value, qbool *cancel)
@@ -764,8 +416,8 @@ void Rulesets_OnChange_cl_iDrive(cvar_t *var, char *value, qbool *cancel)
 		return;
 	}
 
-	if (fval != 0 && fval != 1) {
-		Com_Printf("Invalid value for %s, use 0 or 1.\n", var->name);
+	if (fval != 0 && fval != 1 && fval != 2 && fval != 3) {
+		Com_Printf("Invalid value for %s, use 0 or 1 or 2 or 3.\n", var->name);
 		*cancel = true;
 		return;
 	}
@@ -785,10 +437,105 @@ void Rulesets_OnChange_cl_iDrive(cvar_t *var, char *value, qbool *cancel)
 	}
 }
 
+void Rulesets_OnChange_cl_autohop(cvar_t *var, char *value, qbool *cancel)
+{
+	int ival = Q_atoi(value);	// this is used in the code
+	float fval = Q_atof(value); // this is used to check value validity
+
+	if (ival == var->integer && fval == var->value) {
+		// no change
+		return;
+	}
+
+	if (fval != 0 && fval != 1) {
+		Com_Printf("Invalid value for %s, use 0 or 1.\n", var->name);
+		*cancel = true;
+		return;
+	}
+
+	if (cls.state == ca_active) {
+		if (cl.standby) {
+			// allow in standby
+			Cbuf_AddText(va("say cl_autohop: %s\n", ival ? "on" : "off"));
+			IN_ResetAutohopState();
+		}
+		else {
+			// disallow during the match
+			Com_Printf("%s changes are not allowed during the match\n", var->name);
+			*cancel = true;
+			return;
+		}
+	} else {
+		// allow in not fully connected state
+		IN_ResetAutohopState();
+	}
+}
+
+void Rulesets_OnChange_cl_hud(cvar_t *var, char *value, qbool *cancel)
+{
+	int ival = Q_atoi(value);	// this is used in the code
+	float fval = Q_atof(value); // this is used to check value validity
+
+	if (ival == var->integer && fval == var->value) {
+		// no change
+		return;
+	}
+
+	if (fval != 0 && fval != 1) {
+		Com_Printf("Invalid value for %s, use 0 or 1.\n", var->name);
+		*cancel = true;
+		return;
+	}
+
+	if (cls.state == ca_active) {
+		if (cl.standby) {
+			// allow in standby
+			Cbuf_AddText(va("say qw262 hud: %s\n", ival ? "enabled" : "disabled"));
+		}
+		else {
+			// disallow during the match
+			Com_Printf("%s changes are not allowed during the match\n", var->name);
+			*cancel = true;
+		}
+	} else {
+		// allow in not fully connected state
+	}
+}
+
+void Rulesets_OnChange_inlay(cvar_t *var, char *value, qbool *cancel)
+{
+	int ival = Q_atoi(value);	// this is used in the code
+	float fval = Q_atof(value); // this is used to check value validity
+
+	if (ival == var->integer && fval == var->value) {
+		// no change
+		return;
+	}
+
+	if (fval != 0 && fval != 1) {
+		Com_Printf("Invalid value for %s, use 0 or 1.\n", var->name);
+		*cancel = true;
+		return;
+	}
+
+	if (cls.state == ca_active) {
+		if (cl.standby) {
+			// allow in standby
+			Cbuf_AddText(va("say teaminlay: %s\n", ival ? "enabled" : "disabled"));
+		}
+		else {
+			// disallow during the match
+			Com_Printf("%s changes are not allowed during the match\n", var->name);
+			*cancel = true;
+		}
+	} else {
+		// allow in not fully connected state
+	}
+}
+
 void Rulesets_OnChange_cl_fakeshaft(cvar_t *var, char *value, qbool *cancel)
 {
 	float fakeshaft = Q_atof(value);
-
 
 	if (!cl.spectator && cls.state != ca_disconnected) {
 		if (fakeshaft == 2)
@@ -802,80 +549,51 @@ void Rulesets_OnChange_cl_fakeshaft(cvar_t *var, char *value, qbool *cancel)
 	}
 }
 
-static void Rulesets_OnChange_ruleset(cvar_t *var, char *value, qbool *cancel)
+void Rulesets_OnChange_cl_rollalpha(cvar_t *var, char *value, qbool *cancel)
 {
-	extern void Cmd_ReInitAllMacro(void);
+	float fval = Q_atof(value); // this is used to check value validity
 
-	if (cls.state != ca_disconnected) {
-		Com_Printf("%s can be changed only when disconnected\n", var->name);
+	if (!cl.spectator && cls.state != ca_disconnected) {
+		if (fval == 20)
+			Cbuf_AddText(va("say rollalpha: %s\n", "disabled"));
+		else if (fval == 0)
+			Cbuf_AddText(va("say rollalpha: %s\n", "enabled"));
+		else
+			Cbuf_AddText(va("say rollalpha: %s\n", value));
+	}
+}
+
+void Rulesets_OnChange_allow_triggers(cvar_t *var, char *value, qbool *cancel)
+{
+	int ival = Q_atoi(value);	// this is used in the code
+	float fval = Q_atof(value); // this is used to check value validity
+
+	if (ival == var->integer && fval == var->value) {
+		// no change
+		return;
+	}
+
+	if (fval != 0 && fval != 1) {
+		Com_Printf("Invalid value for %s, use 0 or 1.\n", var->name);
 		*cancel = true;
 		return;
 	}
 
-	if (strncasecmp(value, "smackdown", sizeof("smackdown")) &&
-			strncasecmp(value, "thunderdome", sizeof("thunderdome")) &&
-			strncasecmp(value, "mtfl", sizeof("mtfl")) &&
-			strncasecmp(value, "qcon", sizeof("qcon")) &&
-			strncasecmp(value, "smackdrive", sizeof("smackdrive")) &&
-			strncasecmp(value, "default", sizeof("default"))) {
-		Com_Printf_State(PRINT_INFO, "Unknown ruleset \"%s\"\n", value);
-		*cancel = true;
-		return;
+	if (!cl.spectator && cls.state != ca_disconnected) {
+		if (cls.state == ca_active) {
+			if (cl.standby) {
+				if (ival)
+					Cbuf_AddText("say triggers enabled\n");
+				else
+					Cbuf_AddText("say triggers disabled\n");
+			}
+			else {
+				// disallow during the match
+				Com_Printf("%s changes are not allowed during the match\n", var->name);
+				*cancel = true;
+			}
+		}
 	}
-
-	// All checks passed  so we can remove old ruleset and set a new one
-	switch (rulesetDef.ruleset) {
-		case rs_mtfl:
-			Rulesets_MTFL(false);
-			break;
-		case rs_smackdown:
-			Rulesets_Smackdown(false);
-			break;
-		case rs_qcon:
-			Rulesets_Qcon(false);
-			break;
-		case rs_thunderdome:
-			Rulesets_Thunderdome(false);
-			break;
-		case rs_smackdrive:
-			Rulesets_Smackdrive(false);
-		case rs_default:
-			break;
-		default:
-			break;
-	}
-
-	// we need to mark custom textures in the memory (like for backpack and eyes) to be reloaded again
-	Cache_Flush();
-
-	if (!strncasecmp(value, "smackdown", sizeof("smackdown"))) {
-		Rulesets_Smackdown(true);
-		Com_Printf_State(PRINT_OK, "Ruleset Smackdown initialized\n");
-	} else if (!strncasecmp(value, "mtfl", sizeof("mtfl"))) {
-		Rulesets_MTFL(true);
-		Com_Printf_State(PRINT_OK, "Ruleset MTFL initialized\n");
-	} else if (!strncasecmp(value, "thunderdome", sizeof("thunderdome"))) {
-		Rulesets_Thunderdome(true);
-		Com_Printf_State(PRINT_OK, "Ruleset Thunderdome initialized\n");
-	} else if (!strncasecmp(value, "qcon", sizeof("qcon"))) {
-		Rulesets_Qcon(true);
-		Com_Printf_State(PRINT_OK, "Ruleset Qcon initialized\n");
-	} else if (!strncasecmp(value, "smackdrive", sizeof("smackdrive"))) {
-		Rulesets_Smackdrive(true);
-		Com_Printf_State(PRINT_OK, "Ruleset Smackdrive initialized\n");
-	} else if (!strncasecmp(value, "default", sizeof("default"))) {
-		Rulesets_Default();
-		Com_Printf_State(PRINT_OK, "Ruleset default initialized\n");
-	} else {
-		Sys_Error("OnChange_ruleset: WTF?\n");
-		// this will never happen
-		*cancel = true;
-		return;
-	}
-
-	Cmd_ReInitAllMacro();
-	IN_ClearProtectedKeys();
-	Info_SetValueForStarKey(cls.userinfo, "*rsn", value, MAX_INFO_STRING);
 }
 
 int Rulesets_MaxSequentialWaitCommands(void)
@@ -895,6 +613,7 @@ qbool Ruleset_BlockHudPicChange(void)
 	case rs_smackdown:
 	case rs_smackdrive:
 	case rs_thunderdome:
+	case rs_modern:
 		return cls.state != ca_disconnected && !(cl.standby || cl.spectator || cls.demoplayback);
 	default:
 		return false;

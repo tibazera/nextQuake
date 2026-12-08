@@ -163,15 +163,15 @@ static void VK_HudSetViewportScissor(VkCommandBuffer commandBuffer)
 	VK_InitialiseStructure(viewport);
 	viewport.x = 0.0f;
 	viewport.y = 0.0f;
-	viewport.width = (float)vk_options.swapChain.imageSize.width;
-	viewport.height = (float)vk_options.swapChain.imageSize.height;
+	viewport.width = (float)vk_options.swapChain.renderSize.width;
+	viewport.height = (float)vk_options.swapChain.renderSize.height;
 	viewport.minDepth = 0.0f;
 	viewport.maxDepth = 1.0f;
 
 	VK_InitialiseStructure(scissor);
 	scissor.offset.x = 0;
 	scissor.offset.y = 0;
-	scissor.extent = vk_options.swapChain.imageSize;
+	scissor.extent = vk_options.swapChain.renderSize;
 
 	vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 	vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
@@ -743,8 +743,8 @@ void VK_PostProcessComposite(VkCommandBuffer commandBuffer, uint32_t imageIndex)
 	// curve instead, which can wash the image to solid white.
 	push.gamma = paletteActive ? bound(0.3f, v_gamma.value, 3.0f) : 1.0f;
 	push.contrast = paletteActive ? bound(1.0f, v_contrast.value, 3.0f) : 1.0f;
-	push.invWidth = 1.0f / (float)max(1, vk_options.swapChain.imageSize.width);
-	push.invHeight = 1.0f / (float)max(1, vk_options.swapChain.imageSize.height);
+	push.invWidth = 1.0f / (float)max(1, vk_options.swapChain.sceneSize.width);
+	push.invHeight = 1.0f / (float)max(1, vk_options.swapChain.sceneSize.height);
 	push.fxaaEnabled = vid_framebuffer_fxaa.integer != 0 ? 1 : 0;
 
 	VK_HudSetViewportScissor(commandBuffer);
@@ -1297,8 +1297,8 @@ void VK_HudPrepareLines(void)
 
 static void VK_ExpandLineToQuad(glm_image_t* out, const glm_image_t* in, float thickness)
 {
-	float width = (float)max(1, vk_options.swapChain.imageSize.width);
-	float height = (float)max(1, vk_options.swapChain.imageSize.height);
+	float width = (float)max(1, vk_options.swapChain.renderSize.width);
+	float height = (float)max(1, vk_options.swapChain.renderSize.height);
 	float x0 = in[0].pos[0];
 	float y0 = in[0].pos[1];
 	float x1 = in[1].pos[0];

@@ -258,6 +258,30 @@ void VK_DestroyPostProcessResources(void)
 // themselves are allocated unconditionally in VK_CreatePostProcessResources
 // (called once per swapchain build) so toggling these cvars live never needs
 // a restart.
+// vid_framebuffer_scale > 1 draws the 3D scene at 1/scale of the swapchain
+// size (same meaning as VID_ScaledWidth3D on GL). Values <= 1 keep native
+// resolution: supersampling is not worth it on phones. Not combined with
+// MSAA, whose resolve attachment is the swapchain image itself.
+VkExtent2D VK_SceneSizeWanted(void)
+{
+	extern cvar_t vid_framebuffer_scale;
+	VkExtent2D size = vk_options.swapChain.imageSize;
+	float scale = vid_framebuffer_scale.value;
+
+	if (scale > 1.0f && vk_options.msaaSamples <= VK_SAMPLE_COUNT_1_BIT) {
+		scale = min(scale, 4.0f);
+		size.width = max(1, (uint32_t)(size.width / scale));
+		size.height = max(1, (uint32_t)(size.height / scale));
+	}
+	return size;
+}
+
+static qbool VK_SceneScaled(void)
+{
+	VkExtent2D wanted = VK_SceneSizeWanted();
+	return wanted.width != vk_options.swapChain.imageSize.width || wanted.height != vk_options.swapChain.imageSize.height;
+}
+
 qbool VK_PostProcessActive(void)
 {
 	extern cvar_t v_gamma, v_contrast;
@@ -270,6 +294,10 @@ qbool VK_PostProcessActive(void)
 	// shader must stay a no-op, or any non-default gl_gamma/gl_contrast washes
 	// the image out (e.g. gl_gamma 0.4 + gl_contrast 2 -> pow(2,0.4) > 1, clamps
 	// to white) even though GL itself never applies that curve in this mode.
+	if (VK_SceneScaled()) {
+		return true;
+	}
+
 	if (!vid_software_palette.integer) {
 		return vid_framebuffer_fxaa.integer != 0;
 	}
@@ -287,6 +315,7 @@ qbool VK_CreatePostProcessResources(void)
 	VkDescriptorPoolCreateInfo poolInfo;
 
 	VK_DestroyPostProcessResources();
+	vk_options.swapChain.sceneSize = VK_SceneSizeWanted();
 
 	if (mainRenderPass == VK_NULL_HANDLE || compositeRenderPass == VK_NULL_HANDLE || !vk_options.swapChain.imageCount) {
 		return false;
@@ -310,8 +339,8 @@ qbool VK_CreatePostProcessResources(void)
 		VkImageView mainAttachments[3];
 
 		if (!VK_CreateImageResource(
-				vk_options.swapChain.imageSize.width,
-				vk_options.swapChain.imageSize.height,
+				vk_options.swapChain.sceneSize.width,
+				vk_options.swapChain.sceneSize.height,
 				1,
 				VK_SAMPLE_COUNT_1_BIT,
 				vk_options.physicalDeviceSurfaceFormat.format,
@@ -355,8 +384,10 @@ qbool VK_CreatePostProcessResources(void)
 		framebufferInfo.renderPass = mainRenderPass;
 		framebufferInfo.attachmentCount = msaa ? 3 : 2;
 		framebufferInfo.pAttachments = mainAttachments;
-		framebufferInfo.width = vk_options.swapChain.imageSize.width;
-		framebufferInfo.height = vk_options.swapChain.imageSize.height;
+		// smaller than the shared depth image when scaled: allowed, attachments
+		// only need to be at least the framebuffer size
+		framebufferInfo.width = vk_options.swapChain.sceneSize.width;
+		framebufferInfo.height = vk_options.swapChain.sceneSize.height;
 		framebufferInfo.layers = 1;
 
 		if (vkCreateFramebuffer(vk_options.logicalDevice, &framebufferInfo, NULL, &vk_options.swapChain.postProcessFramebuffers[i]) != VK_SUCCESS) {

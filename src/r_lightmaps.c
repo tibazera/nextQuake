@@ -84,11 +84,11 @@ static void R_BuildDlightList (msurface_t *surf)
 	dlightbits = surf->dlightbits;
 
 	for (lnum = 0; lnum < MAX_DLIGHTS && dlightbits; lnum++) {
-		if (!(surf->dlightbits & (1 << lnum))) {
+		if (!(surf->dlightbits & (1u << lnum))) {
 			continue;		// not lit by this light
 		}
 
-		dlightbits &= ~(1<<lnum);
+		dlightbits &= ~(1u << lnum);
 
 		dist = PlaneDiff(cl_dlights[lnum].origin, surf->plane);
 		irad = (cl_dlights[lnum].radius - fabs(dist)) * 256;
@@ -244,6 +244,10 @@ static void R_BuildLightMap(msurface_t *surf, byte *dest, int stride, uint32_t f
 		for (maps = 0; maps < MAXLIGHTMAPS && surf->styles[maps] != 255; maps++) {
 			scale = d_lightstylevalue[surf->styles[maps]];
 			surf->cached_light[maps] = scale;	// 8.8 fraction
+			// a face with styles can have light offset -1, and so no samples
+			if (!lightmap) {
+				continue;
+			}
 			// it sucks that blocklights is an int array. we can still massively
 			// overbright though, just not underbright quite as accurately
 			// (still quite a bit more than rgb8 precision there).
@@ -293,7 +297,7 @@ static void R_BuildLightMap(msurface_t *surf, byte *dest, int stride, uint32_t f
 			m = max(r, g);
 			m = max(m, b);
 			if (m > ((255 << 16) + (1 << 15))) {
-				unsigned s = (((255 << 16) + (1 << 15)) << 8) / m;
+				unsigned s = (((255u << 16) + (1 << 15)) << 8) / m;
 				r = (r >> 8) * s;
 				g = (g >> 8) * s;
 				b = (b >> 8) * s;
@@ -547,7 +551,11 @@ void R_RenderAllDynamicLightmaps(model_t *model)
 	R_TraceLeaveFunctionRegion;
 }
 
-// returns a lightmap number and the position inside it
+// Returns the lightmap given a block of w by h samples, which
+// R_LightmapCreateForSurface keeps within the size of a lightmap, and puts
+// the position of the block in it in x and y. A block may lie up to the
+// last column and row of a lightmap, so when none has room, the empty
+// lightmaps added hold it, and the recursion ends there.
 static int LightmapAllocBlock(int w, int h, int *x, int *y)
 {
 	int i, j, best, best2;
@@ -560,7 +568,7 @@ static int LightmapAllocBlock(int w, int h, int *x, int *y)
 	for (texnum = last_lightmap_updated; texnum < lightmap_array_size; texnum++, last_lightmap_updated++) {
 		best = LIGHTMAP_HEIGHT + 1;
 
-		for (i = 0; i < LIGHTMAP_WIDTH - w; i++) {
+		for (i = 0; i <= LIGHTMAP_WIDTH - w; i++) {
 			best2 = 0;
 
 			for (j = i; j < i + w; j++) {
@@ -775,8 +783,8 @@ static void R_BuildLightmapData(msurface_t* surf, int surfnum)
 
 	lightmap_flags = 0xFFFFFFFF;
 	for (maps = 0; maps < MAXLIGHTMAPS && surf->styles[maps] != 255; maps++) {
-		lightmap_flags &= ~(0xFF << (8 * maps));
-		lightmap_flags |= surf->styles[maps] << (8 * maps);
+		lightmap_flags &= ~(0xFFu << (8 * maps));
+		lightmap_flags |= (unsigned int)surf->styles[maps] << (8 * maps);
 	}
 
 	for (t = 0; t < tmax; ++t) {
@@ -920,18 +928,28 @@ void R_BuildLightmaps(void)
 		// assign in order based on texture and then by size
 		if (r_lightmap_packbytexture.integer) {
 			msurface_t** surfaces = Q_malloc(m->numsurfaces * sizeof(msurface_t*));
+			int* first_surf = Q_malloc(m->numtextures * sizeof(int));
+			int* next_surf = Q_malloc(m->numsurfaces * sizeof(int));
+
+			// Chain surfaces by texture, to avoid scanning them all per texture
+			memset(first_surf, -1, m->numtextures * sizeof(int));
+			for (i = m->numsurfaces - 1; i >= 0; i--) {
+				int miptex = m->surfaces[i].texinfo->miptex;
+
+				if (miptex >= 0 && miptex < m->numtextures) {
+					next_surf[i] = first_surf[miptex];
+					first_surf[miptex] = i;
+				}
+			}
 
 			for (t = 0; t < m->numtextures; ++t) {
 				int surface_count = 0;
 
 				// create list of surfaces that need processed for this texture
-				for (i = 0; i < m->numsurfaces; i++) {
+				for (i = first_surf[t]; i >= 0; i = next_surf[i]) {
 					qbool isTurb = (m->surfaces[i].flags & SURF_DRAWTURB);
 					qbool isSky = (m->surfaces[i].flags & SURF_DRAWSKY);
 
-					if (m->surfaces[i].texinfo->miptex != t) {
-						continue;
-					}
 					if (isSky || m->surfaces[i].lightmaptexturenum >= 0) {
 						continue;
 					}
@@ -957,6 +975,8 @@ void R_BuildLightmaps(void)
 			}
 
 			Q_free(surfaces);
+			Q_free(first_surf);
+			Q_free(next_surf);
 		}
 
 		// Double-check: go through all textures again

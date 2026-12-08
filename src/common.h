@@ -37,6 +37,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "cvar.h"
 #include "cmd.h"
 #include "net.h"
+
+// Opt in to qwprot's scale fields for both legacy and replacement deltas.
+#ifndef FTE_PEXT_SCALE
+#define FTE_PEXT_SCALE 0x00000002
+#endif
 #include "protocol.h"
 #include "cmodel.h"
 #include "cmdline_params.h"
@@ -68,21 +73,25 @@ typedef enum
 //============================================================================
 
 // per-level limits
-#define CL_MAX_EDICTS           2048	// FIXME: ouch! ouch! ouch!
-#define MAX_EDICTS              2048    // can't encode more than this, see SV_WriteDelta
+#define CL_MAX_EDICTS           32768   // Includes world slot zero
+#define MAX_EDICTS              32768   // RD world ceiling; legacy packet limits remain separate
+#define MAX_LEGACY_EDICTS       2048    // QW packet entities with ENTITYDBL/ENTITYDBL2
 #define MAX_EDICTS_SAFE         512     // lower limit, to make sure no client limits exceeded
 #define MAX_LIGHTSTYLES         64
 #define MAX_MODELS              4096    // can't encode more than this, see SV_WriteDelta
-#define MAX_STATIC_ENTITIES     2048
+#define MAX_STATIC_ENTITIES     4096    // common limit in other engines
+#define MAX_LEGACY_STATIC_ENTITIES 2048 // clients without replacement deltas stop here
 #define MAX_VWEP_MODELS         32	    // could be increased to 256
-#define MAX_SOUNDS              256	    // so they cannot be blindly increased
+#define MAX_SOUNDS_LEGACY       256     // byte sound indices, including reserved slot 0
+#define MAX_SOUNDS              4096    // SOUNDDBL sound indices, including reserved slot 0
 
 #define	SAVEGAME_COMMENT_LENGTH 39
 
 //============================================================================
 
 // stats are integers communicated to the client by the server
-#define	MAX_CL_STATS		32
+#define	MAX_WIRE_STATS		32	// Standard stats understood by legacy MVD/QTV clients
+#define	MAX_CL_STATS		MAX_WIRE_STATS
 
 #define STAT_HEALTH             0
 //define STAT_FRAGS             1
@@ -134,7 +143,7 @@ typedef enum
 #define	IT_SIGIL1               (1<<28)
 #define	IT_SIGIL2               (1<<29)
 #define	IT_SIGIL3               (1<<30)
-#define	IT_SIGIL4               (1<<31)
+#define	IT_SIGIL4               (1u<<31)
 
 //
 // entity effects
@@ -201,6 +210,8 @@ int COM_GetFloatTokens(const char *s, float *fl_array, int fl_array_size);
 
 void COM_Init (void);
 
+qbool COM_IsAbsolutePath(const char *path);
+qbool COM_IsExplicitOSPath(const char *path);
 const char *COM_SkipPath (const char *pathname);
 char *COM_SkipPathWritable (char *pathname);
 char *COM_FitPath(char *dest, int destination_size, char *src, int size_to_fit);
@@ -236,28 +247,29 @@ struct cache_user_s;
 extern char	com_gamedir[MAX_OSPATH];
 extern char	com_basedir[MAX_OSPATH];
 extern char	com_gamedirfile[MAX_QPATH];
+#ifndef SERVERONLY
 extern char com_homedir[MAX_PATH];
-
-extern qbool file_from_gamedir;	// set if file came from a gamedir (and gamedir wasn't id1/qw)
+#endif
 
 void FS_InitFilesystem (void);
 void FS_Shutdown(void);
-void FS_SetGamedir (char *dir, qbool force);
+qbool FS_SetGamedir (char *dir, qbool force);
 int FS_FOpenFile (const char *filename, FILE **file);
 int FS_FOpenPathFile (const char *filename, FILE **file);
-byte *FS_LoadTempFile (char *path, int *len);
-byte *FS_LoadHunkFile (char *path, int *len);
-byte *FS_LoadHeapFile (const char *path, int *len);
-qbool FS_WriteFile(const char *filename, const void *data, int len); //The filename will be prefixed by com_basedir
+byte *FS_LoadGameHeapFile(const char *path, int *len);
+byte *FS_LoadGameConfig(const char *path, const char **search_path);
+byte *FS_LoadGameHunkFile(const char *path, int *len);
+byte *FS_LoadGameTempFile(const char *path, int *len);
+byte *FS_LoadOSPathHeapFile(const char *path, int *len);
+byte *FS_LoadOSPathTempFile(char *path, int *len);
+qbool FS_WriteFile(const char *filename, const void *data, int len); // Write a loose file through FS_GAME_OS.
 qbool FS_WriteFile_2(const char *filename, const void *data, int len); //The filename used as is
 void FS_CreatePath (char *path);
 int FS_FCreateFile (char *filename, FILE **file, char *path, char *mode);
 char *FS_LegacyDir (char *media_dir);
 
-int FS_FileLength (FILE *f);
+long FS_FileLength (FILE *f);
 int FS_FileOpenRead (char *path, FILE **hndl);
-
-char * FS_Locate_GetPath (const char *file);
 
 //============================================================
 // Alternative variant manipulation with info strings
@@ -379,18 +391,25 @@ struct usercmd_s;
 extern struct usercmd_s nullcmd;
 
 void MSG_WriteChar (sizebuf_t *sb, int c);
+/* Shared signon/demo soundlist framing; refuses an undersized chunk atomically. */
+qbool MSG_WriteSoundListChunk(sizebuf_t *msg, char *const *sounds,
+                             int count, int cursor, int limit, int *next);
 void MSG_WriteByte (sizebuf_t *sb, int c);
 void MSG_WriteShort (sizebuf_t *sb, int c);
 void MSG_WriteLong (sizebuf_t *sb, int c);
 void MSG_WriteFloat (sizebuf_t *sb, float f);
 void MSG_WriteString (sizebuf_t *sb, const char *s);
+#ifndef SERVERONLY
 void MSG_WriteUnterminatedString (sizebuf_t *sb, char *s);
+#endif
 void MSG_WriteCoord (sizebuf_t *sb, float f);
 void MSG_WriteLongCoord (sizebuf_t *sb, float f);
 void MSG_WriteAngle (sizebuf_t *sb, float f);
 void MSG_WriteAngle16 (sizebuf_t *sb, float f);
-int MSG_WriteDeltaUsercmd (sizebuf_t *sb, struct usercmd_s *from, struct usercmd_s *cmd, unsigned int mvdsv_extensions);
+int MSG_WriteDeltaUsercmd (sizebuf_t *sb, const struct usercmd_s *from, const struct usercmd_s *cmd, unsigned int mvdsv_extensions);
+#ifndef SERVERONLY
 void MSG_WriteDeltaEntity  (entity_state_t *from, entity_state_t *to, sizebuf_t *msg, qbool force, unsigned int fte_extensions, unsigned int mvdsv_extensions);
+#endif
 
 extern	int	msg_readcount;
 extern	qbool	msg_badread; // set if a read goes beyond end of message
@@ -406,13 +425,36 @@ char *MSG_ReadString (void);
 char *MSG_ReadStringLine (void);
 
 float MSG_ReadCoord (void);
+#ifndef SERVERONLY
 float MSG_ReadFloatCoord (void);
+#endif
 float MSG_ReadAngle (void);
 float MSG_ReadAngle16 (void);
-void MSG_ReadDeltaUsercmd (struct usercmd_s *from, struct usercmd_s *cmd, int protoversion);
+void MSG_ReadDeltaUsercmd (const struct usercmd_s *from, struct usercmd_s *cmd, int protoversion);
 
 void MSG_ReadData (void *data, int len);
 void MSG_ReadSkip(int bytes);
+
+/* Dirty selections travel through pending/history; transient values are taken
+ * from the current state when emitted. Only movetype/weaponframe persist in predinfo. */
+typedef struct {
+	unsigned int fields;                // UF_* fields, without wire extension/width flags.
+	byte pred_fields;                   // UFP_MOVETYPE / UFP_WEAPONFRAME_OLD changes.
+} rd_delta_t;
+
+/* Base RD field codec, shared by live networking and demo startup writers. */
+void MSG_RD_InitState(rd_entity_state_t *state);
+rd_delta_t MSG_RD_SelectDelta(const rd_entity_state_t *from, const rd_entity_state_t *to, qbool remote);
+/* Ordinary RD references; read failure sets msg_badread and returns -1. */
+qbool MSG_RD_WriteEntityRef(sizebuf_t *msg, unsigned int number);
+#ifndef SERVERONLY
+int MSG_RD_ReadEntityRef(void);
+#endif
+/* Atomic RD update/removal index; independent of runtime entity capacity. */
+qbool MSG_RD_WriteEntityIndex(sizebuf_t *msg, unsigned int number, qbool remove);
+qbool MSG_RD_WriteEntity(sizebuf_t *msg, const rd_entity_state_t *state, rd_delta_t delta, qbool floatcoords);
+qbool MSG_RD_WriteRemove(sizebuf_t *msg, int number);
+qbool MSG_RD_WriteBaseline(sizebuf_t *msg, const rd_entity_state_t *state, qbool numbered, qbool floatcoords);
 
 //============================================================================
 
@@ -437,6 +479,7 @@ void Host_Abort (void);	 // longjmp() to Host_Frame
 void Host_EndGame (void); // kill local client and server
 void Host_Error (char *error, ...);
 void Host_Quit (void);
+void Host_QuitSession(qbool save_config);
 
 void CL_Init (void);
 void CL_Shutdown (void);
@@ -454,6 +497,7 @@ void SV_Error (char *error, ...);
 
 void COM_ParseIPCData(const char *buf, unsigned int bufsize);
 
+qbool COM_FormatPlayDemoCommand(char *command, size_t size, const char *path);
 qbool COM_CheckArgsForPlayableFiles(char *commandbuf_out, unsigned int commandbuf_size);
 
 int Com_TranslateMapChecksum (const char *mapname, int checksum);
@@ -467,4 +511,3 @@ unsigned char *Q_yelltext(unsigned char *str);
 int Q_namecmp(const char* s1, const char* s2);
 
 #endif /* !__COMMON_H__ */
-

@@ -21,12 +21,45 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifndef CLIENTONLY
 #include "qwsvdef.h"
-#ifndef SERVERONLY
-#include "pcre2.h"
+#ifdef PCRE2_CODE_UNIT_WIDTH
+#include <pcre2.h>
 #endif
 
 #define MAX_DEMOINFO_SIZE (1024 * 200)
 static char chartbl[256];
+
+void SV_MVDEmbedStartTimestamp(void)
+{
+	mvdhidden_block_header_t header;
+	uint64_t v;
+	byte buf[10];
+	int len = 0;
+
+	if (!sv.mvdrecording) {
+		return;
+	}
+
+	// ULE128-encode the millisecond timestamp: 7 data bits per byte, MSB set
+	// on every byte except the last. Aligns with the remaster's variable-length
+	// int convention and extends gracefully past 64 bits.
+	v = Sys_TimestampMilliseconds();
+	while (v >= 0x80) {
+		buf[len++] = (byte)((v & 0x7F) | 0x80);
+		v >>= 7;
+	}
+	buf[len++] = (byte)v;
+
+	header.length = LittleLong(len);
+	header.type_id = LittleShort(mvdhidden_demo_start_timestamp_ms);
+
+	if (!MVDWrite_HiddenBlockBegin(sizeof(header.length) + sizeof(header.type_id) + len)) {
+		return;
+	}
+
+	MVD_SZ_Write(&header.length, sizeof(header.length));
+	MVD_SZ_Write(&header.type_id, sizeof(header.type_id));
+	MVD_SZ_Write(buf, len);
+}
 
 /*
 ====================
@@ -66,13 +99,13 @@ void CleanName_Init (void)
 	chartbl[33] = chartbl[33 + 128] = '!';
 
 	// #
-	chartbl[35] = chartbl[35 + 128] = '#';
+	// chartbl[35] = chartbl[35 + 128] = '#';
 
 	// %
-	chartbl[37] = chartbl[37 + 128] = '%';
+	// chartbl[37] = chartbl[37 + 128] = '%';
 
 	// &
-	chartbl[38] = chartbl[38 + 128] = '&';
+	// chartbl[38] = chartbl[38 + 128] = '&';
 
 	// '
 	chartbl[39] = chartbl[39 + 128] = '\'';
@@ -147,10 +180,11 @@ qbool SV_DirSizeCheck (void)
 	dir_t	dir;
 	file_t	*list;
 	int	n;
+	char path[MAX_OSPATH + MAX_DEMO_NAME];
 
 	if ((int)sv_demoMaxDirSize.value)
 	{
-		dir = Sys_listdir(va("%s/%s", fs_gamedir, sv_demoDir.string), ".*", SORT_NO/*BY_DATE*/);
+		dir = Sys_listdir(SV_DemoDirPath(), ".*", SORT_NO/*BY_DATE*/);
 		if ((float)dir.size > sv_demoMaxDirSize.value * 1024)
 		{
 			if ((int)sv_demoClearOld.value <= 0)
@@ -168,10 +202,9 @@ qbool SV_DirSizeCheck (void)
 			qsort((void *)list, dir.numfiles, sizeof(file_t), Sys_compare_by_date);
 			for (; list->name[0] && n > 0; list++)
 			{
-				if (list->isdir)
+				if (list->isdir || !SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, list->name))
 					continue;
-				Sys_remove(va("%s/%s/%s", fs_gamedir, sv_demoDir.string, list->name));
-				//Con_Printf("Remove %d - %s/%s/%s\n", n, fs_gamedir, sv_demoDir.string, list->name);
+				Sys_remove(path);
 				n--;
 			}
 
@@ -182,57 +215,59 @@ qbool SV_DirSizeCheck (void)
 	return true;
 }
 
-void Run_sv_demotxt_and_sv_onrecordfinish (const char *dest_name, const char *dest_path, qbool destroyfiles)
+// Append a quoted file argument followed by a space. Allow two bytes per input byte.
+static char *SV_AppendRecordArg(char *out, const char *value)
 {
-	char path[MAX_OSPATH];
+	const char *p = value;
 
-	snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, dest_path, dest_name);
-	strlcpy(path + strlen(path) - 3, "txt", MAX_OSPATH - strlen(path) + 3);
-
-	if ((int)sv_demotxt.value && !destroyfiles) // dont keep txt's for deleted demos
-	{
-		FILE *f;
-		char *text;
-
-		if (sv_demotxt.value == 2)
-		{
-			if ((f = fopen (path, "a+t")))
-				fclose(f); // at least made empty file, but do not owerwite
+	*out++ = '"';
+	while (*p) {
+#ifndef _WIN32
+		// Sys_Script passes these arguments through the POSIX shell.
+		if (strchr("\\\"$`", *p)) {
+			*out++ = '\\';
 		}
-		else if ((f = fopen (path, "w+t")))
-		{
-			text = SV_PrintTeams();
-			fwrite(text, strlen(text), 1, f);
-			fflush(f);
-			fclose(f);
-		}
+#endif
+		*out++ = *p++;
 	}
+#ifdef _WIN32
+	// A trailing backslash must not escape the closing quote in the Windows command line.
+	while (p > value && p[-1] == '\\') {
+		*out++ = '\\';
+		--p;
+	}
+#endif
+	*out++ = '"';
+	*out++ = ' ';
+	return out;
+}
 
-	if (sv_onrecordfinish.string[0] && !destroyfiles) // dont gzip deleted demos
+void SV_RunOnRecordFinish(char *relpath, qbool destroyfiles)
+{
+	if (sv_onrecordfinish.string[0] && !destroyfiles)
 	{
 		extern redirect_t sv_redirected;
 		redirect_t old = sv_redirected;
-		char *p;
-	
-		if ((p = strchr(sv_onrecordfinish.string, ' ')) != NULL)
-			*p = 0; // strip parameters
-	
-		strlcpy(path, dest_name, sizeof(path));
-#ifdef SERVERONLY
-		COM_StripExtension(path);
-#else
-		COM_StripExtension(path, path, sizeof(path));
-#endif
+		char *name = strrchr(relpath, '/');
+		char *args, *out, *extension;
 
-		sv_redirected = RD_NONE; // onrecord script is called always from the console
-		Cmd_TokenizeString(va("script %s \"%s\" \"%s\" %s", sv_onrecordfinish.string, dest_path, path, p != NULL ? p+1 : ""));
+		*name++ = '\0';
+		extension = strrchr(name, '.');
 
-		if (p)
-			*p = ' '; // restore params
+		if (extension) {
+			*extension = '\0';
+		}
+		args = Q_malloc(2 * (strlen(relpath) + strlen(name)) + sizeof("\"\" \"\" "));
+		out = SV_AppendRecordArg(args, relpath);
+		out = SV_AppendRecordArg(out, name);
+		*out = '\0';
 
-		SV_Script_f();
-	
+		// Only the configured script and its extra arguments use the command parser.
+		Cmd_TokenizeString(va("script %s", sv_onrecordfinish.string));
+		sv_redirected = RD_NONE;
+		SV_RunScript(args);
 		sv_redirected = old;
+		Q_free(args);
 	}
 
 	// force cache rebuild.
@@ -341,15 +376,21 @@ void SV_DemoList (qbool use_regex)
 	int		i, j, n;
 	int		files[MAX_DIRFILES + 1];
 
+#ifdef PCRE2_CODE_UNIT_WIDTH
 	PCRE2_SIZE	error_offset;
 	pcre2_code	*preg;
 	pcre2_match_data *match_data = NULL;
 	int error;
+#else
+	int	r;
+	pcre	*preg;
+	const char	*errbuf;
+#endif
 
 	memset(files, 0, sizeof(files));
 
-	Con_Printf("Listing content of %s/%s/%s\n", fs_gamedir, sv_demoDir.string, sv_demoRegexp.string);
-	dir = Sys_listdir(va("%s/%s", fs_gamedir, sv_demoDir.string), sv_demoRegexp.string, SORT_BY_DATE);
+	Con_Printf("Listing content of %s/%s\n", SV_DemoDirPath(), sv_demoRegexp.string);
+	dir = Sys_listdir(SV_DemoDirPath(), sv_demoRegexp.string, SORT_BY_DATE);
 	list = dir.files;
 	if (!list->name[0])
 	{
@@ -362,12 +403,13 @@ void SV_DemoList (qbool use_regex)
 		{
 			if (use_regex)
 			{
+#ifdef PCRE2_CODE_UNIT_WIDTH
 				if (!(preg = pcre2_compile((PCRE2_SPTR)Q_normalizetext(Cmd_Argv(j)), PCRE2_ZERO_TERMINATED, PCRE2_CASELESS, &error, &error_offset, NULL)))
 				{
 					PCRE2_UCHAR error_str[256];
 					pcre2_get_error_message(error, error_str, sizeof(error_str));
-					Con_Printf("SV_DemoList: pcre2_compile(%s) error: %s at offset %d\n",
-					           Cmd_Argv(j), error_str, error_offset);
+					Con_Printf("SV_DemoList: pcre2_compile(%s) error: %s at offset %zu\n",
+					           Cmd_Argv(j), error_str, (size_t)error_offset);
 					pcre2_code_free(preg);
 					break;
 				}
@@ -383,6 +425,29 @@ void SV_DemoList (qbool use_regex)
 					}
 					break;
 				}
+#else
+				if (!(preg = pcre_compile(Q_normalizetext(Cmd_Argv(j)),	PCRE_CASELESS, &errbuf, &r, NULL)))
+				{
+					Con_Printf("Sys_listdir: pcre_compile(%s) error: %s at offset %d\n",
+					           Cmd_Argv(j), errbuf, r);
+					pcre_free(preg);
+					break;
+				}
+				switch (r = pcre_exec(preg, NULL, list->name,
+				                      strlen(list->name), 0, 0, NULL, 0))
+				{
+				case 0:
+					pcre_free(preg);
+					continue;
+				case PCRE_ERROR_NOMATCH:
+					break;
+				default:
+					Con_Printf("Sys_listdir: pcre_exec(%s, %s) error code: %d\n",
+					           Cmd_Argv(j), list->name, r);
+				}
+				pcre_free(preg);
+				break;
+#endif
 			}
 			else
 			{
@@ -455,7 +520,7 @@ char *SV_MVDNum (int num)
 		if ((c = strlen(name2)) > 5)
 			name2[c - 5] = '\0'; // crop quoted extension '\.mvd'
 
-		dir = Sys_listdir(va("%s/%s", fs_gamedir, sv_demoDir.string),
+		dir = Sys_listdir(SV_DemoDirPath(),
 						  va("^%s%s", name2, sv_demoRegexp.string), SORT_NO);
 		list = dir.files;
 		if (dir.numfiles > 1)
@@ -474,7 +539,7 @@ char *SV_MVDNum (int num)
 		return dir.files[0].name;
 	}
 
-	dir = Sys_listdir(va("%s/%s", fs_gamedir, sv_demoDir.string), sv_demoRegexp.string, SORT_BY_DATE);
+	dir = Sys_listdir(SV_DemoDirPath(), sv_demoRegexp.string, SORT_BY_DATE);
 	list = dir.files;
 
 	if (num & 0x00800000)
@@ -500,6 +565,7 @@ char *SV_MVDNum (int num)
 }
 
 #define OVECCOUNT 3
+#ifdef PCRE2_CODE_UNIT_WIDTH
 char *SV_MVDName2Txt (const char *name)
 {
 	char	s[MAX_OSPATH];
@@ -523,8 +589,8 @@ char *SV_MVDName2Txt (const char *name)
 	{
 		PCRE2_UCHAR error_str[256];
 		pcre2_get_error_message(error, error_str, sizeof(error_str));
-		Con_Printf("SV_MVDName2Txt: pcre2_compile(%s) error: %s at offset %d\n",
-					sv_demoRegexp.string, error_str, error_offset);
+		Con_Printf("SV_MVDName2Txt: pcre2_compile(%s) error: %s at offset %zu\n",
+					sv_demoRegexp.string, error_str, (size_t)error_offset);
 		pcre2_code_free(preg);
 		return NULL;
 	}
@@ -553,7 +619,7 @@ char *SV_MVDName2Txt (const char *name)
 		if (ovector[0] + 5 > MAX_OSPATH)
 			len = MAX_OSPATH - 5;
 		else
-			len = ovector[0];
+			len = (int)ovector[0];
 	}
 	s[len++] = '.';
 	s[len++] = 't';
@@ -567,6 +633,63 @@ char *SV_MVDName2Txt (const char *name)
 	//Con_Printf("%d) %s, %s\n", r, name, s);
 	return va("%s", s);
 }
+#else
+char *SV_MVDName2Txt (const char *name)
+{
+	char	s[MAX_OSPATH];
+	int		len;
+
+	int		r, ovector[OVECCOUNT];
+	pcre	*preg;
+	const char	*errbuf;
+
+	if (!name)
+		return NULL;
+
+	if (!*name)
+		return NULL;
+
+	strlcpy(s, name, MAX_OSPATH);
+	len = strlen(s);
+
+	if (!(preg = pcre_compile(sv_demoRegexp.string, PCRE_CASELESS, &errbuf, &r, NULL)))
+	{
+		Con_Printf("SV_MVDName2Txt: pcre_compile(%s) error: %s at offset %d\n",
+					sv_demoRegexp.string, errbuf, r);
+		pcre_free(preg);
+		return NULL;
+	}
+	r = pcre_exec(preg, NULL, s, len, 0, 0, ovector, OVECCOUNT);
+	pcre_free(preg);
+	if (r < 0)
+	{
+		switch (r)
+		{
+		case PCRE_ERROR_NOMATCH:
+			return NULL;
+		default:
+			Con_Printf("SV_MVDName2Txt: pcre_exec(%s, %s) error code: %d\n",
+						sv_demoRegexp.string, s, r);
+			return NULL;
+		}
+	}
+	else
+	{
+		if (ovector[0] + 5 > MAX_OSPATH)
+			len = MAX_OSPATH - 5;
+		else
+			len = ovector[0];
+	}
+	s[len++] = '.';
+	s[len++] = 't';
+	s[len++] = 'x';
+	s[len++] = 't';
+	s[len]   = '\0';
+
+	//Con_Printf("%d) %s, %s\n", r, name, s);
+	return va("%s", s);
+}
+#endif
 
 static char *SV_MVDTxTNum (int num)
 {
@@ -595,7 +718,7 @@ void SV_MVDRemove_f (void)
 		// remove all demos with specified token
 		ptr++;
 
-		dir = Sys_listdir(va("%s/%s", fs_gamedir, sv_demoDir.string), sv_demoRegexp.string, SORT_BY_DATE);
+		dir = Sys_listdir(SV_DemoDirPath(), sv_demoRegexp.string, SORT_BY_DATE);
 		list = dir.files;
 		for (i = 0;list->name[0]; list++)
 		{
@@ -605,7 +728,8 @@ void SV_MVDRemove_f (void)
 					SV_MVDStop_f(); // FIXME: probably we must stop not all demos, but only partial dest
 
 				// stop recording first;
-				snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string, list->name);
+				if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, list->name))
+					continue;
 				if (!Sys_remove(path))
 				{
 					Con_Printf("removing %s...\n", list->name);
@@ -634,7 +758,10 @@ void SV_MVDRemove_f (void)
 	strlcpy(name, Cmd_Argv(1), MAX_DEMO_NAME);
 	COM_DefaultExtension(name, ".mvd", sizeof(name));
 
-	snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string, name);
+	if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, name)) {
+		Con_Printf("Invalid or too long demo path\n");
+		return;
+	}
 
 	if (sv.mvdrecording && DestByName(name) /*!strcmp(name, demo.name)*/)
 		SV_MVDStop_f(); // FIXME: probably we must stop not all demos, but only partial dest
@@ -690,7 +817,10 @@ void SV_MVDRemoveNum_f (void)
 		if (sv.mvdrecording && DestByName(name)/*!strcmp(name, demo.name)*/)
 			SV_MVDStop_f(); // FIXME: probably we must stop not all demos, but only partial dest
 
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string, name);
+		if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, name)) {
+			Con_Printf("Invalid or too long demo path\n");
+			return;
+		}
 		if (!Sys_remove(path))
 		{
 			Con_Printf("demo %s successfully removed\n", name);
@@ -737,7 +867,7 @@ void SV_MVDInfoAdd_f (void)
 			return;
 		}
 
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string, SV_MVDName2Txt(demoname));
+		name = SV_MVDName2Txt(demoname);
 	}
 	else {
 		name = SV_MVDTxTNum(Q_atoi(Cmd_Argv(1)));
@@ -746,8 +876,11 @@ void SV_MVDInfoAdd_f (void)
 			Con_Printf("invalid demo num\n");
 			return;
 		}
+	}
 
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string, name);
+	if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, name)) {
+		Con_Printf("Invalid or too long demo path\n");
+		return;
 	}
 
 	if ((f = fopen(path, !strcmp(Cmd_Argv(1), "**") ? "a+b" : "a+t")) == NULL)
@@ -811,8 +944,9 @@ void SV_MVDEmbedInfo_f(void)
 	FILE* src;
 	byte* buf;
 	size_t sz;
-	char name[MAX_OSPATH];
+	const char* name;
 	char path[MAX_OSPATH];
+	int path_length;
 
 	if (Cmd_Argc() == 1) {
 		Con_Printf("Embeds contents of a file into mvd/qtv stream\n");
@@ -820,10 +954,14 @@ void SV_MVDEmbedInfo_f(void)
 		return;
 	}
 
-	// No config files, no sub-directories
-	strlcpy(name, Cmd_Argv(1), sizeof(name));
-	snprintf(path, MAX_OSPATH, "%s/%s", fs_gamedir, Cmd_Argv(1));
-	if (FS_UnsafeFilename(path) || !strcasecmp(COM_FileExtension(name), "cfg")) {
+	name = Cmd_Argv(1);
+	if (FS_UnsafeFilename(name) || FS_HasAmbiguousWindowsPath(name) || !strcasecmp(COM_FileExtension(name), "cfg")) {
+		Con_Printf("Unsafe filename detected - cancelled\n");
+		return;
+	}
+
+	path_length = snprintf(path, sizeof(path), "%s/%s", fs_gamedir, name);
+	if (path_length < 0 || (size_t)path_length >= sizeof(path)) {
 		Con_Printf("Unsafe filename detected - cancelled\n");
 		return;
 	}
@@ -895,15 +1033,14 @@ void SV_MVDInfoRemove_f (void)
 
 	if (!strcmp(Cmd_Argv(1), "*"))
 	{
-		if (!sv.mvdrecording || !demo.dest)
+		if (!sv.mvdrecording || !demo.dest || !demo.dest->name)
 		{
 			Con_Printf("Not recording demo!\n");
 			return;
 		}
 
-//		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, demo.path, SV_MVDName2Txt(demo.name));
-// FIXME: dunno is this right, just using first dest, also may be we must use demo.dest->path instead of sv_demoDir
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string, SV_MVDName2Txt(demo.dest->name));
+		// FIXME: Use the original record_path for the active destination.
+		name = SV_MVDName2Txt(demo.dest->name);
 	}
 	else
 	{
@@ -914,8 +1051,11 @@ void SV_MVDInfoRemove_f (void)
 			Con_Printf("invalid demo num\n");
 			return;
 		}
+	}
 
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string, name);
+	if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, name)) {
+		Con_Printf("Invalid or too long demo path\n");
+		return;
 	}
 
 	if (Sys_remove(path))
@@ -941,15 +1081,14 @@ void SV_MVDInfo_f (void)
 
 	if (!strcmp(Cmd_Argv(1), "*"))
 	{
-		if (!sv.mvdrecording || !demo.dest)
+		if (!sv.mvdrecording || !demo.dest || !demo.dest->name)
 		{
 			Con_Printf("Not recording demo!\n");
 			return;
 		}
 
-//		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, demo.path, SV_MVDName2Txt(demo.name));
-// FIXME: dunno is this right, just using first dest, also may be we must use demo.dest->path instead of sv_demoDir
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string, SV_MVDName2Txt(demo.dest->name));
+		// FIXME: Use the original record_path for the active destination.
+		name = SV_MVDName2Txt(demo.dest->name);
 	}
 	else
 	{
@@ -960,8 +1099,11 @@ void SV_MVDInfo_f (void)
 			Con_Printf("invalid demo num\n");
 			return;
 		}
+	}
 
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string, name);
+	if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, name)) {
+		Con_Printf("Invalid or too long demo path\n");
+		return;
 	}
 
 	if ((f = fopen(path, "rt")) == NULL)
@@ -1000,7 +1142,7 @@ void SV_LastScores_f (void)
 		if ((demos = Q_atoi(Cmd_Argv(1))) <= 0)
 			demos = MAXDEMOS;
 
-	dir = Sys_listdir(va("%s/%s", fs_gamedir, sv_demoDir.string),
+	dir = Sys_listdir(SV_DemoDirPath(),
 	                  sv_demoRegexp.string, SORT_BY_DATE);
 	if (!dir.numfiles)
 	{
@@ -1023,8 +1165,10 @@ void SV_LastScores_f (void)
 
 	for (i = dir.numfiles - demos; i < dir.numfiles; )
 	{
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string,
-					SV_MVDName2Txt(dir.files[i].name));
+		if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, SV_MVDName2Txt(dir.files[i].name))) {
+			++i;
+			continue;
+		}
 
 		Con_Printf("%i. ", ++i);
 		if ((f = fopen(path, "rt")) == NULL)
@@ -1079,7 +1223,7 @@ void SV_LastStats_f (void)
 		}
 	}
 
-	dir = Sys_listdir(va("%s/%s", fs_gamedir, sv_demoDir.string), sv_demoRegexp.string,
+	dir = Sys_listdir(SV_DemoDirPath(), sv_demoRegexp.string,
 			SORT_BY_DATE);
 
 	if (!dir.numfiles)
@@ -1099,13 +1243,14 @@ void SV_LastStats_f (void)
 
 	for (i = dir.numfiles - limit; i < dir.numfiles; i++)
 	{
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, sv_demoDir.string,
-					SV_MVDName2Txt(dir.files[i].name));
+		if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, SV_MVDName2Txt(dir.files[i].name)))
+			continue;
 
 		if ((f = fopen(path, "rt")) != NULL)
 		{
 			if (FS_FileLength(f) == 0) {
-			    continue;
+				fclose(f);
+				continue;
 			}
 
 			if (i != dir.numfiles - limit)

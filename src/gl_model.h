@@ -24,8 +24,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "spritegn.h"
 #include "bspfile.h"
 
-#define VBO_FIELDOFFSET(type, field) (void*)((uintptr_t)&(((type*)0)->field))
-#define VK_VBO_FIELDOFFSET(type, field) (uint32_t)((uintptr_t)&(((type*)0)->field))
+#include <stddef.h>
+
+#define VBO_FIELDOFFSET(type, field) ((void*)(uintptr_t)offsetof(type, field))
+#define VK_VBO_FIELDOFFSET(type, field) ((uint32_t)offsetof(type, field))
 
 /*
 d*_t structures are on-disk representations
@@ -77,6 +79,7 @@ typedef struct texture_s {
 	unsigned int        gl_texture_index;
 	float               gl_texture_scaleS;
 	float               gl_texture_scaleT;
+	int                 gl_material_index;           //number in the model, consecutive for textures in the same array
 
 	int                 index;
 } texture_t;
@@ -184,7 +187,7 @@ typedef struct msurface_s {
 	int                 firstedge;                  // look up in model->surfedges[], negative numbers
 	int                 numedges;                   // are backwards edges
 	
-	short               texturemins[2];
+	int texturemins[2];
 	short               extents[2];
 
 	short               lmshift;
@@ -206,7 +209,7 @@ typedef struct msurface_s {
 
 	// lighting info
 	int                 dlightframe;
-	int                 dlightbits;
+	unsigned int        dlightbits;
 
 	// This is not an OpenGL texture name, it's the lightmap index
 	int                 lightmaptexturenum;
@@ -543,7 +546,12 @@ typedef struct model_s {
 
 	byte*               visdata;
 	int                 visdata_length;
+	int                 vis_rowbytes;       // aligned width of map-owned visibility scratch
+	byte*               vis_novis;          // all-visible row, including padding
+	byte*               vis_decompressed;   // borrowed until the next row decode
+	byte*               vis_merged;         // separate mask for two-leaf water visibility
 	byte*               lightdata;
+	int lightdata_length;
 	size_t              lightdatasamplesize;
 
 	int					bspversion;
@@ -578,11 +586,19 @@ typedef struct model_s {
 	qbool               texturechains_have_lumas;
 
 	int                 renderfx;
+
+	// Scripted particle effect types. 0 is a valid type, so every loaded
+	// model must be given P_INVALID or an association.
+	int                 emiteffect;
+	int                 traileffect;
+	unsigned int        emitflags;      // PSCRIPT_EMIT_*
+	struct pscript_surftri_s *surftris; // surfaces that emit their texture's effect
+	struct pscript_surftriblock_s *surftriblocks;
+	double              surftritime;    // emission clock of surftris
 } model_t;
 
 //============================================================================
 
-void	Mod_Init (void);
 void	Mod_ClearAll (void);
 model_t *Mod_ForName (const char *name, qbool crash);
 void	*Mod_Extradata (model_t *mod); // handles caching
@@ -646,5 +662,8 @@ extern mplane_t frustum[4];
 
 
 #define DEFAULT_LMSHIFT     4
+// CalcSurfaceExtents keeps the texture coordinates of surfaces within this
+// many texels of 0, so that the difference of two fits an int
+#define MAX_TEXTURE_COORD   (1 << 30)
 
 #endif	// __MODEL__

@@ -599,7 +599,7 @@ void VK_LoadPipelineCache(void)
 {
 	VkPipelineCacheCreateInfo cacheInfo = { 0 };
 	int cacheLen = 0;
-	byte* cacheData = FS_LoadHeapFile(VK_PIPELINE_CACHE_FILE, &cacheLen);
+	byte* cacheData = FS_LoadGameHeapFile(VK_PIPELINE_CACHE_FILE, &cacheLen);
 	qbool headerValid = false;
 
 	if (cacheData && (size_t)cacheLen >= sizeof(vk_pipeline_cache_header_t)) {

@@ -445,15 +445,15 @@ static void VK_WorldSetViewportScissor(VkCommandBuffer commandBuffer)
 	VK_InitialiseStructure(viewport);
 	viewport.x = 0.0f;
 	viewport.y = 0.0f;
-	viewport.width = (float)vk_options.swapChain.imageSize.width;
-	viewport.height = (float)vk_options.swapChain.imageSize.height;
+	viewport.width = (float)vk_options.swapChain.renderSize.width;
+	viewport.height = (float)vk_options.swapChain.renderSize.height;
 	viewport.minDepth = 0.0f;
 	viewport.maxDepth = 1.0f;
 
 	VK_InitialiseStructure(scissor);
 	scissor.offset.x = 0;
 	scissor.offset.y = 0;
-	scissor.extent = vk_options.swapChain.imageSize;
+	scissor.extent = vk_options.swapChain.renderSize;
 
 	vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 	vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
@@ -2179,7 +2179,8 @@ static void VK_WorldReopenMainRenderPass(VkCommandBuffer commandBuffer)
 	}
 	renderPassInfo.renderArea.offset.x = 0;
 	renderPassInfo.renderArea.offset.y = 0;
-	renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
+	renderPassInfo.renderArea.extent = vk_options.swapChain.postProcessActive ? vk_options.swapChain.sceneSize : vk_options.swapChain.imageSize;
+	vk_options.swapChain.renderSize = renderPassInfo.renderArea.extent;
 	renderPassInfo.clearValueCount = sizeof(clearValues) / sizeof(clearValues[0]);
 	renderPassInfo.pClearValues = clearValues;
 

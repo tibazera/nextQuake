@@ -29,7 +29,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define EZQUAKE_SCREEN_HEADER
 
 qbool MenuScene_Active(void); // menu_scene.c
-
+// the main menu background map, if loaded, replaces the full screen console while disconnected
 #define		SCR_NEED_CONSOLE_BACKGROUND		(cls.state < ca_active && !cl.intermission && !MenuScene_Active())
 
 void SCR_Init (void);
@@ -53,6 +53,9 @@ void SCR_CenterPrint(const char *str);
 void SCR_CenterPrint_Clear(void);
 void SCR_CenterPrint_Init(void);
 void SCR_CenterString_Draw(void);
+
+void SCR_MapVote(char *str);
+void SCR_FinishMapVote(void);
 
 extern	float		scr_con_current;
 extern	float		scr_conlines;		// lines of console to display
@@ -127,6 +130,18 @@ extern double cursor_x, cursor_y;
 
 // kazik, HUD, incremented every screen update, never reset
 extern  int         host_screenupdatecount;
+
+
+// spectator info
+
+typedef struct ti_spec_s {
+
+	int 		client;
+
+	int			tracknum;
+	double		time; // when we recive last update about this player, so we can guess disconnects and etc
+
+} ti_spec_t;
 
 // scr_teaminfo
 

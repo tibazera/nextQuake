@@ -36,6 +36,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_sprite3d.h"
 #include "r_state.h"
 #include "r_matrix.h"
+#include "menu_scene.h"
 
 texture_ref GL_FramebufferTextureReference(framebuffer_id id, fbtex_id tex_id);
 qbool GLM_CompilePostProcessVAO(void);
@@ -49,7 +50,7 @@ qbool GLM_CompileWorldGeometryProgram(void)
 		// Initialise program for drawing image
 		R_ProgramCompile(r_program_fx_world_geometry);
 
-		if (!GL_VersionAtLeast(4, 2) && R_ProgramReady(r_program_fx_world_geometry)) {
+		if (!GL_ShaderBindingsSupported() && R_ProgramReady(r_program_fx_world_geometry)) {
 			R_ProgramUse(r_program_fx_world_geometry);
 			R_ProgramUniform1i(r_program_uniform_fxworldgeometry_normaltex, 0);
 		}
@@ -139,6 +140,7 @@ void GLM_RenderView(void)
 	R_TraceLeaveNamedRegion();
 
 	renderer.Draw3DSprites();
+	GLM_DrawSceneTris();
 
 	GLM_DrawWorldModelBatch(alpha_surfaces);
 
@@ -149,7 +151,7 @@ void GLM_PrepareModelRendering(qbool vid_restart)
 {
 	GLM_BuildCommonTextureArrays(vid_restart);
 
-	if (cls.state != ca_disconnected) {
+	if (cls.state != ca_disconnected || MenuScene_HasWorld()) {
 		R_CreateInstanceVBO();
 		R_CreateAliasModelVBO();
 		R_BrushModelCreateVBO();

@@ -157,15 +157,15 @@ void GLM_DrawImage(float x, float y, float width, float height, float tex_s, flo
 	++imageData.imageCount;
 }
 
-void GLM_AdjustImages(int first, int last, float x_offset, float y_offset)
+void GLM_AdjustImages(int first, int last, float x_offset)
 {
 	int i;
 
 	for (i = first; i < last; ++i) {
-		imageData.images[i * 4 + 0].pos[0] += x_offset; imageData.images[i * 4 + 0].pos[1] += y_offset;
-		imageData.images[i * 4 + 1].pos[0] += x_offset; imageData.images[i * 4 + 1].pos[1] += y_offset;
-		imageData.images[i * 4 + 2].pos[0] += x_offset; imageData.images[i * 4 + 2].pos[1] += y_offset;
-		imageData.images[i * 4 + 3].pos[0] += x_offset; imageData.images[i * 4 + 3].pos[1] += y_offset;
+		imageData.images[i * 4 + 0].pos[0] += x_offset;
+		imageData.images[i * 4 + 1].pos[0] += x_offset;
+		imageData.images[i * 4 + 2].pos[0] += x_offset;
+		imageData.images[i * 4 + 3].pos[0] += x_offset;
 	}
 }
 
@@ -214,7 +214,7 @@ qbool GLM_CreateMultiImageProgram(void)
 		// Initialise program for drawing image
 		R_ProgramCompileWithInclude(r_program_hud_images, included_definitions);
 
-		if (!GL_VersionAtLeast(4, 2) && R_ProgramReady(r_program_hud_images)) {
+		if (!GL_ShaderBindingsSupported() && R_ProgramReady(r_program_hud_images)) {
 			R_ProgramUse(r_program_hud_images);
 			R_ProgramUniform1i(r_program_uniform_hudimage_tex, 0);
 		}

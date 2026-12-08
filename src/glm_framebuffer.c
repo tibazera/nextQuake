@@ -42,7 +42,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define POST_PROCESS_TONEMAP         4
 #define POST_PROCESS_FXAA            8
 
-extern cvar_t vid_software_palette, vid_framebuffer, vid_framebuffer_hdr, vid_framebuffer_hdr_tonemap, vid_framebuffer_multisample;
+extern cvar_t vid_framebuffer, vid_framebuffer_hdr, vid_framebuffer_hdr_tonemap, vid_framebuffer_multisample;
+extern cvar_t vid_software_palette;
 static texture_ref non_framebuffer_screen_texture;
 
 qbool GLM_CompilePostProcessVAO(void)
@@ -121,7 +122,7 @@ qbool GLM_CompilePostProcessProgram(void)
 		// Initialise program for drawing image
 		R_ProgramCompileWithInclude(r_program_post_process, included_definitions);
 
-		if (!GL_VersionAtLeast(4, 2) && R_ProgramReady(r_program_post_process)) {
+		if (!GL_ShaderBindingsSupported() && R_ProgramReady(r_program_post_process)) {
 			R_ProgramUse(r_program_post_process);
 			R_ProgramUniform1i(r_program_uniform_postprocess_base, 0);
 			R_ProgramUniform1i(r_program_uniform_postprocess_overlay, 1);

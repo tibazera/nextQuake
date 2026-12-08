@@ -42,18 +42,14 @@ typedef struct {
 	void	(*PrintPath)(void *handle);
 	void	(*ClosePath)(void *handle);
 	void	(*BuildHash)(void *handle);
-	qbool   (*FindFile)(void *handle, flocation_t *loc, const char *name, void *hashedresult);	
-		// true if found (hashedresult can be NULL)
-		// note that if rawfile and offset are set, many Com_FileOpens will 
-		// read the raw file otherwise ReadFile will be called instead.
-	void	(*ReadFile)(void *handle, flocation_t *loc, char *buffer);	
-		// reads the entire file
+	// Returns true if found. hashedresult may be NULL.
+	qbool	(*FindFile)(void *handle, flocation_t *loc, const char *name, void *hashedresult);
+	// Reads the entire file.
+	void	(*ReadFile)(void *handle, flocation_t *loc, char *buffer);
 	int		(*EnumerateFiles)(void *handle, char *match, int (*func)(char *, int, void *), void *parm);
 
-	void	*(*OpenNew)(vfsfile_t *file, const char *desc);	
-		// returns a handle to a new pak/path
-
-	int		(*GeneratePureCRC) (void *handle, int seed, int usepure);
+	// Returns a handle to a new pak or path.
+	void	*(*OpenNew)(vfsfile_t *file, const char *desc);
 
 	vfsfile_t *(*OpenVFS)(void *handle, flocation_t *loc, char *mode);
 } searchpathfuncs_t;
@@ -64,10 +60,6 @@ typedef struct searchpath_s
 	qbool copyprotected;	// don't allow downloads from here.
 	qbool istemporary;
 	void *handle;
-	int crc_check;	// client sorts packs according to this checksum
-	int crc_reply;	// client sends a different crc back to the server, 
-	                // for the paks it's actually loaded.
-	struct searchpath_s *nextpure;
 	struct searchpath_s *next;
 } searchpath_t;
 
@@ -83,7 +75,7 @@ typedef struct {
 } vfsosfile_t;
 
 vfsfile_t *FS_OpenTemp(void);
-vfsfile_t *VFSOS_Open(char *osname, char *mode);
+vfsfile_t *VFSOS_Open(const char *osname, char *mode);
 
 extern searchpathfuncs_t osfilefuncs;
 
@@ -156,6 +148,5 @@ typedef enum
 
 void FS_FlushFSHash(void);
 int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc);
-void FS_Shutdown(void);
 
 #endif /* __VFS_H__ */

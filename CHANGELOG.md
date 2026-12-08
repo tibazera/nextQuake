@@ -3,6 +3,141 @@
 Release versions follow `MAJOR.MINOR.PATCH` and live in the `VERSION` file.
 Only Android and iOS are release targets.
 
+## 0.2.1
+
+Vulkan performance release. No gameplay, touch or menu changes.
+
+### Download
+
+- APK: `nextQuake-0.2.1-android-arm64.apk`
+- Size: 19,133,963 bytes
+- SHA-256: `E16BA877C6B36634C457E2DD2213C140BD986BDEFBDDE1EFC2E6FA2CEDF3592D`
+- Android application ID: `org.nextquake.android` (versionCode 201)
+
+### Faster
+
+- Smoother, faster frames: the renderer no longer waits on a newer frame
+  when it reuses a swapchain image. Before, each swapchain image remembered
+  the fence of the frame slot that last drew it; once that slot started a
+  newer frame, getting the image back meant waiting for that newer frame.
+  Measured on a Xiaomi 2407FPN8EG (Mali GPU, 1920x864) with the same
+  aerowalk demo (`timedemo`), phone cooled below 48 C before each run:
+  307 -> 324 fps (+6%), frame time spread 1.39 -> 1.23 ms.
+- `vid_framebuffer_scale` now works on Vulkan: the 3D view is drawn at
+  1/scale resolution and upscaled, while the HUD, console and menus stay at
+  full resolution. `vid_framebuffer_scale 2` gave about +5% on the test phone
+  (its GPU is not the bottleneck); phones with weaker GPUs gain more. It is
+  ignored while MSAA is on. Default stays 1 (native resolution).
+
+### For testers
+
+- `timedemo` results are also written to the Android log (tag
+  `nq-timedemo`), so benchmarks can be read over adb.
+- Benchmark method, numbers and the experiments that did not help (present
+  thread, Android performance hint, world draw batching) are in
+  `docs/perf-benchmarks.md`.
+
+## 0.2.0
+
+Merges [unezQuake](https://github.com/dusty-qw/unezquake) up to `f6c7498b`
+(2026-12-04, unezQuake 2.1.3-dev) into nextQuake. Thanks to Dusty and the
+unezQuake contributors. The Vulkan renderer, touch controls, Android launcher
+and data folder are unchanged. Also includes everything from 0.1.3.
+
+### Download
+
+- APK: `nextQuake-0.2.0-android-arm64.apk`
+- Size: 19,132,179 bytes
+- SHA-256: `9B417D5ABA06D51F632D0E61C6FF4622FCA01F4477CF9F9A30121F4682FFC17D`
+- Android application ID: `org.nextquake.android` (versionCode 200)
+
+### Added (from unezQuake)
+
+- EZCSQC client-side prediction for weapons, projectiles, explosions, beams
+  and sounds on servers with `sv_antilag 1`, replacing nextQuake's older
+  weapon prediction port. New prediction cvars: `cl_predict_sound`,
+  `cl_predict_beam`, `cl_predict_projectiles`, `cl_predict_explosions`,
+  `cl_predict_legacy`, `cl_predict_lerp`, `cl_predict_scale`,
+  `_cl_predict_interp`.
+- Opus voice chat (receiving and sending where the device allows), alongside
+  Speex for older clients.
+- IPv6 for game, master server and QTV connections.
+- Protocol and map work: 32k entities, extended model and sound indices
+  (SOUNDDBL), large BSP visibility matrices decoded on demand.
+- Dear ImGui menu updates: selectable menu fonts (`menu_font`), logo texture,
+  server browser and QTV fixes, settings search fixes. Kept on Vulkan/SDL3
+  with nextQuake's touch handling.
+- Chat emoticons (`cl_emoticons`), extra player and team colours, wipeout
+  scoreboard and teaminfo flag status, quad powerup faces.
+- Server-side changes from mvdsv for local games and the built-in server.
+
+### Fixed (from unezQuake)
+
+- Malformed BSP maps and alias models are rejected instead of crashing.
+- Infostring, `_luma` skin, PNG, image resampling, alias `%`, config `exec`,
+  demo, download and `laststats` fixes, plus many prediction and network
+  fixes (`CL_PING` timing, stale collision prediction, lift sticking).
+
+### Not included
+
+- Sprays: the client does not advertise the sprays extension, so servers send
+  none.
+- Sessions (several game windows in one process) and Discord Rich Presence are
+  desktop-only and stay off on Android.
+- FTE particle scripts have no Vulkan path yet; Vulkan keeps the classic
+  particles.
+- unezQuake's desktop CI (Windows/Linux/macOS, SDL2/OpenGL) does not apply to
+  this tree; nextQuake keeps its Android CI.
+
+## 0.1.3
+
+Background connection, Samsung DeX fullscreen, crash log and launcher
+robustness release. No touch-control or Vulkan renderer changes.
+
+### Download
+
+- APK: `nextQuake-0.1.3-android-arm64.apk` (signed build pending: produced by
+  `scripts/release.ps1` on the machine that holds the release key)
+- Android application ID: `org.nextquake.android` (versionCode 103)
+
+### Added
+
+- Minimizing the game no longer drops the server connection. The main loop
+  keeps running in the background (rendering stays paused), and a foreground
+  service with a low-priority notification stops Android from freezing the
+  process. A CPU wake lock covers screen-off for up to 30 minutes.
+- Crash log: fatal native signals and uncaught Java exceptions are appended to
+  `Documents/ezQuake/ezquake/crash.txt` (signal, fault address, backtrace with
+  library offsets). Android's own crash report still runs afterwards. Nothing
+  is sent anywhere.
+- The app is declared as a game (`appCategory="game"` plus a Game Mode
+  config), so the system game dashboards (Samsung Game Booster, Xiaomi Game
+  Turbo) recognize it.
+
+### Fixed
+
+- Samsung DeX and split screen: the render buffer is now sized from the game
+  view itself instead of the physical display, and recomputed whenever the
+  window is resized or maximized. Before, a buffer with the wrong size or
+  aspect stayed in place after switching between window and fullscreen.
+- Zero-byte game data files (left by a full disk or an interrupted copy) no
+  longer count as an installed base; the launcher removes them and downloads
+  the file again.
+- Hand-copied installs missing `ezquake/ezquake.pk3` now get only that file
+  downloaded, without adding other archives to the player's own data.
+
+### Infrastructure
+
+- New GitHub Actions workflow `android.yml` builds the Debug APK (arm64,
+  Vulkan) on every push and pull request and publishes it as an artifact.
+- Inherited ezquake-source notes moved from `continue.md` and
+  `SESSION_NOTES.md` into `docs/`.
+
+### Validation
+
+- Android Debug build passed in CI (run 2 on the release branch).
+- Not tested on a device.
+
 ## 0.1.2
 
 Compatibility and Vulkan correctness release based on testing by

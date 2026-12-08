@@ -31,6 +31,8 @@ $Id: client.h,v 1.74 2007-10-12 00:08:42 cokeman1982 Exp $
 #ifndef EZQUAKE_CLIENT_HEADER
 #define EZQUAKE_CLIENT_HEADER
 
+#include "r_part_script.h"
+
 #if defined(_MSC_VER) && !defined(__attribute__)
 #define __attribute__(A) /**/
 #endif
@@ -83,9 +85,7 @@ enum {
 	dbg_antilag_position_set   = 4
 };
 
-#ifdef MVD_PEXT1_WEAPONPREDICTION
-// events generated during weapon prediction; played back slightly delayed
-// depending on cl_predict_buffer (see CL_PlayEvents)
+
 typedef struct prediction_event_sound_s
 {
 	int				frame_num;
@@ -97,22 +97,16 @@ typedef struct prediction_event_sound_s
 	struct prediction_event_sound_s *next;
 } prediction_event_sound_t;
 
-typedef struct prediction_event_fakeproj_s
-{
-	int			frame_num;
 
-	int			type;		// IT_* weapon that fired
-	vec3_t		origin;
-	vec3_t		angles;
-	vec3_t		velocity;
-	vec3_t		avelocity;
-
-	struct prediction_event_fakeproj_s *next;
-} prediction_event_fakeproj_t;
-
-extern prediction_event_fakeproj_t	*p_event_fakeproj;
+// events in prediction that we play back slightly delayed depending on cl_predict_buffer
 extern prediction_event_sound_t		*p_event_sound;
-#endif // MVD_PEXT1_WEAPONPREDICTION
+extern int							cl_last_predicted_movement_sound_frame;
+extern int							cl_last_predicted_movement_sound_chan;
+extern struct sfx_s				*cl_last_predicted_movement_sound_sample;
+extern int							cl_predicted_movement_sound_frame;
+extern double						cl_last_self_movement_impact_sound_time;
+qbool CL_ShouldSuppressSelfMovementImpactSound(struct sfx_s *sample);
+
 
 // player_state_t is the information needed by a player entity
 // to do move prediction and to generate a drawable entity
@@ -128,10 +122,6 @@ typedef struct
 	vec3_t		viewangles;		// Only for demos, not from server.
 	vec3_t		velocity;
 	int			weaponframe;
-
-#ifdef MVD_PEXT1_WEAPONPREDICTION
-	// weapon prediction state for the local player, sent by the server
-	// under PF_WEAPONFRAME (see CL_ParsePlayerinfo)
 	int			weapon_index;
 	int			weapon;
 	int			items;
@@ -148,7 +138,6 @@ typedef struct
 	int			client_thinkindex;
 	int			client_ping;
 	int			client_predflags;
-#endif
 
 	int			modelindex;
 	int			frame;
@@ -157,6 +146,9 @@ typedef struct
 
 	int			flags;			// Dead, gib, etc.
 
+#ifdef FTE_PEXT_SCALE
+	byte		scale;			// 1/50 units, 0 = not sent (unscaled)
+#endif
 #ifdef FTE_PEXT_TRANS
 	byte		alpha;
 #endif
@@ -166,6 +158,7 @@ typedef struct
 
 	byte		vw_index;
 	byte		pm_type;
+	byte		waterlevel;
 	float		waterjumptime;
 	qbool		onground;
 	qbool		jump_held;
@@ -311,7 +304,26 @@ typedef struct
 	float           particle_emittime;
 	int             trail_number;   // this changes as trails are killed and entity re-used (can be used to detect reset)
 	int             corona_id;
+
+	// Scripted particles. Multiview links entities once per view, so the
+	// pscript_hostframe stamps keep each effect to once per host frame.
+	trailkey_t      pscript_trail;
+	trailkey_t      pscript_emit;
+	int             pscript_trailframe;
+	int             pscript_emitframe;
+	int             pscript_trailtype;  // the type pscript_trail was last used for
+	int             pscript_emittype;   // the type pscript_emit was last used for
+	trailkey_t      pscript_msgtrail;   // svc_fte_trailparticles trail of this entity
+	int             pscript_msgtype;    // the type pscript_msgtrail was last used for
 } centity_t;
+
+// Scripted emitter of the static entity with the same index, kept out of
+// entity_t, which every drawn entity copies each frame.
+typedef struct {
+	trailkey_t key;
+	int frame; // pscript_hostframe stamp
+	int type;  // the type key was last used for
+} static_emitter_t;
 
 typedef struct 
 {
@@ -345,7 +357,10 @@ typedef struct {
 	int				bubble;				// non zero means no flashblend bubble
 	dlighttype_t	type;
 	byte			color[3];			// use such color if type == lt_custom
-	byte unused[3];
+	byte			colorfade;			// non zero fades color by channelfade
+	byte			unused[2];
+	float			fadecolor[3];		// color before rounding, 128 is full
+	float			channelfade[3];		// fadecolor lost each second
 } dlight_t;
 
 typedef struct customlight_s {
@@ -359,7 +374,7 @@ typedef struct {
 	char	map[MAX_STYLESTRING];
 } lightstyle_t;
 
-#define	MAX_STATIC_ENTITIES	2048		// torches, etc
+#define	MAX_STATIC_ENTITIES	4096		// torches, etc
 #define	MAX_DEMOS			8
 #define	MAX_DEMONAME		16
 
@@ -378,7 +393,8 @@ typedef enum
 	dl_vwep_model,
 	dl_sound,
 	dl_skin,
-	dl_single
+	dl_single,
+	dl_server_demo
 } dltype_t;		// download type
 
 typedef enum demoseekingtype_e
@@ -459,7 +475,7 @@ typedef struct
 	char		servername[MAX_OSPATH];	///< name of server from original connect
 	int			qport;
 	netadr_t	server_adr;
-	int socketip;
+	socket_t socketip;
 
 	//
 	// Variables related to client cmds aka clc_stringcmd, unreliable part, reliable part goes to cls.netchan.message
@@ -469,7 +485,7 @@ typedef struct
 	sizebuf_t	cmdmsg;
 
 	// TCPCONNECT
-	int			sockettcp;
+	socket_t			sockettcp;
 	netadr_t	sockettcpdest;
 	byte		tcpinbuffer[1500];
 	int 		tcpinlen;
@@ -565,7 +581,7 @@ typedef struct
 	float		qtv_svversion;		///< version of qtvsv/proxy, note it float
 	int			qtv_ezquake_ext;	///< qtv ezquake extensions supported by qtvsv/proxy
 	qbool		qtv_donotbuffer;	///< do not try buffering even if not enough data
-	char        qtv_source[128];    ///< last qtv source sent (so we can re-send with challenge response)
+	char        qtv_source[256];    ///< last qtv source sent (so we can re-send with challenge response)
 
 	/// \brief Tells which players are affected by a demo message.
 	///	- If multiple players are affected (dem_multiple) this will be a
@@ -615,6 +631,14 @@ typedef struct scr_damage_s {
 	qbool visible;
 } scr_damage_t;
 
+/* Retained RD network state plus derived client prediction information. */
+typedef struct {
+    rd_entity_state_t state;            // Base wire fields, independent of legacy packet arrays.
+    vec3_t viewangles;                  // View angles derived using the last update's pitch convention.
+    double state_time;                 // Local command/receive time of the last entity update.
+    qbool reset;                       // This frame explicitly reset the entity to its baseline.
+} rd_client_entity_t;
+
 /// a structure that is wiped completely at every server signon
 typedef struct {
 	int			servercount;		///< server identification for prespawns
@@ -655,6 +679,7 @@ typedef struct {
 
 	double		last_ping_request;	///< while showing scoreboard
 
+	struct cl_rd_state_s *rd;           // RD-only retained frames/baselines, freed before state clear.
 	// sentcmds[cl.netchan.outgoing_sequence & UPDATE_MASK] = cmd
 	frame_t		frames[UPDATE_BACKUP];
 
@@ -676,7 +701,7 @@ typedef struct {
 									// is rendering at.  always <= realtime
 
 	double		servertime;
-	qbool		servertime_works;	///< Does the server actually send STAT_TIME/svc_time?
+	qbool		servertime_works;	///< Have we received server time through STAT_TIME, svc_time or CSQC?
 	double		gametime;			///< match duration
 	double		gamestarttime;		///< this gets saved on match start
 	double		gamepausetime;		///< this gets increased during the pause
@@ -685,17 +710,18 @@ typedef struct {
 	vec3_t		simorg;
 	vec3_t		simvel;
 	vec3_t		simangles;
-#ifdef MVD_PEXT1_WEAPONPREDICTION
-	int			simwep;			// predicted weapon (weapon_index) to display
-	int			simwepframe;	// predicted weapon animation frame
-	// prediction error smoothing (cl_predict_smoothview)
+	int			simwep;
+	int			simwepframe;
 	float		simerr_lastcheck;
 	int			simerr_frame;
+	qbool		simerr_discontinuity;
+	byte		simerr_pm_type;
 	int			simerr_wepframe;
 	int			simerr_wep;
 	vec3_t		simerr_nudge;
 	vec3_t		simerr_org;
-#endif
+	int			simerr_groundent;
+	vec3_t		simerr_groundorigin;
 
 	// pitch drifting vars
 	float		pitchvel;
@@ -803,11 +829,6 @@ typedef struct {
 	int         weapon_order_sequence_set;
 	qbool       weapon_order_use_clientside;
 
-	// anti-rollover weapon firing
-	int         ar_weapon_orders[MAX_ANTIROLLOVER_LEVELS][MAXWEAPONS];
-	int         ar_keycodes[MAX_ANTIROLLOVER_LEVELS];
-	int         ar_count;
-
 	// When teamlock 1 is specified, lock in the selected team and don't change again
 	char        teamlock1_teamname[16];
 
@@ -843,7 +864,13 @@ typedef struct {
 		float    pending_direction; // Desired sidemove after stop
 		int      stop_frames;       // Accumulated frames with sidemove=0
 		float    last_sidemove;     // Previous frame's sidemove value
+		int      print_frames_since;// Physics frames since last non-zero sidemove
+		int      print_last_dir;    // Last non-zero sidemove direction (-1/1)
 	} safestrafe;
+	
+	// exec_count keeps track of how many /exec calls have been made during a
+	// game, the counter will be reset upon match start.
+	int exec_count;
 } clientState_t;
 
 #define SCORING_SYSTEM_DEFAULT   0
@@ -874,7 +901,8 @@ typedef struct visentity_s {
 #define MAX_STANDARD_ENTITIES 2048
 
 typedef struct visentlist_s {
-	visentity_t list[MAX_STANDARD_ENTITIES];
+	visentity_t* list;              // CPU instances grow independently of GPU batch limits.
+	int         capacity;          // Retained between frames; released with client state.
 	int         count;
 
 	int         typecount[visent_max];
@@ -908,6 +936,9 @@ extern cvar_t r_rocketlightcolor;
 extern cvar_t r_explosionlightcolor;
 extern cvar_t r_explosionlight;
 extern cvar_t r_explosiontype;
+extern cvar_t r_explosion_sparks;
+extern cvar_t r_explosion_scale;
+extern cvar_t r_explosion_color;
 extern cvar_t r_flagcolor;
 extern cvar_t r_lightflicker;
 extern cvar_t r_lightmap_lateupload;
@@ -939,6 +970,7 @@ extern cvar_t r_powerupglow;
 // FIXME, allocate dynamically
 extern	centity_t        cl_entities[CL_MAX_EDICTS];
 extern	entity_t         cl_static_entities[MAX_STATIC_ENTITIES];
+extern	static_emitter_t cl_static_emitters[MAX_STATIC_ENTITIES];
 extern	lightstyle_t     cl_lightstyle[MAX_LIGHTSTYLES];
 extern	dlight_t         cl_dlights[MAX_DLIGHTS];
 extern  unsigned int     cl_dlight_active[MAX_DLIGHTS/32];       
@@ -960,6 +992,13 @@ qbool CL_ConnectedToProxy(void);
 void CL_MakeActive(void);
 
 extern char emodel_name[], pmodel_name[];
+
+#ifdef WITH_DISCORD
+// cl_prescence.c
+void CL_InitDiscord (void);
+void CL_ShutdownDiscord (void);
+void CL_UpdatePresence (void);
+#endif
 
 // cl_cmd
 typedef struct {
@@ -1019,7 +1058,7 @@ extern int	packet_latency[NET_TIMINGS];
 #define  NETWORK_STATS_MASK  (NETWORK_STATS_SIZE-1)
 
 typedef  enum{packet_ok, packet_dropped, packet_choked,
-              packet_delta, packet_netlimit}  packet_status;
+              packet_delta, packet_netlimit, packet_pending}  packet_status;
 
 typedef struct packet_info_s
 {
@@ -1082,8 +1121,13 @@ int CL_CalcNetStatistics(
 
 int CL_CalcNet (void);
 void CL_ParseServerMessage (void);
+#ifdef FTE_PEXT_CSQC
+void CL_EZCSQC_InitializeEntities(void);
+void CL_EZCSQC_PrepareParticleFrame(void);
+#endif
 void CL_NewTranslation (int slot);
-qbool CL_CheckOrDownloadFile (char *filename);
+qbool CL_Download_ValidateFilename(const char *filename);
+qbool CL_CheckOrDownloadFile(const char *filename);
 qbool CL_IsUploading(void);
 void CL_NextUpload(void);
 void CL_StartUpload (byte *data, int size);
@@ -1103,11 +1147,22 @@ void	CL_SendChunkDownloadReq(void);
 
 #endif // FTE_PEXT_CHUNKEDDOWNLOADS
 
+// cl_pred.c
+void CL_InitWepSounds(void);
+
 // cl_tent.c
 void CL_InitTEnts (void);
 void CL_InitTEntsCvar(void);
 void CL_ClearTEnts (void);
 void CL_ParseTEnt (void);
+// svc_fte_effect, or svc_fte_effect2 with a short model index and start frame.
+void CL_ParseEffect(qbool effect2);
+// svc_fte_trailparticles: a trail of a server numbered effect, continued
+// between messages for the same entity. Without the effect a blood trail.
+void CL_ParseTrailParticles(void);
+// svc_fte_pointparticles, or svc_fte_pointparticles1 when compact. Without
+// the effect a burst of classic particles.
+void CL_ParsePointParticles(qbool compact);
 void CL_ExplosionSprite (vec3_t);
 void CL_ClearPlayerBeams(void);
 void CL_UpdateTEnts(void);
@@ -1131,6 +1186,9 @@ void CL_InitEnts(void);
 void CL_AddEntity (entity_t *ent);
 void CL_ClearScene (void) ;
 void CL_AddParticleTrail(entity_t* ent, centity_t* cent, customlight_t* cst_lt, entity_state_t *state);
+void CL_RocketLight(vec3_t origin, int lightkey, centity_t *cent, int coronakey, int *coronaslot, customlight_t *cst_lt);
+qbool CL_ScriptedEmitter(const entity_t *ent);
+qbool CL_RunModelEmitter(entity_t *ent, trailkey_t *key, int *frame, int *type);
 
 dlighttype_t dlightColor(float f, dlighttype_t def, qbool random);
 customlight_t *dlightColorEx(float f, char *str, dlighttype_t def, qbool random, customlight_t *l);
@@ -1144,10 +1202,27 @@ void CL_SetSolidPlayers (int playernum);
 void CL_SetUpPlayerPrediction(qbool dopred);
 void CL_EmitEntities (void);
 void CL_ClearProjectiles (void);
+/* Base RD decoding and ownership; only selected after RD negotiation. */
+// Project retained RD state into the existing render/prediction interfaces, one entity at a time.
+void CL_RD_ToLegacy(const rd_entity_state_t *source, entity_state_t *target);
+void CL_RD_ToPlayer(const rd_client_entity_t *source, player_state_t *target);
+// Publish a completely decoded RD frame to player prediction and entity interpolation.
+void CL_RD_PublishFrame(void);
+qbool CL_RD_ReadState(rd_client_entity_t *result, const rd_client_entity_t *old,
+                     const rd_client_entity_t *baseline, int number);
+qbool CL_RD_ReadBaseline(rd_client_entity_t *result, qbool numbered);
+qbool CL_RD_ParseEntities(void);
+qbool CL_RD_Valid(void);
+int CL_RD_SlotLimit(void);
+const rd_client_entity_t *CL_RD_Entity(int number, qbool previous);
+float CL_RD_Time(qbool previous);
+void CL_RD_Clear(void);
+const rd_client_entity_t *CL_RD_Baseline(int number);
+const rd_entity_state_t *CL_RD_Static(int index);
+void CL_RD_SetStatic(int index, const rd_entity_state_t *state);
 void CL_ParsePacketEntities (qbool delta);
 #ifdef MVD_PEXT1_SIMPLEPROJECTILE
 void CL_ParsePacketSimpleProjectiles(void);
-void CL_ClearSimpleProjectiles(void);
 #endif
 void CL_SetSolidEntities (void);
 void CL_ParsePlayerinfo (void);
@@ -1161,11 +1236,20 @@ void CL_ParseProjectiles(qbool indexed);
 
 // cl_pred.c
 void CL_InitPrediction(void);
-#ifdef MVD_PEXT1_WEAPONPREDICTION
-void CL_InitWepSounds(void);
-#endif
 void CL_PredictMove(qbool physframe);
-void CL_PredictUsercmd(player_state_t *from, player_state_t *to, usercmd_t *u, qbool local);
+void CL_PredictUsercmd(player_state_t *from, player_state_t *to, usercmd_t *u, int local);
+void CL_InitSprays(void);
+void CL_Emoticons_Init(void);
+void CL_Emoticons_LoadImages(void);
+const wchar *CL_Emoticons_Replace(const wchar *src);
+char *CL_Emoticons_PreDecode(char *src, char *dst, size_t size);
+void CL_SpraysPreloadImages(void);
+void CL_SpraysRefreshRendererTextures(void);
+void CL_SpraysInvalidateRendererTextures(void);
+void CL_SpraysAddToScene(void);
+void CL_SpraysDisconnect(void);
+void CL_SpraysParseServerMessage(qbool demo_tolerant);
+void CL_SpraysUploadNext(void);
 void CL_DisableLerpMove(void);
 
 // cl_cam.c
@@ -1184,6 +1268,7 @@ void Cam_Track (usercmd_t *cmd);
 void Cam_FinishMove (usercmd_t *cmd);
 void Cam_Reset (void);
 void Cam_SetViewPlayer (void);
+void Cam_InitAutoRetrack (void);
 void CL_InitCam (void);
 void Cam_TryLock (void);
 
@@ -1271,14 +1356,11 @@ centity_t* CL_WeaponModelForView(void);
 // ===================================================================================
 // client side min_ping aka delay
 
-extern cvar_t cl_delay_packet;
-extern cvar_t cl_delay_packet_target;
-extern cvar_t cl_delay_packet_dev;
+extern cvar_t cl_ping;
+extern cvar_t cl_ping_dev;
 
-#define CL_MAX_DELAYED_PACKETS 16 /* 13 * 16 = 208 ms, should be enough */
-#define CL_MAX_PACKET_DELAY 75 /* total delay two times more */
 #define CL_MAX_PACKET_DELAY_DEVIATION 5
-#define CL_MAX_PACKET_DELAY_TARGET 155
+#define CL_MAX_PACKET_DELAY_TARGET 300
 
 typedef struct cl_delayed_packet_s
 {
@@ -1292,6 +1374,8 @@ typedef struct cl_delayed_packet_s
 
 qbool CL_QueInputPacket(void);
 qbool CL_UnqueOutputPacket(qbool sendall);
+double CL_PacketDelaySleepTime(double max_sleep);
+qbool CL_PacketDelayPending(unsigned sequence, double now);
 void CL_ClearQueuedPackets(void);
 
 // ===================================================================================
@@ -1358,6 +1442,7 @@ void Dev_TextureList(void);
 // weapons scripts
 int IN_BestWeapon(qbool rendering_only);
 int IN_BestWeaponReal(qbool rendering_only);
+void IN_SafeSwitch(void);
 
 // hud_common.c
 void CL_RemovePrefixFromName(int player);

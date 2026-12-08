@@ -22,6 +22,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include <wchar.h>
 #include "quakedef.h"
+#include <SDL.h>
+#include "cl_session.h"
 #include "textencoding.h"
 #include "menu.h"
 #include "keys.h"
@@ -759,6 +761,7 @@ void CompleteCommandNew (void)
 			char text[50];
 			int test;
 			int testvar;
+			int end;
 			try++;
 			//Com_Printf("%i\n",try);
 			test = try - 1;
@@ -786,16 +789,40 @@ void CompleteCommandNew (void)
 
 			len = strlen (text);
 
-			memmove (key_lines[edit_line] + key_linepos + len,
-					key_lines[edit_line] + key_linepos +
-					last_cmd_length,
-					(MAXCMDLINE - key_linepos + 1 -
-					 last_cmd_length)*sizeof(wchar));
+			// Bound both the insertion and the shifted tail to the line buffer,
+			// otherwise cycling completions overruns key_lines[].
+			if (key_linepos + len > MAXCMDLINE - 1) {
+				len = MAXCMDLINE - 1 - key_linepos;
+			}
+			if (len < 0) {
+				len = 0;
+			}
+
+			{
+				int tail = qwcslen(key_lines[edit_line]) - (key_linepos + last_cmd_length) + 1;
+				int room = MAXCMDLINE - (key_linepos + len);
+
+				if (tail > room) {
+					tail = room;
+				}
+				if (tail > 0) {
+					memmove(key_lines[edit_line] + key_linepos + len,
+						key_lines[edit_line] + key_linepos + last_cmd_length,
+						tail * sizeof(wchar));
+				}
+				end = key_linepos + len + tail;
+			}
 			memcpy (key_lines[edit_line] + key_linepos, str2wcs(text),
 					len * sizeof(wchar));
+			// Guarantee NUL-termination even when the shifted tail was clamped to
+			// `room` (then the source NUL does not fit).
+			if (end > MAXCMDLINE - 1) {
+				end = MAXCMDLINE - 1;
+			}
+			key_lines[edit_line][end] = L'\0';
 
 			del_removes = 1;
-			last_cmd_length = strlen (text);
+			last_cmd_length = len;
 		}
 		else if (count == try)
 		{
@@ -1826,7 +1853,7 @@ void History_Init (void)
 	}
 	key_linepos = 1;
 
-	if (cl_savehistory.value)
+	if (cl_savehistory.value && CL_SessionNumber() == 1)
 	{
 		char filename[MAX_OSPATH] = {0};
 
@@ -1858,7 +1885,7 @@ void History_Shutdown (void)
 	int i;
 	FILE *hf;
 
-	if (cl_savehistory.value)
+	if (cl_savehistory.value && CL_SessionNumber() == 1)
 	{
 		char filename[MAX_OSPATH] = {0};
 
@@ -2140,6 +2167,14 @@ void Key_EventEx (int key, wchar unichar, qbool down)
 		}
 	}
 
+	// Keep Shift+Escape as a layout-independent console fallback, like FTE.
+	if (key == K_ESCAPE && keydown[K_SHIFT])
+	{
+		if (down && key_dest != key_console)
+			Con_ToggleConsole_f();
+		return;
+	}
+
 	// Handle escape specialy, so the user can never unbind it.
 	if (key == K_ESCAPE)
 	{
@@ -2404,6 +2439,24 @@ void Key_Event_TextInput(wchar unichar)
 			Key_Console_Backspace();
 		Key_Console(lastKeyDown, unichar);
 	}
+}
+
+/* Synchronize logical modifiers without firing bindings for keys that were
+ * already held when a session acquired input. */
+void Key_SetModifiers(unsigned int modifiers)
+{
+	keydown[K_LCTRL] = (modifiers & KMOD_LCTRL) != 0;
+	keydown[K_RCTRL] = (modifiers & KMOD_RCTRL) != 0;
+	keydown[K_CTRL] = (modifiers & KMOD_CTRL) != 0;
+	keydown[K_LSHIFT] = (modifiers & KMOD_LSHIFT) != 0;
+	keydown[K_RSHIFT] = (modifiers & KMOD_RSHIFT) != 0;
+	keydown[K_SHIFT] = (modifiers & KMOD_SHIFT) != 0;
+	keydown[K_LALT] = (modifiers & KMOD_LALT) != 0;
+	keydown[K_RALT] = (modifiers & KMOD_RALT) != 0;
+	keydown[K_ALT] = (modifiers & KMOD_ALT) != 0;
+	keydown[K_LWIN] = (modifiers & KMOD_LGUI) != 0;
+	keydown[K_RWIN] = (modifiers & KMOD_RGUI) != 0;
+	keydown[K_WIN] = (modifiers & KMOD_GUI) != 0;
 }
 
 void Key_ClearStates (void) 

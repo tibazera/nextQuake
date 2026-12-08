@@ -100,7 +100,7 @@ qbool TP_LoadLocFile(char *path, qbool quiet)
 	strlcat(locname, path, sizeof(locname) - strlen(locname));
 	COM_DefaultExtension(locname, ".loc", sizeof(locname));
 
-	if (!(buf = (char *)FS_LoadHeapFile(locname, NULL))) {
+	if (!(buf = (char *)FS_LoadGameHeapFile(locname, NULL))) {
 		if (!quiet) {
 			Com_Printf("Could not load %s\n", locname);
 		}
@@ -520,7 +520,7 @@ done_locmacros:
 
 	buf[0] = 0;
 	recursive = true;
-	Cmd_ExpandString(newbuf, buf);
+	Cmd_ExpandUntrustedString(newbuf, buf);
 	recursive = false;
 
 	return buf;

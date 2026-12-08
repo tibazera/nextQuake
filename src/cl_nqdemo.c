@@ -27,6 +27,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "vx_stuff.h"
 #include "settings.h"
 #include "teamplay.h"
+#include "r_part_script.h"
 #ifdef _WIN32
 #include "movie.h"
 #endif
@@ -43,7 +44,7 @@ void CL_FindModelNumbers (void);
 void TP_NewMap (void);
 void CL_ParseBaseline (entity_state_t *es);
 void CL_ParseStatic (qbool extended);
-void CL_ParseStaticSound (void);
+void CL_ParseStaticSound (unsigned int flags);
 
 #define	NQ_PROTOCOL_VERSION	15
 
@@ -141,6 +142,9 @@ static void CL_CheckForNQDSeekPointFound(void)
 		cls.demoseeking = DST_SEEKING_NONE;
 		cls.demotime = demotime; 
 
+		// Temp entities were skipped while seeking.
+		PScript_ClearParticles();
+
 		if (cls.demorewinding)
 		{
 			CL_Demo_Stop_Rewinding();
@@ -235,7 +239,7 @@ static void NQD_ParseClientdata (int bits)
 	{	// set flash times
 		Sbar_Changed ();
 		for (j=0 ; j<32 ; j++)
-			if ( (i & (1<<j)) && !(cl.stats[STAT_ITEMS] & (1<<j)))
+			if ( (i & (1u<<j)) && !(cl.stats[STAT_ITEMS] & (1u<<j)))
 				cl.item_gettime[j] = cl.time;
 		cl.stats[STAT_ITEMS] = i;
 	}
@@ -540,7 +544,7 @@ static void NQD_ParseServerData(void)
 		if (!str[0]) {
 			break;
 		}
-		if (numsounds == MAX_SOUNDS) {
+		if (numsounds == MAX_SOUNDS_LEGACY) {
 			Host_Error("Server sent too many sound precaches");
 		}
 		strlcpy(cl.sound_name[numsounds], str, sizeof(cl.sound_name[0]));
@@ -548,7 +552,7 @@ static void NQD_ParseServerData(void)
 	}
 
 	// now we try to load everything else until a cache allocation fails
-	cl.clipmodels[1] = CM_LoadMap(cl.model_name[1], true, NULL, &cl.map_checksum2);
+	cl.clipmodels[1] = CM_LoadMap(cl.model_name[1], true, CM_VIS_AUTO, NULL, &cl.map_checksum2);
 	if (!com_serveractive) {
 		Cvar_ForceSet(&host_mapname, mapname);
 	}
@@ -579,6 +583,7 @@ static void NQD_ParseServerData(void)
 	Classic_InitParticles();
 	CL_FindModelNumbers();
 	R_NewMap(false);
+	CL_SpraysRefreshRendererTextures();
 	TP_NewMap();
 	MT_NewMap();
 	Stats_NewMap();
@@ -666,10 +671,17 @@ static void CL_ParseParticleEffect (void)
 	count = MSG_ReadByte ();
 	color = MSG_ReadByte ();
 
+	if (msg_badread)
+		return;
+
 	// now run the effect
 	if (count == 255)
-		Classic_ParticleExplosion (org);
-	else 
+	{
+		// NetQuake encodes an explosion as 255 particles, so it is drawn as TE_EXPLOSION.
+		if (!PScript_RunParticleEffectState (org, NULL, 1, PScript_EffectType (PSCRIPT_TE_EXPLOSION), NULL) && !PScript_RunParticleEffect (org, NULL, 107, 1024))
+			Classic_ParticleExplosion (org);
+	}
+	else if (!PScript_RunParticleEffect (org, dir, color, count))
 		R_RunParticleEffect (org, dir, color, count);
 }
 
@@ -732,6 +744,13 @@ static void NQD_ParseUpdate (int bits)
 		forcelink = true;	// no previous frame to lerp from
 	else
 		forcelink = false;
+	// A new entity, or one that was gone, starts its scripted effects over.
+	if (forcelink)
+	{
+		PScript_DelinkTrailstate(&ent->pscript_trail);
+		PScript_DelinkTrailstate(&ent->pscript_emit);
+		ent->pscript_trailframe = 0;
+	}
 	ent->oldsequence = ent->sequence;
 	ent->sequence = cl_entframecount;
 	
@@ -1050,12 +1069,13 @@ void NQD_LinkEntities (void)
 		}
 		
 		// add automatic particle trails
-		if ((modelflags & ~EF_ROTATE)) {
+		if ((modelflags & ~EF_ROTATE) || (model->traileffect != P_INVALID && PScript_DynamicActive())) {
 			CL_AddParticleTrail(&ent, cent, &cst_lt, state);
 		}
 
 		VectorCopy(ent.origin, cent->lerp_origin);
 		cent->sequence = cl_entframecount;
+		CL_RunModelEmitter(&ent, &cent->pscript_emit, &cent->pscript_emitframe, &cent->pscript_emittype);
 		CL_AddEntity(&ent);
 	}
 
@@ -1292,7 +1312,7 @@ static void NQD_ParseServerMessage (void)
 			break;
 
 		case svc_spawnstaticsound:
-			CL_ParseStaticSound ();
+			CL_ParseStaticSound (0);
 			break;
 
 		case svc_cdtrack:

@@ -187,9 +187,13 @@ void GL_InitialiseDebugging(void);
 // Which renderer to use
 #define GL_VersionAtLeast(major, minor) (glConfig.majorVersion > (major) || (glConfig.majorVersion == (major) && glConfig.minorVersion >= (minor)))
 
+// Shaders are compiled as GLSL 4.30 with SSBOs and layout(binding=N) on GL 4.3+. Below
+// that they're GLSL 4.10, so sampler units and block bindings must be set from C.
+#define GL_ShaderBindingsSupported() GL_VersionAtLeast(4, 3)
+
 // When SSBOs are unavailable (GL < 4.3), storage buffers become UBOs.
 // UBOs share the binding namespace with GlobalState (binding 0), so offset by 1.
-#define EZQ_STORAGE_BLOCK_BINDING(n) (GL_VersionAtLeast(4, 3) ? (n) : ((n) + 1))
+#define EZQ_STORAGE_BLOCK_BINDING(n) (GL_ShaderBindingsSupported() ? (n) : ((n) + 1))
 
 void GL_TextureInitialiseState(void);
 void GL_InvalidateTextureReferences(GLuint texture);
@@ -201,6 +205,7 @@ void GL_EndDrawSprites(void);
 // 
 void R_RenderDynamicLightmaps(msurface_t *fa, qbool world);
 void R_DrawViewModel(void);
+void R_DrawViewModelEntity(entity_t *ent);
 void R_LightmapFrameInit(void);
 void R_UploadChangedLightmaps(void);
 void R_UploadLightMap(int textureUnit, int lightmapnum);
@@ -253,11 +258,14 @@ void GL_MultiDrawElementsIndirect(GLenum mode, GLenum type, const void* indirect
 void GL_DrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type, GLvoid* indices, GLsizei primcount, GLint basevertex, GLuint baseinstance);
 void GL_DrawElementsIndirect(GLenum mode, GLenum type, GLvoid* indirect);
 qbool GL_DrawElementsBaseVertexAvailable(void);
+void GL_DrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei primcount);
+qbool GL_DrawArraysInstancedAvailable(void);
 
 GLuint GL_GetUniformBlockIndex(GLuint program, const GLchar *uniformBlockName);
 void GL_UniformBlockBinding(GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding);
 
 void GL_BindImageTexture(GLuint unit, texture_ref texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format);
+void GL_EnsureFinished(void);
 GLenum GL_ProcessAllErrors(const char* message);
 
 #ifdef WITH_RENDERING_TRACE

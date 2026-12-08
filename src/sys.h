@@ -19,10 +19,15 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 // sys.h -- non-portable functions
 
+#include <stdint.h>
+#include <stdio.h>
+
 #include "q_platform.h"
 
 #ifdef _WIN32
 #define Sys_MSleep(x) Sleep(x)
+void Sys_ActiveAppChanged(void);
+void Sys_SessionInputPolicy(int disable_win_keys, qbool fullscreen, qbool text_entry);
 #else
 #define Sys_MSleep(x) usleep((x) * 1000)
 #endif
@@ -48,13 +53,28 @@ void *Sys_DLProc(DL_t dl, const char *name);
 
 #include "localtime.h"
 
+#if defined(SERVERONLY) && defined(_WIN32)
+typedef CRITICAL_SECTION sys_mutex_t;
+#elif defined(SERVERONLY)
+#include <pthread.h>
+typedef pthread_mutex_t sys_mutex_t;
+#else
 #include <SDL.h>
+typedef SDL_mutex *sys_mutex_t;
+#endif
+
+qbool Sys_MutexInit(sys_mutex_t *mutex);
+void Sys_MutexLock(sys_mutex_t *mutex);
+void Sys_MutexUnlock(sys_mutex_t *mutex);
+qbool Sys_MutexTryLock(sys_mutex_t *mutex);
 
 // create detached thread
 int  Sys_CreateDetachedThread(int (*func)(void *), void *data);
 
 // create thread
+#ifndef SERVERONLY
 SDL_Thread *Sys_CreateThread(int (*func)(void *), void *data);
+#endif
 
 #define MAX_PATH_LENGTH 1024
 
@@ -84,10 +104,14 @@ char * Sys_getcwd (char *buf, int bufsize);
 // file IO
 void Sys_mkdir (const char *path);
 int Sys_remove (char *path);
+// Creates a new binary file for writing. On failure, returns NULL and sets errno.
+FILE *Sys_FOpenExclusive(const char *path);
+// Returns zero on success, EEXIST if the destination exists, or another error.
+int Sys_RenameNoReplace(const char *source, const char *destination);
 int Sys_EnumerateFiles (char *gpath, char *match, int (*func)(char *, int, void *), void *parm);
 
 // an error will cause the entire program to exit
-void Sys_Error (char *error, ...);
+void Sys_Error (const char *error, ...);
 
 // send text to the console
 void Sys_Printf (char *fmt, ...);
@@ -95,6 +119,7 @@ void Sys_Printf (char *fmt, ...);
 void Sys_Quit (void);
 
 double Sys_DoubleTime (void);
+uint64_t Sys_TimestampMilliseconds(void);
 
 
 // Perform Key_Event() callbacks until the input que is empty
@@ -104,6 +129,14 @@ void Sys_SendKeyEvents (void);
 void Sys_SendDeferredKeyEvents(void);
 
 void Sys_Init (void);
+
+#ifdef SERVERONLY
+char *Sys_ConsoleInput(void);
+void Sys_Restart(void);
+#ifndef _WIN32
+void Sys_ExecServer(char **argv);
+#endif
+#endif
 
 wchar *Sys_GetClipboardTextW(void);
 void Sys_CopyToClipboard(const char *);
@@ -190,15 +223,27 @@ typedef struct
 typedef struct
 {
 	file_t *files;
-	int	size;
+	int64_t size; // summed over all files, which can exceed 2 GB
 	int	numfiles;
 	int	numdirs;
 } dir_t;
 
+#ifdef _WIN32
+#define Sys_OpenSocket(family, type, protocol) \
+	WSASocket((family), (type), (protocol), NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED)
+#define Sys_AcceptSocket accept
+#define Sys_RunCommand system
+#else
+#include <sys/socket.h>
+int Sys_OpenSocket(int family, int type, int protocol);
+int Sys_AcceptSocket(int listener, struct sockaddr *address, socklen_t *length);
+int Sys_RunCommand(const char *command);
+#endif
 int		Sys_Script (const char *path, const char *args);
 
 int		Sys_rmdir (const char *path);
 dir_t	Sys_listdir (const char *path, const char *ext, int sort_type);
+dir_t	Sys_listdir_no_metadata (const char *path, const char *ext);
 
 int		Sys_compare_by_date (const void *a, const void *b);
 int		Sys_compare_by_name (const void *a, const void *b);

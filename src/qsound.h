@@ -30,6 +30,8 @@ typedef struct sfx_s {
 	void *buf;
 } sfx_t;
 
+extern sfx_t	*cl_sfx_jump, *cl_sfx_land, *cl_sfx_land2, *cl_sfx_h2ojump, *cl_sfx_inh2o, *cl_sfx_inlava, *cl_sfx_inslime, *cl_sfx_outwater, *cl_sfx_ax1, *cl_sfx_axhit1, *cl_sfx_sg, *cl_sfx_ssg, *cl_sfx_ng, *cl_sfx_sng, *cl_sfx_gl, *cl_sfx_rl, *cl_sfx_lg, *cl_sfx_lghit, *cl_sfx_coil, *cl_sfx_hook;
+
 // FIXME: REMOVE ME PLZ
 typedef struct snd_format_s {
 	unsigned int speed;
@@ -67,6 +69,7 @@ typedef struct channel_s {
 	int		rightvol;		// 0-255 volume
 	int		end;			// end time in global paintsamples
 	int 		pos;			// sample position in sfx
+	int		stereo_offset;		// Qizmo right-channel offset in samples
 	int		looping;		// where to loop, -1 = no looping
 	int		entnum;			// to allow overriding a specific sound
 	int		entchannel;		//
@@ -77,6 +80,7 @@ typedef struct channel_s {
 } channel_t;
 
 #define CHANNEL_FLAG_VOICE (1 << 0)
+#define CHANNEL_FLAG_NOPAN (1 << 1) // same volume on every speaker, distance still applies
 
 typedef struct wavinfo_s {
 	int		rate;
@@ -90,7 +94,9 @@ typedef struct wavinfo_s {
 void S_Init (void);
 void S_Shutdown (void);
 void S_StartSound (int entnum, int entchannel, sfx_t *sfx, vec3_t origin, float fvol,  float attenuation);
+void S_StartSoundFlags (int entnum, int entchannel, sfx_t *sfx, vec3_t origin, float fvol, float attenuation, int flags);
 void S_StaticSound (sfx_t *sfx, vec3_t origin, float vol, float attenuation);
+void S_StaticSoundFlags (sfx_t *sfx, vec3_t origin, float vol, float attenuation, int flags);
 void S_StopSound (int entnum, int entchannel);
 void S_StopAllSounds(void);
 void S_Update (vec3_t origin, vec3_t v_forward, vec3_t v_right, vec3_t v_up);
@@ -136,11 +142,10 @@ extern int		soundtime;
 
 extern cvar_t		s_loadas8bit;
 extern cvar_t		s_khz;
-extern cvar_t		s_desiredsamples;
 extern cvar_t		s_volume;
 extern cvar_t		s_raw_volume;
 extern cvar_t		s_swapstereo;
-extern cvar_t		s_audiodevice;
+extern cvar_t		s_qizmo_enhanced_stereo;
 extern cvar_t		bgmvolume;
 
 #endif
