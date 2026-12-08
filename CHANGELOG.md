@@ -10,8 +10,8 @@ Vulkan performance release. No gameplay, touch or menu changes.
 ### Download
 
 - APK: `nextQuake-0.2.1-android-arm64.apk`
-- Size: SIZE_TBD bytes
-- SHA-256: `SHA_TBD`
+- Size: 19,133,963 bytes
+- SHA-256: `E16BA877C6B36634C457E2DD2213C140BD986BDEFBDDE1EFC2E6FA2CEDF3592D`
 - Android application ID: `org.nextquake.android` (versionCode 201)
 
 ### Faster
