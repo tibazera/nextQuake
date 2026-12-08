@@ -36,9 +36,10 @@ work help weaker GPUs; on this device the next gains are on the CPU side.
 | IMMEDIATE present mode first | not offered by this device; stays MAILBOX |
 | Present on a worker thread (queue mutex) | 291 / 301 fps, same as baseline: present cost moves to the next acquire/submit |
 | Android performance hint (ADPF, 1 ms target) | erratic: 288 once, ~160 in 2 of 3 runs |
+| Merge adjacent world draws (static indices) | almost never merges: 339 surfaces -> 337 draws |
+| Sort chains by lightmap + dynamic indices + merge | 340 -> 60 draws, but 226 / 222 fps vs 322 / 311 static: CPU index building costs more than the draws saved |
 | simpleperf CPU sampling | blocked by this kernel (sampling events not available to shell) |
 
 Benchmark hygiene: after long sessions the SoC reaches 65-90 C and throttles
 (runs drop to ~160 fps). Cool below 48 C (dumpsys thermalservice, "Current
 temperatures from HAL") before each run and alternate A/B.
-
