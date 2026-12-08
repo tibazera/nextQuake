@@ -27,3 +27,17 @@ Reading: on this phone the frame is limited by CPU work plus `vkQueuePresentKHR`
 (about 1.4 ms on the Mali driver, swapchain minImageCount 5-6), not by pixels.
 Lowering the 3D resolution barely moves GPU time. Render scale and bandwidth
 work help weaker GPUs; on this device the next gains are on the CPU side.
+
+## Experiments that did not help (2026-12-07, reverted)
+
+| Experiment | Result |
+|------------|--------|
+| IMMEDIATE present mode first | not offered by this device; stays MAILBOX |
+| Present on a worker thread (queue mutex) | 291 / 301 fps, same as baseline: present cost moves to the next acquire/submit |
+| Android performance hint (ADPF, 1 ms target) | erratic: 288 once, ~160 in 2 of 3 runs |
+| simpleperf CPU sampling | blocked by this kernel (sampling events not available to shell) |
+
+Benchmark hygiene: after long sessions the SoC reaches 65-90 C and throttles
+(runs drop to ~160 fps). Cool below 48 C (dumpsys thermalservice, "Current
+temperatures from HAL") before each run and alternate A/B.
+
