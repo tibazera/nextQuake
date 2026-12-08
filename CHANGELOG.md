@@ -3,6 +3,40 @@
 Release versions follow `MAJOR.MINOR.PATCH` and live in the `VERSION` file.
 Only Android and iOS are release targets.
 
+## 0.2.1
+
+Vulkan performance release. No gameplay, touch or menu changes.
+
+### Download
+
+- APK: `nextQuake-0.2.1-android-arm64.apk`
+- Size: SIZE_TBD bytes
+- SHA-256: `SHA_TBD`
+- Android application ID: `org.nextquake.android` (versionCode 201)
+
+### Faster
+
+- Smoother, faster frames: the renderer no longer waits on a newer frame
+  when it reuses a swapchain image. Before, each swapchain image remembered
+  the fence of the frame slot that last drew it; once that slot started a
+  newer frame, getting the image back meant waiting for that newer frame.
+  Measured on a Xiaomi 2407FPN8EG (Mali GPU, 1920x864) with the same
+  aerowalk demo (`timedemo`), phone cooled below 48 C before each run:
+  307 -> 324 fps (+6%), frame time spread 1.39 -> 1.23 ms.
+- `vid_framebuffer_scale` now works on Vulkan: the 3D view is drawn at
+  1/scale resolution and upscaled, while the HUD, console and menus stay at
+  full resolution. `vid_framebuffer_scale 2` gave about +5% on the test phone
+  (its GPU is not the bottleneck); phones with weaker GPUs gain more. It is
+  ignored while MSAA is on. Default stays 1 (native resolution).
+
+### For testers
+
+- `timedemo` results are also written to the Android log (tag
+  `nq-timedemo`), so benchmarks can be read over adb.
+- Benchmark method, numbers and the experiments that did not help (present
+  thread, Android performance hint, world draw batching) are in
+  `docs/perf-benchmarks.md`.
+
 ## 0.2.0
 
 Merges [unezQuake](https://github.com/dusty-qw/unezquake) up to `f6c7498b`
