@@ -23,6 +23,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "qsound.h"
 #include "snd_backend.h"
 
+extern cvar_t s_desiredsamples, s_audiodevice;
+
 static SDL_AudioStream *audiostream;
 
 static void S_SDL_callback(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount)
