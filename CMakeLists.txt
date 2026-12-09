@@ -1379,6 +1379,7 @@ if(EZQUAKE_IOS)
             XCODE_ATTRIBUTE_INFOPLIST_KEY_UIStatusBarHidden                 YES
             XCODE_ATTRIBUTE_INFOPLIST_KEY_UISupportedInterfaceOrientations  "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
             XCODE_ATTRIBUTE_INFOPLIST_KEY_UIFileSharingEnabled              YES
+            XCODE_ATTRIBUTE_INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents YES
             XCODE_ATTRIBUTE_INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace YES
             XCODE_ATTRIBUTE_INFOPLIST_KEY_UILaunchScreen_Generation         YES
             XCODE_ATTRIBUTE_INFOPLIST_KEY_NSHumanReadableCopyright          "GNU General Public License, version 2"
