@@ -1856,6 +1856,11 @@ static void VID_SDL_Init(void)
 	//          BLooD_DoG tried that and it didn't help.  No OSX device to test on, so removed
 	//          for the moment.
 	//       Flag has no effect on Windows (see SetProcessDpiAwarenessFunc in sys_win.c)
+#ifdef SDL_PLATFORM_IOS
+	// iOS: without this the Metal layer stays at contentsScale 1.0 and the swapchain
+	// comes out in points (874x402 on iPhone 17 Pro) instead of native pixels.
+	flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#endif
 	if (r_fullscreen.integer > 0) {
 		flags |= (vid_usedesktopres.integer == 1 ? SDL_WINDOW_FULLSCREEN : 0);
 	}
