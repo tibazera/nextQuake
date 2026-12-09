@@ -2557,3 +2557,8 @@ void VID_SafeAreaInsets(float *left, float *right)
 void VID_CoordinatorFrame(void)
 {
 }
+
+int VID_GetCurrentRefreshRate(void)
+{
+	return glConfig.displayFrequency;
+}
