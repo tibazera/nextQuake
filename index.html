@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nextQuake: QuakeWorld no bolso</title>
+<meta name="description" content="nextQuake: QuakeWorld no seu celular Android. Pluga hub, teclado e mouse e entra no servidor. Feito pra fazer a cena brasileira crescer.">
+<meta property="og:title" content="nextQuake: QuakeWorld no bolso">
+<meta property="og:description" content="Celular + hub + teclado + mouse = QuakeWorld de verdade. Bora fazer a cena BR crescer.">
+<meta name="theme-color" content="#0b0907">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Anton&family=Space+Grotesk:wght@400;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0b0907; --bg2:#14100c; --ink:#f3ece2; --dim:#a8998a;
+  --hot:#ff5a1f; --hot2:#ffb347; --acid:#c6ff3d; --line:#2a221b;
+  --display:"Anton",Impact,sans-serif; --body:"Space Grotesk",system-ui,sans-serif; --mono:"JetBrains Mono",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--ink);font:400 18px/1.6 var(--body);overflow-x:hidden}
+a{color:inherit}
+img{max-width:100%;display:block}
+.wrap{width:min(1180px,92vw);margin:0 auto}
+
+/* grain + scanlines */
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opacity:.07;
+  background:repeating-linear-gradient(0deg,#000 0 1px,transparent 1px 3px)}
+body::after{content:"";position:fixed;inset:-50%;pointer-events:none;z-index:51;opacity:.06;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.9'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23n)'/%3E%3C/svg%3E");
+  animation:grain 1s steps(4) infinite}
+@keyframes grain{0%{transform:translate(0,0)}25%{transform:translate(-3%,2%)}50%{transform:translate(2%,-3%)}75%{transform:translate(-2%,-1%)}}
+
+/* nav */
+nav{position:fixed;top:0;left:0;right:0;z-index:40;padding:16px 0;transition:background .3s,backdrop-filter .3s}
+nav.solid{background:rgba(11,9,7,.85);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.logo{font:400 26px var(--display);letter-spacing:.02em;text-decoration:none}
+.logo b{color:var(--hot)}
+nav ul{display:flex;gap:28px;list-style:none;font-weight:600;font-size:15px}
+nav ul a{text-decoration:none;opacity:.75;transition:opacity .2s}
+nav ul a:hover{opacity:1;color:var(--hot2)}
+@media(max-width:760px){nav ul{display:none}}
+
+.btn{display:inline-flex;align-items:center;gap:10px;padding:16px 28px;font:700 16px var(--body);text-transform:uppercase;letter-spacing:.06em;text-decoration:none;
+  background:var(--hot);color:#140800;clip-path:polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px);
+  transition:transform .15s,background .2s;border:0;cursor:pointer}
+.btn:hover{background:var(--hot2);transform:translateY(-2px)}
+.btn.ghost{background:transparent;color:var(--ink);box-shadow:inset 0 0 0 2px var(--ink);clip-path:none}
+.btn.ghost:hover{color:var(--acid);box-shadow:inset 0 0 0 2px var(--acid)}
+.btn.sm{padding:10px 18px;font-size:13px}
+
+/* hero */
+.hero{position:relative;min-height:100svh;display:grid;place-items:center;overflow:hidden;padding:120px 0 80px}
+.hero canvas{position:absolute;inset:0;width:100%;height:100%;z-index:0}
+.hero::after{content:"";position:absolute;inset:0;z-index:1;background:radial-gradient(ellipse at 50% 60%,transparent 20%,var(--bg) 78%)}
+.hero .wrap{position:relative;z-index:2;text-align:center}
+.tag{display:inline-block;font:500 13px var(--mono);color:var(--acid);border:1px solid var(--acid);padding:6px 12px;margin-bottom:28px;letter-spacing:.1em;text-transform:uppercase}
+.tag .blink{animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:0}}
+h1{font:400 clamp(64px,15vw,210px)/.86 var(--display);text-transform:uppercase;letter-spacing:-.01em}
+h1 .glitch{position:relative;display:inline-block;color:var(--hot)}
+h1 .glitch::before,h1 .glitch::after{content:attr(data-t);position:absolute;inset:0}
+h1 .glitch::before{color:var(--acid);animation:g1 3s infinite steps(1);clip-path:inset(0 0 60% 0)}
+h1 .glitch::after{color:#4cf;animation:g2 3s infinite steps(1);clip-path:inset(55% 0 0 0)}
+@keyframes g1{0%,92%,100%{transform:none;opacity:0}93%{transform:translate(-6px,-2px);opacity:1}96%{transform:translate(5px,1px);opacity:1}}
+@keyframes g2{0%,90%,100%{transform:none;opacity:0}91%{transform:translate(6px,2px);opacity:1}95%{transform:translate(-4px,0);opacity:1}}
+.hero p.lead{font-size:clamp(18px,2.4vw,24px);max-width:680px;margin:28px auto 40px;color:var(--dim)}
+.hero p.lead strong{color:var(--ink)}
+.cta{display:flex;gap:16px;justify-content:center;flex-wrap:wrap}
+.scroll-hint{position:absolute;bottom:28px;left:50%;transform:translateX(-50%);z-index:2;font:500 12px var(--mono);letter-spacing:.2em;color:var(--dim);animation:bob 2s ease-in-out infinite}
+@keyframes bob{50%{transform:translate(-50%,8px)}}
+
+/* marquee */
+.marquee{border-block:1px solid var(--line);background:var(--hot);color:#140800;overflow:hidden;white-space:nowrap;transform:rotate(-1.5deg);margin:-20px -2vw 0;position:relative;z-index:3}
+.marquee div{display:inline-block;padding:14px 0;font:400 28px var(--display);text-transform:uppercase;animation:mq 22s linear infinite}
+.marquee span{margin:0 28px}
+@keyframes mq{to{transform:translateX(-50%)}}
+
+section{padding:130px 0;position:relative}
+.kicker{font:500 13px var(--mono);color:var(--hot);letter-spacing:.18em;text-transform:uppercase;margin-bottom:18px}
+h2{font:400 clamp(44px,7vw,96px)/.92 var(--display);text-transform:uppercase;margin-bottom:28px}
+h2 em{font-style:normal;color:var(--hot)}
+.sub{max-width:640px;color:var(--dim);font-size:20px}
+
+/* reveal */
+.rv{opacity:0;transform:translateY(40px);transition:opacity .8s cubic-bezier(.2,.7,.2,1),transform .8s cubic-bezier(.2,.7,.2,1)}
+.rv.in{opacity:1;transform:none}
+.rv.d1{transition-delay:.1s}.rv.d2{transition-delay:.2s}.rv.d3{transition-delay:.3s}
+
+/* modes */
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:60px}
+@media(max-width:800px){.modes{grid-template-columns:1fr}}
+.mode{border:1px solid var(--line);background:var(--bg2);padding:40px;position:relative;overflow:hidden}
+.mode .big{font:400 72px/1 var(--display);color:var(--line);position:absolute;right:20px;top:14px}
+.mode h3{font:400 38px var(--display);text-transform:uppercase;margin-bottom:12px}
+.mode ul{list-style:none;margin-top:20px}
+.mode li{padding:10px 0 10px 30px;border-top:1px dashed var(--line);position:relative}
+.mode li::before{content:"›";position:absolute;left:6px;color:var(--hot);font-weight:700}
+.mode.pro{border-color:var(--hot);box-shadow:0 0 0 1px var(--hot),0 30px 80px -30px rgba(255,90,31,.5)}
+.mode.pro h3{color:var(--hot)}
+.badge{display:inline-block;font:500 11px var(--mono);letter-spacing:.15em;padding:4px 10px;text-transform:uppercase;margin-bottom:16px}
+.badge.lo{background:var(--line);color:var(--dim)}
+.badge.hi{background:var(--acid);color:#111}
+
+/* setup */
+#setup{background:linear-gradient(180deg,var(--bg),var(--bg2) 30%,var(--bg2) 70%,var(--bg))}
+.rig{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;margin-top:60px;background:var(--line);border:1px solid var(--line)}
+@media(max-width:900px){.rig{grid-template-columns:1fr 1fr}}
+@media(max-width:520px){.rig{grid-template-columns:1fr}}
+.part{background:var(--bg);padding:34px 28px;transition:background .25s}
+.part:hover{background:#1b1510}
+.part .n{font:500 13px var(--mono);color:var(--hot)}
+.part svg{width:56px;height:56px;margin:22px 0;stroke:var(--ink);fill:none;stroke-width:1.6;transition:stroke .2s,transform .3s}
+.part:hover svg{stroke:var(--hot);transform:scale(1.08) rotate(-4deg)}
+.part h4{font:700 20px var(--body);margin-bottom:8px}
+.part p{color:var(--dim);font-size:16px}
+.req{font:500 12px var(--mono);color:var(--acid);margin-top:12px;display:block;letter-spacing:.08em;text-transform:uppercase}
+
+/* hz meter */
+.hz{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:40px}
+@media(max-width:800px){.hz{grid-template-columns:1fr}}
+.hzc{border:1px solid var(--line);padding:32px;background:var(--bg)}
+.hzc .num{font:400 96px/1 var(--display)}
+.hzc .num small{font-size:32px;color:var(--dim);margin-left:6px}
+.hzc.max .num{color:var(--acid)}
+.bar{height:10px;background:var(--line);margin:18px 0;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--hot);transition:width 1.6s cubic-bezier(.2,.7,.2,1)}
+.hzc.max .bar i{background:var(--acid)}
+.in .bar i{width:var(--w)}
+.hzc p{color:var(--dim);font-size:16px}
+
+/* skill */
+.skill{display:grid;grid-template-columns:1.1fr 1fr;gap:60px;align-items:center}
+@media(max-width:900px){.skill{grid-template-columns:1fr}}
+.curve{border:1px solid var(--line);padding:30px;background:var(--bg2)}
+.curve svg{width:100%;height:auto}
+.curve path.l{stroke:var(--hot);stroke-width:4;fill:none;stroke-dasharray:900;stroke-dashoffset:900;transition:stroke-dashoffset 2.4s ease}
+.in .curve path.l{stroke-dashoffset:0}
+.curve text{font:500 12px var(--mono);fill:var(--dim)}
+.tips{list-style:none;margin-top:30px;counter-reset:t}
+.tips li{counter-increment:t;padding:16px 0 16px 56px;border-top:1px solid var(--line);position:relative}
+.tips li::before{content:counter(t,decimal-leading-zero);position:absolute;left:0;top:14px;font:400 30px var(--display);color:var(--hot)}
+.tips b{color:var(--ink)}
+.tips{color:var(--dim)}
+
+/* videos */
+.vids{display:grid;grid-template-columns:repeat(2,1fr);gap:24px;margin-top:60px}
+@media(max-width:800px){.vids{grid-template-columns:1fr}}
+.vid{position:relative;aspect-ratio:16/9;background:#000;overflow:hidden;cursor:pointer;border:1px solid var(--line)}
+.vid img{width:100%;height:100%;object-fit:cover;opacity:.6;transition:opacity .3s,transform .6s}
+.vid:hover img{opacity:.85;transform:scale(1.05)}
+.vid .play{position:absolute;inset:0;display:grid;place-items:center}
+.vid .play span{width:84px;height:84px;border-radius:50%;background:var(--hot);display:grid;place-items:center;box-shadow:0 0 0 0 rgba(255,90,31,.6);animation:pulse 2s infinite;transition:transform .2s}
+.vid:hover .play span{transform:scale(1.12)}
+.vid .play svg{width:30px;margin-left:5px;fill:#140800}
+@keyframes pulse{70%{box-shadow:0 0 0 22px rgba(255,90,31,0)}100%{box-shadow:0 0 0 0 rgba(255,90,31,0)}}
+.vid .cap{position:absolute;left:0;right:0;bottom:0;padding:18px 20px;background:linear-gradient(transparent,rgba(0,0,0,.9));font-weight:700}
+.vid .cap small{display:block;font:500 12px var(--mono);color:var(--hot2);font-weight:500;letter-spacing:.08em;text-transform:uppercase}
+.vid iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.vid-note{margin-top:20px;font-size:14px;color:var(--dim)}
+
+/* steps */
+.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;margin-top:60px}
+@media(max-width:900px){.steps{grid-template-columns:1fr 1fr}}
+@media(max-width:520px){.steps{grid-template-columns:1fr}}
+.step{padding:30px 26px;border:1px solid var(--line);background:var(--bg2);position:relative}
+.step .n{font:400 64px/1 var(--display);color:var(--hot);opacity:.9}
+.step h4{font:700 19px var(--body);margin:14px 0 8px}
+.step p{color:var(--dim);font-size:15px}
+code{font:500 14px var(--mono);background:#000;color:var(--acid);padding:2px 6px}
+.controls{margin-top:40px;display:flex;flex-wrap:wrap;gap:10px}
+.key{font:500 13px var(--mono);border:1px solid var(--line);padding:10px 14px;background:var(--bg)}
+.key b{color:var(--hot);margin-right:6px}
+
+/* final */
+.final{text-align:center;padding:160px 0;overflow:hidden}
+.final h2{font-size:clamp(56px,11vw,160px)}
+.final .flag{display:inline-flex;height:8px;width:180px;margin:10px auto 34px}
+.final .flag i{flex:1}
+footer{border-top:1px solid var(--line);padding:40px 0;color:var(--dim);font-size:14px}
+footer .wrap{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
+
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+  .rv{opacity:1;transform:none}
+  .bar i{width:var(--w)}
+  .curve path.l{stroke-dashoffset:0}
+}
+</style>
+</head>
+<body>
+
+<nav id="nav"><div class="wrap">
+  <a href="#top" class="logo">next<b>Quake</b></a>
+  <ul>
+    <li><a href="#oque">O que é</a></li>
+    <li><a href="#setup">Setup</a></li>
+    <li><a href="#skill">Skill</a></li>
+    <li><a href="#highlights">Highlights</a></li>
+    <li><a href="#comecar">Começar</a></li>
+  </ul>
+  <a href="#comecar" class="btn sm">Baixar</a>
+</div></nav>
+
+<header class="hero" id="top">
+  <canvas id="fx" aria-hidden="true"></canvas>
+  <div class="wrap">
+    <span class="tag rv">● Android · v0.1.0 · grátis<span class="blink">_</span></span>
+    <h1 class="rv d1">Quake<br>no <span class="glitch" data-t="bolso">bolso</span></h1>
+    <p class="lead rv d2">É o <strong>QuakeWorld</strong>, o FPS mais rápido que já fizeram, rodando no <strong>seu celular</strong>. Pluga hub, teclado e mouse e entra no servidor. Sem PC gamer.</p>
+    <div class="cta rv d3">
+      <a href="#comecar" class="btn">Quero jogar</a>
+      <a href="#highlights" class="btn ghost">▶ Ver highlights</a>
+    </div>
+  </div>
+  <div class="scroll-hint">ROLA ↓</div>
+</header>
+
+<div class="marquee" aria-hidden="true"><div>
+  <span>Rocket jump</span>★<span>Bunny hop</span>★<span>Cena BR</span>★<span>Sem PC gamer</span>★<span>120+ Hz</span>★<span>Duel</span>★<span>4on4</span>★
+  <span>Rocket jump</span>★<span>Bunny hop</span>★<span>Cena BR</span>★<span>Sem PC gamer</span>★<span>120+ Hz</span>★<span>Duel</span>★<span>4on4</span>★
+</div></div>
+
+<section id="oque"><div class="wrap">
+  <p class="kicker rv">// o que é isso</p>
+  <h2 class="rv">Um Quake de bolso.<br><em>De verdade.</em></h2>
+  <p class="sub rv">O nextQuake leva o QuakeWorld pro Android, com renderização em Vulkan e otimizado pra celular. Dá pra jogar no touch, mas o celular rende mesmo quando vira PC.</p>
+
+  <div class="modes">
+    <article class="mode rv d1">
+      <span class="big">01</span>
+      <span class="badge lo">Modo casual</span>
+      <h3>Só o touch</h3>
+      <p>Funciona e é divertido. Mas joga limpo: <strong>no touch não dá pra ser competitivo</strong>. Serve pra:</p>
+      <ul>
+        <li>Brincar com a galera no ônibus</li>
+        <li>Assistir partida ao vivo como espectador</li>
+        <li>Conhecer os mapas e o ritmo do jogo</li>
+      </ul>
+    </article>
+    <article class="mode pro rv d2">
+      <span class="big">02</span>
+      <span class="badge hi">Modo pra valer</span>
+      <h3>Teclado + mouse</h3>
+      <p>Aqui é QuakeWorld de verdade. Pluga tudo no hub e o celular vira estação de jogo. <strong>Teclado e mouse são indispensáveis</strong> pra jogar sério.</p>
+      <ul>
+        <li>Mira precisa e movimento completo</li>
+        <li>Rocket jump, strafe e bunny hop</li>
+        <li>Dá pra encarar qualquer servidor</li>
+      </ul>
+    </article>
+  </div>
+</div></section>
+
+<section id="setup"><div class="wrap">
+  <p class="kicker rv">// monta teu setup</p>
+  <h2 class="rv">O setup <em>ideal</em></h2>
+  <p class="sub rv">Quatro peças e o celular vira PC de Quake.</p>
+
+  <div class="rig">
+    <div class="part rv">
+      <span class="n">01</span>
+      <svg viewBox="0 0 48 48"><rect x="14" y="4" width="20" height="40" rx="4"/><path d="M21 39h6"/></svg>
+      <h4>Celular Android</h4>
+      <p>Com suporte a Vulkan. Quanto mais forte, mais FPS.</p>
+    </div>
+    <div class="part rv d1">
+      <span class="n">02</span>
+      <svg viewBox="0 0 48 48"><rect x="6" y="16" width="36" height="16" rx="3"/><path d="M42 24h4M10 24h4M18 22v4M24 22v4M30 22v4"/></svg>
+      <h4>Hub USB-C</h4>
+      <p>Uma porta só pra carregar, ligar o monitor e plugar teclado e mouse.</p>
+      <span class="req">Power Delivery 100W</span>
+    </div>
+    <div class="part rv d2">
+      <span class="n">03</span>
+      <svg viewBox="0 0 48 48"><rect x="3" y="14" width="42" height="22" rx="3"/><path d="M9 20h2M15 20h2M21 20h2M27 20h2M33 20h2M39 20h0M9 26h2M15 26h2M21 26h2M27 26h2M33 26h2M14 31h20"/></svg>
+      <h4>Teclado</h4>
+      <p>Qualquer USB serve. WASD, pulo e troca de arma rápida.</p>
+      <span class="req">Indispensável</span>
+    </div>
+    <div class="part rv d3">
+      <span class="n">04</span>
+      <svg viewBox="0 0 48 48"><rect x="13" y="5" width="22" height="38" rx="11"/><path d="M24 5v13M13 18h22"/></svg>
+      <h4>Mouse</h4>
+      <p>A mira inteira depende dele. Sem mouse, não tem jogo sério.</p>
+      <span class="req">Indispensável</span>
+    </div>
+  </div>
+
+  <p class="kicker rv" style="margin-top:90px">// e o monitor?</p>
+  <h3 class="rv" style="font:400 clamp(34px,5vw,60px)/1 var(--display);text-transform:uppercase">Quantos Hz você pega</h3>
+  <div class="hz">
+    <div class="hzc rv">
+      <div class="num">60<small>Hz</small></div>
+      <div class="bar"><i style="--w:45%"></i></div>
+      <p><strong>Cabo MiraScreen LD39 (USB-C pra HDMI).</strong> Barato e fácil de achar no Mercado Livre e na Shopee, mas o teto é <strong>60 Hz</strong>, não importa o monitor.</p>
+    </div>
+    <div class="hzc max rv d1">
+      <div class="num">120+<small>Hz</small></div>
+      <div class="bar"><i style="--w:100%"></i></div>
+      <p><strong>Celular topo de linha com saída de vídeo alternativa (DP Alt Mode)</strong> + monitor de alta frequência. Aí passa de <strong>120 Hz</strong> e o jogo fica liso.</p>
+    </div>
+  </div>
+</div></section>
+
+<section id="skill"><div class="wrap skill">
+  <div>
+    <p class="kicker rv">// aviso honesto</p>
+    <h2 class="rv">É difícil.<br><em>E é isso que é bom.</em></h2>
+    <p class="sub rv">QuakeWorld não tem mira assistida, loot nem skin que dá vantagem. Ninguém ganha por sorte. Quem joga há 20 anos vai te amassar no começo, e tudo bem.</p>
+    <ul class="tips rv">
+      <li><b>Sua skill é sua.</b> Tudo que você ganha vem de treino: mira, movimento e leitura de mapa.</li>
+      <li><b>Aprenda a se mexer.</b> Strafe jump e rocket jump separam quem joga de quem só aperta botão.</li>
+      <li><b>Controle os itens.</b> Armadura e mega são tempo. Quem marca o relógio controla a partida.</li>
+      <li><b>Assista os bons.</b> Entra de espectador e vê de perto como os melhores jogam.</li>
+    </ul>
+  </div>
+  <div class="curve rv d2">
+    <svg viewBox="0 0 400 300" role="img" aria-label="Curva de habilidade: começo lento, subida contínua com treino">
+      <path d="M40 260H380M40 260V20" stroke="#2a221b" stroke-width="2"/>
+      <path class="l" d="M40 255 C 110 252, 150 240, 190 200 S 270 90, 380 40"/>
+      <circle cx="380" cy="40" r="7" fill="#c6ff3d"/>
+      <text x="44" y="285">dia 1: morrendo muito</text>
+      <text x="250" y="30">você, depois de treinar</text>
+      <text x="14" y="140" transform="rotate(-90 14 140)">skill</text>
+    </svg>
+  </div>
+</div></section>
+
+<section id="highlights"><div class="wrap">
+  <p class="kicker rv">// é assim que se joga</p>
+  <h2 class="rv">Highlights da <em>QHLAN</em></h2>
+  <p class="sub rv">A QHLAN, na Suécia, é a maior LAN de QuakeWorld do mundo. Dá o play e vê aonde dá pra chegar.</p>
+
+  <div class="vids">
+    <div class="vid rv" data-id="8UjWQiYs3Vk" tabindex="0" role="button" aria-label="Assistir Milton vs Rikoll, final QHLAN 2017">
+      <img loading="lazy" src="https://i.ytimg.com/vi/8UjWQiYs3Vk/hqdefault.jpg" alt="">
+      <div class="play"><span><svg viewBox="0 0 24 24"><path d="M5 3l16 9-16 9z"/></svg></span></div>
+      <div class="cap"><small>QHLAN 2017 · Grande final</small>Milton vs Rikoll, duel</div>
+    </div>
+    <div class="vid rv d1" data-id="0VROwdt-kWI" tabindex="0" role="button" aria-label="Assistir trailer oficial QHLAN 2024">
+      <img loading="lazy" src="https://i.ytimg.com/vi/0VROwdt-kWI/hqdefault.jpg" alt="">
+      <div class="play"><span><svg viewBox="0 0 24 24"><path d="M5 3l16 9-16 9z"/></svg></span></div>
+      <div class="cap"><small>QHLAN 2024 · Trailer oficial</small>A maior LAN de QuakeWorld</div>
+    </div>
+    <div class="vid rv" data-id="Dz9vgMJyYKA" tabindex="0" role="button" aria-label="Assistir Macler vs Holy em DM4, QHLAN 2024">
+      <img loading="lazy" src="https://i.ytimg.com/vi/Dz9vgMJyYKA/hqdefault.jpg" alt="">
+      <div class="play"><span><svg viewBox="0 0 24 24"><path d="M5 3l16 9-16 9z"/></svg></span></div>
+      <div class="cap"><small>QHLAN 2024 · Masters</small>Macler vs Holy em DM4</div>
+    </div>
+    <div class="vid rv d1" data-id="epRQUr7Blqo" tabindex="0" role="button" aria-label="Assistir QHLAN 2024, dia 1, 1on1">
+      <img loading="lazy" src="https://i.ytimg.com/vi/epRQUr7Blqo/hqdefault.jpg" alt="">
+      <div class="play"><span><svg viewBox="0 0 24 24"><path d="M5 3l16 9-16 9z"/></svg></span></div>
+      <div class="cap"><small>QHLAN 2024 · Estocolmo</small>Dia 1, torneio 1on1</div>
+    </div>
+  </div>
+  <p class="vid-note">Vídeos do YouTube. Eles só carregam quando você dá play.</p>
+</div></section>
+
+<section id="comecar"><div class="wrap">
+  <p class="kicker rv">// bora</p>
+  <h2 class="rv">Como <em>começar</em></h2>
+
+  <div class="steps">
+    <div class="step rv"><div class="n">1</div><h4>Baixa o APK</h4><p>Pega a última versão em <a href="https://github.com/tibazera/nextQuake/releases">Releases</a> e instala. O Android pede pra liberar a instalação de fontes externas.</p></div>
+    <div class="step rv d1"><div class="n">2</div><h4>Arquivos do jogo</h4><p>Os dados ficam em <code>Documents/ezQuake</code>, com <code>id1</code>, <code>qw</code> e <code>ezquake</code> lá dentro. Se faltar algo, o app tenta baixar.</p></div>
+    <div class="step rv d2"><div class="n">3</div><h4>Pluga o setup</h4><p>Hub PD 100W no celular e teclado, mouse e monitor no hub.</p></div>
+    <div class="step rv d3"><div class="n">4</div><h4>Entra no server</h4><p>Escolhe um servidor brasileiro e joga. No começo, entra de espectador e observa.</p></div>
+  </div>
+
+  <p class="kicker rv" style="margin-top:70px">// controles no touch</p>
+  <div class="controls rv">
+    <span class="key"><b>ESQ</b>arrasta pra andar</span>
+    <span class="key"><b>DIR</b>arrasta pra mirar</span>
+    <span class="key"><b>2×</b>toque duplo atira</span>
+    <span class="key"><b>FIRE</b>atira e mira arrastando</span>
+    <span class="key"><b>KBD</b>teclado e console</span>
+  </div>
+</div></section>
+
+<section class="final"><div class="wrap">
+  <p class="kicker rv">// o objetivo</p>
+  <h2 class="rv">Mais gente.<br><em>Cena BR viva.</em></h2>
+  <div class="flag rv" aria-hidden="true"><i style="background:#009c3b"></i><i style="background:#ffdf00"></i><i style="background:#002776"></i></div>
+  <p class="sub rv" style="margin:0 auto 40px">O nextQuake existe pra trazer gente nova pro QuakeWorld no Brasil. Baixa, chama os amigos e aparece nos servidores.</p>
+  <div class="cta rv"><a href="#comecar" class="btn">Baixar o nextQuake</a></div>
+</div></section>
+
+<footer><div class="wrap">
+  <span>nextQuake · projeto independente, baseado no ezQuake (GPL)</span>
+  <span>Quake é marca registrada da id Software. Projeto sem afiliação.</span>
+</div></footer>
+
+<script>
+// nav
+const nav=document.getElementById('nav');
+addEventListener('scroll',()=>nav.classList.toggle('solid',scrollY>40),{passive:true});
+
+// reveal
+const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.15});
+document.querySelectorAll('.rv').forEach(el=>io.observe(el));
+
+// click-to-load youtube
+document.querySelectorAll('.vid').forEach(v=>{
+  const go=()=>{if(v.querySelector('iframe'))return;
+    v.innerHTML=`<iframe src="https://www.youtube-nocookie.com/embed/${v.dataset.id}?autoplay=1&rel=0" title="${v.getAttribute('aria-label')}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>`};
+  v.addEventListener('click',go);
+  v.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}});
+});
+
+// hero: brasas subindo + linhas de perspectiva
+const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const c=document.getElementById('fx'),x=c.getContext('2d');
+let W,H,P=[],t=0;
+function size(){W=c.width=c.offsetWidth*devicePixelRatio;H=c.height=c.offsetHeight*devicePixelRatio}
+size();addEventListener('resize',size);
+for(let i=0;i<90;i++)P.push({x:Math.random(),y:Math.random(),s:Math.random()*2+.5,v:Math.random()*.0025+.0008});
+function draw(){
+  x.clearRect(0,0,W,H);
+  // grid de chão
+  const hz=H*.62;x.strokeStyle='rgba(255,90,31,.18)';x.lineWidth=1*devicePixelRatio;
+  for(let i=-20;i<=20;i++){x.beginPath();x.moveTo(W/2+i*W*.01,hz);x.lineTo(W/2+i*W*.12,H);x.stroke()}
+  for(let j=0;j<14;j++){const p=((j+(t*.6%1))/14)**2;const y=hz+(H-hz)*p;x.globalAlpha=p;x.beginPath();x.moveTo(0,y);x.lineTo(W,y);x.stroke()}
+  x.globalAlpha=1;
+  // brasas
+  for(const p of P){
+    p.y-=p.v;if(p.y<0){p.y=1;p.x=Math.random()}
+    const px=(p.x+Math.sin(t*2+p.y*8)*.01)*W,py=p.y*H;
+    x.fillStyle=`rgba(255,${120+p.s*40|0},40,${.25+p.s*.25})`;
+    x.beginPath();x.arc(px,py,p.s*devicePixelRatio,0,7);x.fill();
+  }
+  t+=.008;if(!reduce)requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>
