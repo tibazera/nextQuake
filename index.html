@@ -302,6 +302,27 @@ footer .wrap{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
 .tl li.new .w{color:var(--acid)}
 .src{margin-top:28px;font-size:13px;color:var(--dim)}
 .src a{color:var(--hot2)}
+.br{position:relative;margin-top:70px;border:1px solid #1d6b3a;background:linear-gradient(135deg,rgba(0,156,59,.16),rgba(255,223,0,.06) 55%,rgba(0,39,118,.18)),var(--bg2);padding:48px;overflow:hidden}
+@media(max-width:800px){.br{padding:28px}}
+.br::before{content:"BR";position:absolute;right:-10px;top:-40px;font:400 260px/1 var(--display);color:rgba(255,223,0,.06);pointer-events:none}
+.br .kicker{color:#ffdf00}
+.br h3{font:400 clamp(40px,6vw,76px)/.95 var(--display);text-transform:uppercase}
+.br h3 em{font-style:normal;color:#ffdf00}
+.br .lead2{color:var(--dim);max-width:760px;margin:16px 0 30px}
+.podium{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:30px}
+@media(max-width:700px){.podium{grid-template-columns:1fr}}
+.podium div{background:rgba(0,0,0,.45);border:1px solid var(--line);padding:22px}
+.podium b{display:block;font:400 64px/1 var(--display);color:#ffdf00}
+.podium b small{font-size:22px;color:var(--dim);margin-left:4px}
+.podium span{font:700 18px var(--body)}
+.podium p{color:var(--dim);font-size:15px;margin-top:4px}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:700px){.duo{grid-template-columns:1fr}}
+.duo article{border-left:3px solid #009c3b;padding:6px 0 6px 18px}
+.duo h4{font:400 40px/1 var(--display);text-transform:uppercase}
+.duo h4 small{font:500 12px var(--mono);color:var(--dim);display:block;margin-top:6px;letter-spacing:.08em}
+.duo p{color:var(--dim);font-size:16px;margin-top:10px}
+.br .btn{margin-top:30px}
 </style>
 </head>
 <body>
@@ -433,6 +454,23 @@ footer .wrap{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
     <article class="legend-card rv d2"><span class="fl">Dinamarca · títulos desde 1999</span><h4>ParadokS</h4><p>Lenda do 4on4 com o Slackers: 5 ouros na QHLAN e 6 títulos de EQL. Famoso pelo jogo agressivo em DM6.</p><q>"Lendário jogador dinamarquês."</q></article>
   </div>
 
+
+  <div class="br rv">
+    <p class="kicker">// o brasil já chegou lá</p>
+    <h3>GT e Mur na <em>QHLAN 2017</em></h3>
+    <p class="lead2">Dois brasileiros atravessaram o oceano pra jogar a maior LAN de QuakeWorld do mundo, em Estocolmo, e voltaram com <strong style="color:var(--ink)">bronze nas três categorias</strong> logo na primeira QHLAN deles.</p>
+    <div class="podium">
+      <div><b>3º<small>1on1</small></b><span>GT</span><p>Caiu só na semifinal, pro Milton, e venceu a disputa de terceiro lugar.</p></div>
+      <div><b>3º<small>2on2</small></b><span>Time "Brazil"</span><p>GT e Mur juntos, entre as melhores duplas da Europa.</p></div>
+      <div><b>3º<small>4on4</small></b><span>Time "ANUS"</span><p>Os dois no time que fechou o pódio.</p></div>
+    </div>
+    <div class="duo">
+      <article><h4>GT<small>Luiz Augusto Coelho · Brasil</small></h4><p>Também foi 4º no 2on2 da QuakeCon 2016 e vice-campeão 1on1 da QuakeCon 2020. Um dos maiores nomes que o Brasil já teve no QuakeWorld.</p></article>
+      <article><h4>Mur<small>Rodrigo "Murdoch" · Brasil</small></h4><p>Veterano da cena BR, com passagem por clãs como O Clan, RS Terminators e Lords of War. Hoje joga pelo Animaniacs.</p></article>
+    </div>
+    <button class="btn vid-open" data-id="qWU-UiEmx6A" type="button">▶ Ver GT vs Milton, semifinal</button>
+  </div>
+
   <p class="kicker rv" style="margin-top:70px">// campeões 1on1 da QHLAN</p>
   <div class="tl rv" tabindex="0" aria-label="Linha do tempo dos campeões 1on1 da QHLAN">
     <ol>
@@ -450,7 +488,7 @@ footer .wrap{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
     </ol>
   </div>
   <p class="sub rv" style="margin-top:24px">Repara no fim da linha: <strong style="color:var(--acid)">tem campeão novo aparecendo</strong>. O topo não é fechado. Quem treina, chega.</p>
-  <p class="src">Fontes: QuakeWorld Wiki · <a href="https://www.quakeworld.nu/wiki/Milton">Milton</a> · <a href="https://www.quakeworld.nu/wiki/Rikoll">Rikoll</a> · <a href="https://www.quakeworld.nu/wiki/Reppie">Reppie</a> · <a href="https://www.quakeworld.nu/wiki/ParadokS">ParadokS</a> · <a href="https://www.quakeworld.nu/wiki/QHLAN">QHLAN</a></p>
+  <p class="src">Fontes: QuakeWorld Wiki · <a href="https://www.quakeworld.nu/wiki/Milton">Milton</a> · <a href="https://www.quakeworld.nu/wiki/Rikoll">Rikoll</a> · <a href="https://www.quakeworld.nu/wiki/Reppie">Reppie</a> · <a href="https://www.quakeworld.nu/wiki/ParadokS">ParadokS</a> · <a href="https://www.quakeworld.nu/wiki/QHLAN">QHLAN</a> · <a href="https://www.quakeworld.nu/wiki/QHLAN2017">QHLAN2017</a> · <a href="https://www.quakeworld.nu/wiki/GT">GT</a> · <a href="https://www.quakeworld.nu/wiki/Mur">Mur</a></p>
 </div></section>
 
 <section id="comecar"><div class="wrap">
@@ -603,6 +641,11 @@ document.querySelectorAll('.vid button').forEach(button => {
     player.focus({ preventScroll: true });
   });
 });
+
+document.querySelectorAll('.vid-open').forEach(b=>b.addEventListener('click',()=>{
+  const f=document.createElement('div');f.className='vid';f.style.marginTop='24px';
+  f.innerHTML=`<iframe src="https://www.youtube-nocookie.com/embed/${b.dataset.id}?autoplay=1&rel=0" title="GT vs Milton, QHLAN 2017" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>`;
+  b.replaceWith(f)}));
 </script>
 </body>
 </html>
