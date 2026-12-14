@@ -255,6 +255,53 @@ footer .wrap{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
 .legend{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
 .legend span{font:500 13px var(--mono);border:1px solid var(--line);padding:6px 10px;background:var(--bg2)}
 .legend b{color:var(--hot);margin-right:6px}
+.skill2 .lede{font:400 clamp(22px,3vw,32px)/1.3 var(--body);max-width:900px;color:var(--ink)}
+.skill2 .lede em{font-style:normal;color:var(--hot)}
+.equal{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;background:var(--line);border:1px solid var(--line);margin:48px 0 70px}
+@media(max-width:760px){.equal{grid-template-columns:1fr}}
+.equal div{background:var(--bg);padding:26px 24px}
+.equal b{display:block;font:400 34px/1 var(--display);text-transform:uppercase;color:var(--acid);margin-bottom:8px}
+.equal span{color:var(--dim);font-size:16px}
+.pillars{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+@media(max-width:1000px){.pillars{grid-template-columns:1fr 1fr}}
+@media(max-width:560px){.pillars{grid-template-columns:1fr}}
+.pillar{position:relative;border:1px solid var(--line);background:var(--bg2);padding:30px 24px 26px;overflow:hidden;transition:transform .3s,border-color .3s}
+.pillar:hover{transform:translateY(-6px);border-color:var(--hot)}
+.pillar::after{content:"";position:absolute;left:0;bottom:0;height:3px;width:0;background:var(--hot);transition:width .5s}
+.pillar:hover::after{width:100%}
+.pillar .ic{font:400 56px/1 var(--display);color:var(--hot);opacity:.9}
+.pillar h3{font:400 30px/1 var(--display);text-transform:uppercase;margin:14px 0 10px}
+.pillar p{color:var(--dim);font-size:16px}
+.pillar small{display:block;margin-top:14px;font:500 12px var(--mono);color:var(--acid);letter-spacing:.06em;text-transform:uppercase}
+.goat{display:grid;grid-template-columns:auto 1fr;gap:48px;align-items:center;border:1px solid var(--hot);background:radial-gradient(ellipse at 0 0,rgba(255,90,31,.18),transparent 60%),var(--bg2);padding:48px;margin-top:56px;box-shadow:0 40px 100px -40px rgba(255,90,31,.6)}
+@media(max-width:800px){.goat{grid-template-columns:1fr;padding:30px;gap:20px}}
+.goat .yrs{font:400 clamp(110px,16vw,200px)/.8 var(--display);color:var(--hot)}
+.goat .yrs small{display:block;font:500 14px var(--mono);color:var(--dim);letter-spacing:.15em;margin-top:14px;text-transform:uppercase}
+.goat h3{font:400 clamp(40px,6vw,72px)/.95 var(--display);text-transform:uppercase}
+.goat h3 span{color:var(--dim);font-size:.45em;display:block;margin-top:6px;letter-spacing:.02em}
+.goat blockquote{border-left:3px solid var(--hot);padding-left:16px;margin:18px 0;color:var(--ink);font-style:italic}
+.goat ul{list-style:none;display:flex;flex-wrap:wrap;gap:8px}
+.goat li{font:500 13px var(--mono);border:1px solid var(--line);padding:6px 10px;background:var(--bg)}
+.legends{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:16px}
+@media(max-width:900px){.legends{grid-template-columns:1fr}}
+.legend-card{border:1px solid var(--line);background:var(--bg2);padding:28px 26px;transition:border-color .3s}
+.legend-card:hover{border-color:var(--hot2)}
+.legend-card .fl{font:500 12px var(--mono);color:var(--hot2);letter-spacing:.12em;text-transform:uppercase}
+.legend-card h4{font:400 42px/1 var(--display);text-transform:uppercase;margin:8px 0 10px}
+.legend-card p{color:var(--dim);font-size:16px}
+.legend-card q{display:block;margin-top:12px;color:var(--ink);font-style:italic;font-size:15px}
+.tl{margin-top:70px;overflow-x:auto;padding-bottom:12px;scrollbar-color:var(--hot) var(--bg2)}
+.tl ol{display:flex;list-style:none;min-width:max-content;border-top:2px solid var(--line);padding-top:0}
+.tl li{position:relative;padding:22px 18px 0;min-width:112px}
+.tl li::before{content:"";position:absolute;top:-7px;left:18px;width:12px;height:12px;border-radius:50%;background:var(--line)}
+.tl li.hl::before{background:var(--hot);box-shadow:0 0 0 4px rgba(255,90,31,.25)}
+.tl li.new::before{background:var(--acid);box-shadow:0 0 0 4px rgba(198,255,61,.25)}
+.tl .y{font:500 12px var(--mono);color:var(--dim)}
+.tl .w{display:block;font:700 17px var(--body);margin-top:4px}
+.tl li.hl .w{color:var(--hot)}
+.tl li.new .w{color:var(--acid)}
+.src{margin-top:28px;font-size:13px;color:var(--dim)}
+.src a{color:var(--hot2)}
 </style>
 </head>
 <body>
@@ -267,6 +314,7 @@ footer .wrap{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
     <li><a href="#comecar">Como começar</a></li>
     <li><a href="#onde-jogar">Onde jogar</a></li>
     <li><a href="#manual">Manual</a></li>
+    <li><a href="#lendas">Lendas</a></li>
     <li><a href="#highlights">Vídeos</a></li>
   </ul>
   <a href="https://github.com/tibazera/nextQuake/releases/latest" class="btn sm">Baixar APK</a>
@@ -346,27 +394,63 @@ footer .wrap{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
   </div>
 </div></section>
 
-<section id="skill"><div class="wrap skill">
-  <div>
-    <h2 class="rv">É difícil.<br><em>E é isso que é bom.</em></h2>
-    <p class="sub rv">QuakeWorld é difícil. Você vai tomar uns amassos no começo, e tudo bem. Seu progresso depende inteiramente da habilidade que você desenvolve jogando.</p>
-    <ul class="tips rv">
-      <li><b>Treine a mira.</b> Pratique acertar alvos enquanto você se movimenta.</li>
-      <li><b>Aprenda a se mexer.</b> Pratique o strafe jump e o rocket jump.</li>
-      <li><b>Controle os itens.</b> Aprenda quando a armadura e a vida extra voltam no mapa.</li>
-      <li><b>Assista a quem joga bem.</b> Repare nos caminhos que a galera faz pelo mapa.</li>
-    </ul>
+<section id="skill" class="skill2"><div class="wrap">
+  <p class="kicker rv">// aviso honesto</p>
+  <h2 class="rv">É difícil.<br><em>E é isso que é bom.</em></h2>
+  <p class="lede rv">No QuakeWorld não tem mira assistida, loadout, skin paga nem sorte. Todo mundo nasce com a mesma arma. <em>A única coisa que separa você de um campeão é o treino.</em></p>
+  <div class="equal rv">
+    <div><b>0</b><span>vantagem comprada. Nada de pay-to-win.</span></div>
+    <div><b>0</b><span>mira automática. Cada frag é seu.</span></div>
+    <div><b>∞</b><span>teto de skill. Quem joga há 25 anos ainda aprende.</span></div>
   </div>
-  <div class="curve rv d2">
-    <svg viewBox="0 0 400 300" role="img" aria-label="Curva de habilidade: começo lento, subida contínua com treino">
-      <path d="M40 260H380M40 260V20" stroke="#2a221b" stroke-width="2"/>
-      <path class="l" d="M40 255 C 110 252, 150 240, 190 200 S 270 90, 380 40"/>
-      <circle cx="380" cy="40" r="7" fill="#c6ff3d"/>
-      <text x="44" y="285">dia 1: morrendo muito</text>
-      <text x="380" y="27" text-anchor="end">você, depois de treinar</text>
-      <text x="14" y="140" transform="rotate(-90 14 140)">habilidade</text>
-    </svg>
+  <p class="kicker rv">// os 4 pilares</p>
+  <div class="pillars">
+    <article class="pillar rv"><div class="ic">01</div><h3>Mira</h3><p>Acertar o rocket onde o inimigo <strong>vai estar</strong>, não onde ele está. O lightning gun pede mão firme.</p><small>Treino: servidor vazio, FFA</small></article>
+    <article class="pillar rv d1"><div class="ic">02</div><h3>Movimento</h3><p>Strafe jump, bunny hop e rocket jump. Quem se mexe rápido chega primeiro no item e é mais difícil de acertar.</p><small>Treino: mapas de movimento</small></article>
+    <article class="pillar rv d2"><div class="ic">03</div><h3>Timing</h3><p>Armadura e mega voltam em tempos fixos. Quem conta o relógio controla o mapa sem nem ver o inimigo.</p><small>Treino: assistir demos</small></article>
+    <article class="pillar rv d3"><div class="ic">04</div><h3>Leitura</h3><p>Ouvir o som do item, prever a rota do outro e decidir quando atacar ou fugir. É xadrez em alta velocidade.</p><small>Treino: espectar os melhores</small></article>
   </div>
+</div></section>
+
+<section id="lendas"><div class="wrap">
+  <p class="kicker rv">// hall da fama</p>
+  <h2 class="rv">Os <em>monstros</em><br>do QuakeWorld</h2>
+  <p class="sub rv">Gente que joga desde os anos 90 e continua no topo. É contra esse nível que você mede sua evolução.</p>
+
+  <article class="goat rv">
+    <div class="yrs">20+<small>anos dominando</small></div>
+    <div>
+      <h3>Milton<span>Joni Sivula · Finlândia · joga desde 1997</span></h3>
+      <blockquote>"Desde 2004 ele é uma força dominante no 1on1." · QuakeWorld Wiki</blockquote>
+      <p style="color:var(--dim)">Um dos jogadores mais premiados da história. Em 2026 ainda ganhou ouro na QHLAN, mais de duas décadas depois do primeiro título.</p>
+      <ul style="margin-top:16px"><li>QHLAN 1on1 · 2010, 2017</li><li>QHLAN 4on4 · 2019</li><li>QHLAN 2on2 · 2022, 2024, 2026</li><li>QuakeCon 2on2 · 2016</li><li>EQL · vários títulos (2008–2015)</li></ul>
+    </div>
+  </article>
+
+  <div class="legends">
+    <article class="legend-card rv"><span class="fl">Noruega · desde 1998</span><h4>Rikoll</h4><p>Voltou em 2007 com uma missão: virar o melhor do mundo. Até 2012 já tinha ganho mais torneios de duel que qualquer um antes dele. Campeão 1on1 da QuakeCon 2016.</p><q>"Um dos melhores jogadores que já jogaram o jogo."</q></article>
+    <article class="legend-card rv d1"><span class="fl">Holanda · desde 1997</span><h4>Reppie</h4><p>Tricampeão 1on1 da QHLAN seguido (2007, 2008, 2009). Com Razor formou uma das melhores duplas de 2on2 de todos os tempos. 10 ouros na QHLAN.</p><q>"Considerado por muitos um dos melhores de todos os tempos."</q></article>
+    <article class="legend-card rv d2"><span class="fl">Dinamarca · títulos desde 1999</span><h4>ParadokS</h4><p>Lenda do 4on4 com o Slackers: 5 ouros na QHLAN e 6 títulos de EQL. Famoso pelo jogo agressivo em DM6.</p><q>"Lendário jogador dinamarquês."</q></article>
+  </div>
+
+  <p class="kicker rv" style="margin-top:70px">// campeões 1on1 da QHLAN</p>
+  <div class="tl rv" tabindex="0" aria-label="Linha do tempo dos campeões 1on1 da QHLAN">
+    <ol>
+      <li><span class="y">2000–01</span><span class="w">SoD!</span></li>
+      <li><span class="y">2002–05</span><span class="w">Dag</span></li>
+      <li><span class="y">2002–04</span><span class="w">Griffin</span></li>
+      <li><span class="y">2004</span><span class="w">Valla</span></li>
+      <li><span class="y">2006</span><span class="w">Mutilator</span></li>
+      <li class="hl"><span class="y">2007–09</span><span class="w">Reppie</span></li>
+      <li class="hl"><span class="y">2010–11</span><span class="w">Rikoll</span></li>
+      <li class="hl"><span class="y">2010 · 2017</span><span class="w">Milton</span></li>
+      <li><span class="y">2019</span><span class="w">LocKtar</span></li>
+      <li class="new"><span class="y">2022 · 2024</span><span class="w">locust</span></li>
+      <li class="new"><span class="y">2026</span><span class="w">Speedball</span></li>
+    </ol>
+  </div>
+  <p class="sub rv" style="margin-top:24px">Repara no fim da linha: <strong style="color:var(--acid)">tem campeão novo aparecendo</strong>. O topo não é fechado. Quem treina, chega.</p>
+  <p class="src">Fontes: QuakeWorld Wiki · <a href="https://www.quakeworld.nu/wiki/Milton">Milton</a> · <a href="https://www.quakeworld.nu/wiki/Rikoll">Rikoll</a> · <a href="https://www.quakeworld.nu/wiki/Reppie">Reppie</a> · <a href="https://www.quakeworld.nu/wiki/ParadokS">ParadokS</a> · <a href="https://www.quakeworld.nu/wiki/QHLAN">QHLAN</a></p>
 </div></section>
 
 <section id="comecar"><div class="wrap">
